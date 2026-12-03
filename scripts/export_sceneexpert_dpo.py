@@ -40,7 +40,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--min-quality-margin", type=float, default=0.05)
     parser.add_argument(
         "--preference-policy",
-        choices=("strict", "verified_relative_v1"),
+        choices=("strict", "verified_relative_v1", "native_pareto_v1"),
         default="strict",
     )
     parser.add_argument("--split-manifest", type=Path)

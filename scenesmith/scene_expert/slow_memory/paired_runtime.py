@@ -381,6 +381,7 @@ class InitialPair:
             save_scoring_proof,
             score_raw_candidate,
         )
+        from scenesmith.scene_expert.slow_memory.pareto import obligation_outcomes
         from scenesmith.scene_expert.slow_memory.relative import report_profile
         from scenesmith.scene_expert.slow_memory.schemas import (
             PreferenceEvidence,
@@ -471,7 +472,12 @@ class InitialPair:
                     "raw_state_sha256": raw_hash,
                     "candidate": candidate,
                     "relative_profile": report_profile(report),
-                    **({"shadow_sampling_sha256": sampling_hash} if sampling_hash else {}),
+                    "native_obligation_outcomes": obligation_outcomes(report),
+                    **(
+                        {"shadow_sampling_sha256": sampling_hash}
+                        if sampling_hash
+                        else {}
+                    ),
                 },
             ),
             outcome=TrajectoryOutcome(

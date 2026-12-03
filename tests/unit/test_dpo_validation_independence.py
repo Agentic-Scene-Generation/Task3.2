@@ -1,10 +1,15 @@
-"""DPO pilot admission counts independent validation scenarios, not only rows."""
+"""DPO admission counts independent validation scenarios, not only rows."""
+
+import json
 
 from pathlib import Path
 
 import pytest
 
-from scenesmith.scene_expert.slow_memory.dpo import export_dpo_dataset
+from scenesmith.scene_expert.slow_memory.dpo import (
+    export_dpo_dataset,
+    validate_dataset_dir,
+)
 from scenesmith.scene_expert.slow_memory.schemas import (
     PreferenceEvidence,
     TrajectoryOutcome,
@@ -142,3 +147,45 @@ def test_validation_group_minimum_is_opt_in_for_existing_configs(
     config["data"].pop("minimum_unique_validation_groups")
 
     assert validate_training_request(config, dataset_dir=dataset)["valid"]
+
+
+def test_copied_decision_is_detected_after_all_external_labels_are_replaced(tmp_path):
+    dataset, _ = _validation_package(tmp_path, 4)
+    example = json.loads(
+        (dataset / "train.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    for key in (
+        "pair_id",
+        "leakage_group",
+        "task_id",
+        "context_hash",
+        "chosen_trajectory_id",
+        "rejected_trajectory_id",
+    ):
+        example[key] = f"unrelated-{key}"
+    for side in ("chosen", "rejected"):
+        example["provenance"][f"{side}_run_id"] = f"unrelated-{side}"
+        example["provenance"][f"{side}_source_refs"] = []
+    example["provenance"].pop("decision_prefix_sha256")
+    with (dataset / "validation.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(example) + "\n")
+    result = validate_dataset_dir(dataset)
+    assert not result["valid"]
+    assert any(
+        "via decision_prefix" in error
+        and "train.jsonl:1" in error
+        and "validation.jsonl:5" in error
+        for error in result["errors"]
+    )
+
+
+def test_trajectory_ancestry_is_transitive(tmp_path):
+    from scenesmith.scene_expert.slow_memory.independence import connected_indices
+
+    rows = [
+        {("family", "first"), ("trajectory", "old")},
+        {("trajectory", "old"), ("task", "bridge")},
+        {("task", "bridge"), ("family", "other")},
+        {("task", "unrelated")},
+    ]
+    assert connected_indices(rows) == [[0, 1, 2], [3]]

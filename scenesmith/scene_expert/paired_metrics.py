@@ -14,7 +14,16 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from scenesmith.scene_expert.evaluation_costs import timestamp
-from scenesmith.scene_expert.experiment_identity import stable_source_bundle_hash
+from scenesmith.scene_expert.experiment_identity import (
+    EVALUATION_PAIRS,
+    FURNITURE_INITIAL_ADAPTER_DIMENSION,
+    MEMORY_RETRIEVAL_EVALUATION_DIMENSION,
+    SELECTION_ARMS,
+    initial_checkpoint_fingerprint,
+    matching_decision_start,
+    stable_source_bundle_hash,
+)
+from scenesmith.scene_expert.model_routing import assess_routing
 
 SCHEMA_VERSION = "sceneexpert.paired_metrics.v7"
 PAIR_COLUMNS = (
@@ -74,12 +83,12 @@ def _read_metrics(path_or_root: str | Path) -> tuple[dict[str, Any], Path]:
 
 
 def _number(value: Any) -> float | None:
-    if value is None or value == "":
+    if type(value) not in (int, float):
         return None
     try:
         number = float(value)
         return number if math.isfinite(number) else None
-    except (TypeError, ValueError):
+    except OverflowError:
         return None
 
 
@@ -96,7 +105,8 @@ def _median(values: Iterable[float | None]) -> float | None:
 def _delta(after: float | None, before: float | None) -> float | None:
     if after is None or before is None:
         return None
-    return round(after - before, 6)
+    difference = after - before
+    return round(difference, 6) if math.isfinite(difference) else None
 
 
 def _paired_sign_statistics(
@@ -154,6 +164,7 @@ def _identity_values(metrics: dict[str, Any], key: str) -> list[str]:
 
 
 _COMPLETED_STATUSES = {"completed", "completed_with_quality_issues"}
+_TERMINAL_STATUSES = _COMPLETED_STATUSES | {"failed"}
 
 
 def _is_completed(status: str) -> bool:
@@ -309,12 +320,19 @@ def compare_run_metrics(
     pair_ids_match = bool(baseline_contract.get("pair_ids")) and (
         baseline_contract.get("pair_ids") == treatment_contract.get("pair_ids")
     )
-    dimension_matches = baseline_contract.get("controlled_dimensions") == [
-        "fast_memory_retrieval"
-    ] and treatment_contract.get("controlled_dimensions") == ["fast_memory_retrieval"]
-    arms_valid = baseline_contract.get("arms") == [
-        "memory_off"
-    ] and treatment_contract.get("arms") == ["memory_on"]
+    comparison = next(
+        (
+            (dimension, left, right)
+            for dimension, left, right in EVALUATION_PAIRS.values()
+            if baseline_contract.get("controlled_dimensions") == [dimension]
+            and treatment_contract.get("controlled_dimensions") == [dimension]
+            and baseline_contract.get("arms") == [left]
+            and treatment_contract.get("arms") == [right]
+        ),
+        None,
+    )
+    dimension_matches = comparison is not None
+    arms_valid = comparison is not None
     contracts_ready = bool(
         baseline_contract.get("contract_ready") is True
         and treatment_contract.get("contract_ready") is True
@@ -362,6 +380,14 @@ def compare_run_metrics(
         )
         before_critic = _number(before.get("critic_score"))
         after_critic = _number(after.get("critic_score"))
+        for side, row, number in (
+            ("baseline", before, before_critic),
+            ("treatment", after, after_critic),
+        ):
+            if row.get("critic_score") is not None and number is None:
+                warnings.append(
+                    f"invalid_numeric_evidence:{side}:{case_id}:critic_score"
+                )
         before_wrapper = _number(before.get("sceneexpert_overall_score"))
         after_wrapper = _number(after.get("sceneexpert_overall_score"))
         before_relation = _number(before.get("relation_satisfaction"))
@@ -373,6 +399,7 @@ def compare_run_metrics(
         after_status = str(after.get("status") or "")
         before_required_coverage = _number(before.get("required_coverage"))
         after_required_coverage = _number(after.get("required_coverage"))
+        checkpoint = initial_checkpoint_fingerprint(before)
         if not _is_completed(before_status) and _is_completed(after_status):
             outcome_transition = "rescued"
         elif _is_completed(before_status) and not _is_completed(after_status):
@@ -416,14 +443,7 @@ def compare_run_metrics(
                     "intent_contract_fingerprint": before.get(
                         "intent_contract_fingerprint"
                     ),
-                    "decision_state_fingerprint": next(
-                        iter(
-                            (before.get("initial_checkpoints") or {}).get(
-                                before.get("checkpoint_stage"), []
-                            )
-                        ),
-                        {},
-                    ).get("fingerprint"),
+                    "decision_state_fingerprint": checkpoint,
                 },
                 "baseline_final_trace_time_sec": _number(before.get("trace_time_sec")),
                 "treatment_final_trace_time_sec": _number(after.get("trace_time_sec")),
@@ -439,34 +459,7 @@ def compare_run_metrics(
                     bool(before.get(key)) and before.get(key) == after.get(key)
                     for key in ("control_signature", "source_bundle_hash")
                 ),
-                "decision_checkpoint_match": bool(before.get("checkpoint_stage"))
-                and before.get("checkpoint_stage") == after.get("checkpoint_stage")
-                and bool(
-                    (before.get("initial_checkpoints") or {}).get(
-                        before.get("checkpoint_stage")
-                    )
-                )
-                and {
-                    item.get("fingerprint")
-                    for item in (before.get("initial_checkpoints") or {}).get(
-                        before.get("checkpoint_stage"), []
-                    )
-                }
-                == {
-                    item.get("fingerprint")
-                    for item in (after.get("initial_checkpoints") or {}).get(
-                        after.get("checkpoint_stage"), []
-                    )
-                }
-                and len(
-                    {
-                        item.get("fingerprint")
-                        for item in (before.get("initial_checkpoints") or {}).get(
-                            before.get("checkpoint_stage"), []
-                        )
-                    }
-                )
-                == 1,
+                "decision_checkpoint_match": matching_decision_start(before, after),
                 "prompt_match": prompt_match,
                 "shared_base_match": shared_base_match,
                 "compiled_input_match": compiled_input_match,
@@ -521,6 +514,8 @@ def compare_run_metrics(
                 "sceneexpert_score_delta": wrapper_delta,
                 "baseline_hard_constraint_pass": before.get("hard_constraint_pass"),
                 "treatment_hard_constraint_pass": after.get("hard_constraint_pass"),
+                "baseline_scene_report_pass": before.get("sceneexpert_pass_scene"),
+                "treatment_scene_report_pass": after.get("sceneexpert_pass_scene"),
                 "baseline_relation_satisfaction": before_relation,
                 "treatment_relation_satisfaction": after_relation,
                 "relation_satisfaction_delta": _delta(
@@ -562,23 +557,42 @@ def compare_run_metrics(
     if not identity_checks["decision_checkpoint.per_case_fingerprint"]:
         warnings.append("initial_decision_checkpoint_missing_or_mismatched")
 
-    baseline_ready = bool(baseline.get("quality_comparison_ready"))
-    treatment_ready = bool(treatment.get("quality_comparison_ready"))
+    baseline_ready = baseline.get("quality_comparison_ready") is True
+    treatment_ready = treatment.get("quality_comparison_ready") is True
     if not baseline_ready:
         warnings.append("baseline_not_quality_ready")
     if not treatment_ready:
         warnings.append("treatment_not_quality_ready")
 
+    retrieval_comparison = (
+        comparison is not None
+        and comparison[0] == MEMORY_RETRIEVAL_EVALUATION_DIMENSION
+    )
+    adapter_comparison = (
+        comparison is not None and comparison[0] == FURNITURE_INITIAL_ADAPTER_DIMENSION
+    )
+    both_retrieve = comparison is not None and not retrieval_comparison
+    left_mode, right_mode = (
+        ("coverage_exact", "coverage_exact")
+        if adapter_comparison
+        else (
+            (SELECTION_ARMS[comparison[1]], SELECTION_ARMS[comparison[2]])
+            if both_retrieve
+            else ("priority", "priority")
+        )
+    )
     baseline_flags_valid = bool(baseline_rows) and all(
-        row.get("component_flags", {}).get("fast_memory_retrieval") is False
+        row.get("component_flags", {}).get("fast_memory_retrieval") is both_retrieve
         and row.get("component_flags", {}).get("memory_writer") is False
         and row.get("component_flags", {}).get("slow_memory_capture") is True
+        and (not both_retrieve or row.get("memory_selection_mode") == left_mode)
         for row in baseline_rows.values()
     )
     treatment_flags_valid = bool(treatment_rows) and all(
         row.get("component_flags", {}).get("fast_memory_retrieval") is True
         and row.get("component_flags", {}).get("memory_writer") is False
         and row.get("component_flags", {}).get("slow_memory_capture") is True
+        and (not both_retrieve or row.get("memory_selection_mode") == right_mode)
         for row in treatment_rows.values()
     )
     identity_checks["component_flags.baseline_memory_off_full"] = baseline_flags_valid
@@ -587,7 +601,7 @@ def compare_run_metrics(
         warnings.append("baseline_component_contract_invalid")
     if not treatment_flags_valid:
         warnings.append("treatment_component_contract_invalid")
-    baseline_memory_isolated = all(
+    baseline_memory_isolated = both_retrieve or all(
         not row.get("memory_retrieved_stages")
         and not row.get("memory_injection_verified_stages")
         for row in baseline_rows.values()
@@ -618,6 +632,21 @@ def compare_run_metrics(
         warnings.append("assigned_case_inventory_missing_or_invalid")
     if not evidence_protocol:
         warnings.append("legacy_memory_delivery_requires_request_evidence_recollection")
+    routing_deliveries = []
+    if adapter_comparison:
+        routing = [
+            assess_routing(baseline_rows[case_id], treatment_rows[case_id])
+            for case_id in sorted(baseline_cases & treatment_cases)
+        ]
+        identities = {(row[0], row[1]) for row in routing if row is not None}
+        identity_checks["adapter.actual_furniture_initial_only"] = (
+            bool(routing)
+            and all(row is not None for row in routing)
+            and len(identities) == 1
+        )
+        routing_deliveries = [row[2] for row in routing if row is not None]
+        if not identity_checks["adapter.actual_furniture_initial_only"]:
+            warnings.append("adapter_role_routes_unverified_or_changed")
     required_identity_keys = {
         "control_signatures",
         "models",
@@ -640,12 +669,11 @@ def compare_run_metrics(
         "compiled_inputs.per_case_fingerprint",
         "component_flags.baseline_memory_off_full",
         "component_flags.treatment_memory_on_full",
-        "memory_delivery.baseline_isolated",
-        "memory_delivery.treatment_cross_task_injected",
-        "memory_delivery.request_evidence_protocol",
         "assignment.complete_inventory",
     }
-    outcome_comparison_ready = bool(
+    if adapter_comparison:
+        required_identity_keys.add("adapter.actual_furniture_initial_only")
+    assignment_comparison_ready = bool(
         pairs
         and baseline_cases == treatment_cases
         and not prompt_mismatch
@@ -655,6 +683,19 @@ def compare_run_metrics(
         )
         and all(identity_checks.get(key, False) for key in required_identity_keys)
     )
+    terminal_pairs = [
+        row
+        for row in pairs
+        if all(
+            row[f"{side}_status"] in _TERMINAL_STATUSES
+            for side in ("baseline", "treatment")
+        )
+    ]
+    outcome_comparison_ready = assignment_comparison_ready and len(
+        terminal_pairs
+    ) == len(pairs)
+    if len(terminal_pairs) != len(pairs):
+        warnings.append("assigned_outcomes_incomplete")
     completed_pairs = [
         row
         for row in pairs
@@ -666,6 +707,7 @@ def compare_run_metrics(
         and completed_pairs
         and baseline_ready
         and treatment_ready
+        and all(row["critic_score_delta"] is not None for row in completed_pairs)
     )
     speed_comparison_ready = outcome_comparison_ready and all(
         row["all_attempt_cost_complete"] and row["runtime_resource_match"] is not False
@@ -708,8 +750,18 @@ def compare_run_metrics(
         "baseline_run_id": str(baseline.get("run_id") or ""),
         "treatment_run_id": str(treatment.get("run_id") or ""),
         "comparison_ready": outcome_comparison_ready,
+        "assignment_comparison_ready": assignment_comparison_ready,
         "outcome_comparison_ready": outcome_comparison_ready,
         "quality_delta_ready": quality_delta_ready,
+        "memory_mechanism_observed": (
+            outcome_comparison_ready
+            and baseline_memory_isolated
+            and evidence_protocol
+            and treatment_delivery_observed
+        ),
+        "verified_adapter_initial_requests": (
+            sum(routing_deliveries) if adapter_comparison else None
+        ),
         "speed_comparison_ready": speed_comparison_ready,
         "hardware_equivalence_verified": False,
         "resource_control_basis": "operator_managed_resources; recorded_model_config_source_and_software_checked",
@@ -720,6 +772,8 @@ def compare_run_metrics(
         "data_quality_warnings": sorted(set(warnings)),
         "summary": {
             "paired_cases": len(pairs),
+            "terminal_outcome_pairs": len(terminal_pairs),
+            "unknown_outcome_pairs": len(pairs) - len(terminal_pairs),
             "baseline_assigned_cases": len(baseline_cases),
             "treatment_assigned_cases": len(treatment_cases),
             "all_assigned_mean_time_delta_sec": (
@@ -741,6 +795,13 @@ def compare_run_metrics(
                 for row in treatment_rows.values()
             ),
             "completed_pairs": len(completed_pairs),
+            "valid_critic_pairs": sum(
+                row["critic_score_delta"] is not None for row in completed_pairs
+            ),
+            "valid_relation_pairs": sum(
+                row["relation_satisfaction_delta"] is not None
+                for row in completed_pairs
+            ),
             "rescued_cases": sum(
                 row["outcome_transition"] == "rescued" for row in pairs
             ),
@@ -808,7 +869,7 @@ def compare_run_metrics(
                 for row in pairs
             ),
             "cross_task_memory_verified_pairs": sum(
-                row["treatment_cross_task_verified"] for row in completed_pairs
+                row["treatment_cross_task_verified"] for row in pairs
             ),
             "speed_sign_test": _paired_sign_statistics(
                 (row["time_delta_sec"] for row in completed_pairs),

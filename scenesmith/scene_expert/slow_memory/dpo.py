@@ -14,6 +14,15 @@ from typing import Any, Iterable
 
 from pydantic import ValidationError
 
+from scenesmith.scene_expert.slow_memory.independence import (
+    DecisionIdentities,
+    Identity,
+    connected_indices,
+)
+from scenesmith.scene_expert.slow_memory.pareto import (
+    PARETO_POLICY,
+    native_pareto_reason,
+)
 from scenesmith.scene_expert.slow_memory.schemas import (
     DPOPreferencePair,
     PreferenceTaskType,
@@ -190,11 +199,21 @@ def _completion_messages(record: TrajectoryRecord) -> list[dict[str, Any]]:
     ]
 
 
-def _image_identity(record: TrajectoryRecord) -> list[str]:
-    return [
-        str(reference.get("sha256") or reference.get("path") or "")
-        for reference in record.image_refs
-    ]
+def _image_identity(record: TrajectoryRecord, cache: dict[Path, str]) -> list[str]:
+    """Verify each side's source bytes before copying the chosen package view."""
+    identities = []
+    for reference in record.image_refs:
+        value = reference.get("path")
+        path = Path(value).resolve() if isinstance(value, str) and value else None
+        if path is None or not path.is_file():
+            identities.append("")
+            continue
+        if path not in cache:
+            cache[path] = _file_sha256(path)
+        actual = cache[path]
+        expected = reference.get("sha256")
+        identities.append(actual if not expected or expected == actual else "")
+    return identities
 
 
 def _image_paths(record: TrajectoryRecord) -> list[str]:
@@ -218,8 +237,15 @@ def _candidate_rank(record: TrajectoryRecord) -> tuple[Any, ...]:
 
 
 def _context_mismatch(
-    chosen: TrajectoryRecord, rejected: TrajectoryRecord
+    chosen: TrajectoryRecord, rejected: TrajectoryRecord, cache: dict[Path, str]
 ) -> tuple[str, str] | None:
+    left_media = _image_identity(chosen, cache)
+    right_media = _image_identity(rejected, cache)
+    if any(not value for value in [*left_media, *right_media]):
+        return (
+            "unverifiable_media_context",
+            "visual input bytes missing or different from their recorded hash",
+        )
     checks = (
         (
             "context_hash_prompt_mismatch",
@@ -235,8 +261,8 @@ def _context_mismatch(
         ),
         (
             "context_hash_media_mismatch",
-            _image_identity(chosen),
-            _image_identity(rejected),
+            left_media,
+            right_media,
             "matching context hashes contain different visual inputs",
         ),
         (
@@ -249,11 +275,6 @@ def _context_mismatch(
     for reason, left, right, detail in checks:
         if _canonical(left) != _canonical(right):
             return reason, detail
-    if any(not value for value in _image_identity(chosen)):
-        return (
-            "unverifiable_media_context",
-            "a visual context reference is missing its content hash",
-        )
     return None
 
 
@@ -313,7 +334,7 @@ def build_preference_pairs(
         select_relative,
     )
 
-    if preference_policy not in {"strict", RELATIVE_POLICY}:
+    if preference_policy not in {"strict", RELATIVE_POLICY, PARETO_POLICY}:
         raise ValueError("unsupported preference policy")
     if not math.isfinite(min_quality_margin) or min_quality_margin <= 0:
         raise ValueError("min_quality_margin must be finite and positive")
@@ -379,6 +400,7 @@ def build_preference_pairs(
         groups[key].append(record)
 
     pairs: list[DPOPreferencePair] = []
+    media_hashes: dict[Path, str] = {}
     for key, records in groups.items():
         accepted = [
             record for record in records if record.evidence.verdict == "accepted"
@@ -450,7 +472,7 @@ def build_preference_pairs(
                 },
                 deep=True,
             )
-        mismatch = _context_mismatch(chosen, negative)
+        mismatch = _context_mismatch(chosen, negative, media_hashes)
         if mismatch is not None:
             _append_diagnostic(
                 diagnostics,
@@ -498,6 +520,34 @@ def build_preference_pairs(
                 trajectories=[chosen, negative],
             )
             continue
+        if preference_policy == PARETO_POLICY:
+            from scenesmith.scene_expert.slow_memory.decision_scope import (
+                first_turn_has_design,
+            )
+
+            snapshot = chosen.spatial_context.get("initial_snapshot_sha256")
+            if (
+                chosen.task_type != "designer_initial"
+                or chosen.stage != "furniture"
+                or negative_evidence is not None
+                or not isinstance(snapshot, str)
+                or len(snapshot) != 64
+                or not all(
+                    first_turn_has_design(side)
+                    for side in (chosen_completion, rejected_completion)
+                )
+            ):
+                reason = "pareto_not_verified_furniture_initial_mutation_pair"
+            else:
+                reason = native_pareto_reason(chosen, negative)
+            if reason:
+                _append_diagnostic(
+                    diagnostics,
+                    reason=reason,
+                    detail="native order retained; pair excluded",
+                    trajectories=[chosen, negative],
+                )
+                continue
         pair_id = "dpo_" + _hash(
             "|".join([*key, chosen.trajectory_id, negative.trajectory_id]), 32
         )
@@ -528,6 +578,12 @@ def build_preference_pairs(
                     "rejected_run_id": negative.run_id,
                     "chosen_source_refs": chosen.source_refs,
                     "rejected_source_refs": negative.source_refs,
+                    "chosen_original_trajectory_id": (
+                        chosen.provenance.get("rescoring") or {}
+                    ).get("original_trajectory_id"),
+                    "rejected_original_trajectory_id": (
+                        negative.provenance.get("rescoring") or {}
+                    ).get("original_trajectory_id"),
                     "chosen_model_id": chosen.model_id,
                     "rejected_model_id": negative.model_id,
                     "chosen_config_hash": chosen.config_hash,
@@ -535,6 +591,9 @@ def build_preference_pairs(
                     "exact_prompt_match": True,
                     "exact_tool_schema_match": True,
                     "exact_media_context_match": True,
+                    "matched_source_media_sha256": _image_identity(
+                        chosen, media_hashes
+                    ),
                     "exact_spatial_context_match": True,
                     "preference_basis": preference_basis,
                     "preference_policy": preference_policy,
@@ -551,16 +610,20 @@ def build_preference_pairs(
 def _split_groups(
     pairs: list[DPOPreferencePair],
     *,
+    identities: list[set[Identity]],
     validation_ratio: float,
     test_ratio: float,
     seed: int,
 ) -> dict[str, list[DPOPreferencePair]]:
     if validation_ratio < 0 or test_ratio < 0 or validation_ratio + test_ratio >= 1:
         raise ValueError("validation_ratio + test_ratio must be in [0, 1)")
-    by_group: dict[str, list[DPOPreferencePair]] = defaultdict(list)
-    for pair in pairs:
-        by_group[pair.leakage_group].append(pair)
-    groups = sorted(by_group, key=lambda group: _hash(f"{seed}:{group}", 64))
+    by_group = {
+        _canonical(sorted(set().union(*(identities[index] for index in group)))): [
+            pairs[index] for index in group
+        ]
+        for group in connected_indices(identities)
+    }
+    groups = sorted(by_group, key=lambda group: (_hash(f"{seed}:{group}", 64), group))
     count = len(groups)
     validation_count = round(count * validation_ratio)
     test_count = round(count * test_ratio)
@@ -653,6 +716,12 @@ def _materialize_pair_media(
         if not destination.exists():
             shutil.copy2(source, destination)
         relative_images.append(destination.relative_to(output_dir).as_posix())
+    expected = pair.provenance.get("matched_source_media_sha256")
+    if (
+        expected is not None
+        and [Path(image).stem for image in relative_images] != expected
+    ):
+        return None, "source media changed after matching the two decisions"
     try:
         prompt = _vision_messages(pair.prompt, image_count=len(relative_images))
         chosen = _vision_messages(pair.chosen)
@@ -677,6 +746,9 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
     """Validate schemas, preference proofs, media, and split isolation."""
 
     dataset_dir = Path(dataset_dir)
+    identities = DecisionIdentities(dataset_dir)
+    split_names = ("train", "validation", "test")
+    decision_rows: list[tuple[str, str, set[Identity]]] = []
     errors: list[str] = []
     split_groups: dict[str, set[str]] = {}
     split_counts: dict[str, int] = {}
@@ -685,7 +757,7 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
     task_type_counts: Counter[str] = Counter()
     multimodal_count = 0
     tool_pair_count = 0
-    for split in ("train", "validation", "test"):
+    for split in split_names:
         path = dataset_dir / f"{split}.jsonl"
         groups: set[str] = set()
         count = 0
@@ -723,21 +795,48 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
                 errors.append(
                     f"pair does not prove rejected response provenance: {pair.pair_id}"
                 )
+            if pair.provenance.get("preference_policy") == PARETO_POLICY:
+                from types import SimpleNamespace
+
+                from scenesmith.scene_expert.slow_memory.decision_scope import (
+                    first_turn_has_design,
+                )
+
+                reason = native_pareto_reason(
+                    SimpleNamespace(
+                        outcome=pair.chosen_outcome, evidence=pair.chosen_evidence
+                    ),
+                    SimpleNamespace(
+                        outcome=pair.rejected_outcome, evidence=pair.rejected_evidence
+                    ),
+                )
+                if (
+                    reason
+                    or pair.task_type != "designer_initial"
+                    or pair.stage != "furniture"
+                    or pair.provenance.get("completion_view") != "first_turn"
+                    or not all(
+                        first_turn_has_design(side)
+                        for side in (pair.chosen, pair.rejected)
+                    )
+                    or any(
+                        message.get("role") != "assistant"
+                        for message in [*pair.chosen, *pair.rejected]
+                    )
+                ):
+                    errors.append(
+                        f"invalid native Pareto pair {pair.pair_id}: {reason or 'scope'}"
+                    )
             if pair.agent_role == "critic" and not (
                 pair.chosen_outcome.causal_link_verified
                 and pair.rejected_outcome.causal_link_verified
             ):
                 errors.append(f"critic pair lacks causal evidence: {pair.pair_id}")
-            for image in pair.images:
-                image_path = Path(image)
-                resolved = (dataset_dir / image_path).resolve()
-                try:
-                    resolved.relative_to(dataset_dir.resolve())
-                except ValueError:
-                    errors.append(f"image escapes dataset directory: {pair.pair_id}")
-                    continue
-                if image_path.is_absolute() or not resolved.is_file():
-                    errors.append(f"missing packaged image {image!r}: {pair.pair_id}")
+            location = f"{path.name}:{line_number}"
+            try:
+                decision_rows.append((split, location, identities.keys(pair)))
+            except (ValueError, TypeError, OSError) as exc:
+                errors.append(f"{location}: decision identity unavailable: {exc}")
             groups.add(pair.leakage_group)
             role_counts[pair.agent_role] += 1
             task_type_counts[pair.task_type] += 1
@@ -746,16 +845,25 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
             count += 1
         split_groups[split] = groups
         split_counts[split] = count
-    for left, right in (
-        ("train", "validation"),
-        ("train", "test"),
-        ("validation", "test"),
-    ):
-        overlap = split_groups[left] & split_groups[right]
-        if overlap:
-            errors.append(
-                f"leakage groups overlap between {left} and {right}: {sorted(overlap)}"
-            )
+    independent_groups = dict.fromkeys(split_names, 0)
+    for component in connected_indices([row[2] for row in decision_rows]):
+        member_splits = {decision_rows[index][0] for index in component}
+        if len(member_splits) == 1:
+            independent_groups[next(iter(member_splits))] += 1
+            continue
+        locations = [decision_rows[index][1] for index in component]
+        splits_by_key: dict[Identity, set[str]] = defaultdict(set)
+        for index in component:
+            split, _, keys = decision_rows[index]
+            for key in keys:
+                splits_by_key[key].add(split)
+        kinds = sorted(
+            {key[0] for key, splits in splits_by_key.items() if len(splits) > 1}
+        )
+        errors.append(
+            f"decision leakage between {', '.join(sorted(member_splits))} "
+            f"via {', '.join(kinds)}: {', '.join(locations)}"
+        )
     if split_counts.get("train", 0) == 0:
         errors.append("training split is empty")
     return {
@@ -764,6 +872,7 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
         "valid": not errors,
         "errors": errors,
         "split_counts": split_counts,
+        "split_independent_groups": independent_groups,
         "split_leakage_groups": {
             split: sorted(groups) for split, groups in split_groups.items()
         },
@@ -805,6 +914,8 @@ def export_dpo_dataset(
     raw_preference_pair_count = len(pairs)
     if completion_view not in {"full", "first_turn"}:
         raise ValueError("completion_view must be full or first_turn")
+    if preference_policy == PARETO_POLICY and completion_view != "first_turn":
+        raise ValueError("native Pareto export requires the first_turn completion view")
     portable_pairs: list[DPOPreferencePair] = []
     for pair in pairs:
         if require_direct_action:
@@ -873,15 +984,30 @@ def export_dpo_dataset(
             )
             continue
         portable_pairs.append(portable)
-    pairs = portable_pairs
-    splits = _split_groups(
-        pairs,
-        validation_ratio=validation_ratio,
-        test_ratio=test_ratio,
-        seed=seed,
-    )
-    if split_assignments is not None:
+    resolver = DecisionIdentities(output_dir)
+    pairs = [
+        pair.model_copy(
+            update={
+                "provenance": {
+                    **pair.provenance,
+                    "decision_prefix_sha256": resolver.prefix(pair),
+                }
+            }
+        )
+        for pair in portable_pairs
+    ]
+    identities = [resolver.keys(pair) for pair in pairs]
+    if split_assignments is None:
+        splits = _split_groups(
+            pairs,
+            identities=identities,
+            validation_ratio=validation_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+        )
+    else:
         splits = {"train": [], "validation": [], "test": []}
+        assignments = []
         for pair in pairs:
             assignment = split_assignments.get(pair.leakage_group)
             if assignment not in splits:
@@ -889,6 +1015,13 @@ def export_dpo_dataset(
                     f"pair is outside the frozen task partition: {pair.task_id}"
                 )
             splits[assignment].append(pair)
+            assignments.append(assignment)
+        for component in connected_indices(identities):
+            if len({assignments[index] for index in component}) > 1:
+                task_ids = sorted({pairs[index].task_id for index in component})
+                raise ValueError(
+                    f"frozen task partition crosses decision identities: {task_ids}"
+                )
     for split, split_pairs in splits.items():
         _write_jsonl(
             output_dir / f"{split}.jsonl",
@@ -926,7 +1059,7 @@ def export_dpo_dataset(
         "tool_pair_count": sum(bool(pair.tools) for pair in pairs),
         "multimodal_pair_count": sum(bool(pair.images) for pair in pairs),
         "split_counts": {split: len(rows) for split, rows in splits.items()},
-        "unique_leakage_groups": len({pair.leakage_group for pair in pairs}),
+        "unique_leakage_groups": len(connected_indices(identities)),
         "quality_margin": {
             "minimum_required": min_quality_margin,
             "minimum_observed": min(

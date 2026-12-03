@@ -129,16 +129,38 @@ def conflicts_with_accepted(
     source: RetrievedMemorySelection, accepted: list[AcceptedMemoryItem], stage: str
 ) -> bool:
     """Do not send incompatible spatial precedents in the same advice bundle."""
+    return _conflicts_with_relations(
+        source,
+        [
+            row
+            for item in accepted
+            for row in scoped_relations(item.source, item.adaptation)
+        ],
+        stage,
+    )
+
+
+def selection_conflicts(
+    first: RetrievedMemorySelection, second: RetrievedMemorySelection, stage: str
+) -> bool:
+    """Veto both directions before choosing a subset of unadapted records."""
+    return _conflicts_with_relations(
+        first, second.spatial_relations, stage
+    ) or _conflicts_with_relations(second, first.spatial_relations, stage)
+
+
+def _conflicts_with_relations(
+    source: RetrievedMemorySelection, relations: list[dict], stage: str
+) -> bool:
     rows = []
-    for item in accepted:
-        for relation in scoped_relations(item.source, item.adaptation):
-            cardinality = relation.get("cardinality") or {}
-            row = {
+    for relation in relations:
+        cardinality = relation.get("cardinality") or {}
+        row = {
                 key: value
                 for key, value in cardinality.items()
                 if not key.startswith(("subject_", "target_"))
             }
-            row.update(
+        row.update(
                 {
                     "constraint_id": item.source.memory_id,
                     "relation": relation.get("relation_type"),
@@ -146,11 +168,11 @@ def conflicts_with_accepted(
                     "targets": {"category": relation.get("target_role")},
                 }
             )
-            if "subject_count" in cardinality:
-                row["subjects"]["count"] = cardinality["subject_count"]
-            if "target_count" in cardinality:
-                row["targets"]["count"] = cardinality["target_count"]
-            rows.append(row)
+        if "subject_count" in cardinality:
+            row["subjects"]["count"] = cardinality["subject_count"]
+        if "target_count" in cardinality:
+            row["targets"]["count"] = cardinality["target_count"]
+        rows.append(row)
     return bool(
         source_conflicts(
             source, StageRelationContext(stage=stage, hard_constraints=rows)

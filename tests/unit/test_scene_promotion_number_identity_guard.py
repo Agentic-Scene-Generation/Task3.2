@@ -16,19 +16,54 @@ from scenesmith.scene_expert.slow_memory.evaluation import (
 
 
 def _metrics(model: str, score: float) -> dict:
+    passing = model == "adapter" and score > 0.7
+    source = "synthetic-identical-source"
     return {
         "run_id": "synthetic-" + model,
         "quality_comparison_ready": True,
-        "experiment_identity": {"models": ["synthetic-" + model]},
-        "code_provenance": {"source_bundle_hash": "synthetic-identical-source"},
-        "memory_identity": {"memory_bank_ids": ["synthetic-frozen-bank"]},
+        "assignment_inventory_complete": True,
+        "experiment_identity": {
+            "models": ["synthetic-" + model],
+            "control_signatures": ["same"],
+        },
+        "code_provenance": {"source_bundle_hash": source},
+        "memory_identity": {
+            "memory_bank_ids": ["synthetic-frozen-bank"],
+            "snapshot_fingerprints": ["snapshot"],
+            "snapshot_revisions": [1],
+            "frozen_all_unchanged": True,
+        },
         "scenes": [
             {
                 "case_id": f"synthetic-{index}",
                 "prompt": f"synthetic prompt {index}",
                 "status": "completed",
-                "hard_constraint_pass": False,
-                "sceneexpert_pass_scene": False,
+                "hard_constraint_pass": passing and index != 0,
+                "sceneexpert_pass_scene": passing and index != 0,
+                "shared_base_fingerprint": f"base-{index}",
+                "compiled_input_fingerprint": f"compiled-{index}",
+                "task_spec_fingerprint": f"task-{index}",
+                "intent_contract_fingerprint": f"intent-{index}",
+                "control_signature": "same",
+                "source_bundle_hash": source,
+                "checkpoint_stage": "furniture",
+                "initial_checkpoints": {
+                    "furniture": [{"fingerprint": f"checkpoint-{index}"}]
+                },
+                "runtime_identity": {"software": {"runtime": "same"}},
+                "memory_snapshot_fingerprint": "snapshot",
+                "memory_snapshot_revision": 1,
+                "memory_read_only": True,
+                "memory_snapshot_unchanged": True,
+                "model_routing": {
+                    "wire_inventory_complete": True,
+                    "wire_index_sha256": "b" * 64,
+                    "base_model_sha256": "c" * 64,
+                    "adapter_sha256": "d" * 64 if model == "adapter" else None,
+                    "initial_requests": 1,
+                    "initial_adapter_requests": int(model == "adapter"),
+                    "non_initial_adapter_requests": 0,
+                },
                 "critic_score": score,
                 "relation_satisfaction": score,
             }
@@ -49,10 +84,10 @@ def _gate(before: dict, after: dict) -> dict:
     return evaluate_scene_level_promotion(before, after, thresholds=_thresholds())
 
 
-def test_finite_unique_control_keeps_the_existing_relative_policy() -> None:
+def test_valid_control_and_verified_scene_gain() -> None:
     result = _gate(_metrics("base", 0.7), _metrics("adapter", 0.72))
     assert result["promotable"] is True
-    assert result["summary"]["candidate_scene_pass_rate"] == 0.0
+    assert result["summary"]["candidate_scene_pass_rate"] == 0.95
 
 
 @pytest.mark.parametrize("field", ["critic_score", "relation_satisfaction"])
@@ -98,10 +133,43 @@ def test_duplicate_case_is_rejected_regardless_of_row_order(side: str, last: boo
     assert any("duplicate case_id synthetic-0" in item for item in result["failures"])
 
 
-def test_null_metric_retains_existing_missing_evidence_policy() -> None:
+def test_null_metric_counts_as_missing_bilateral_evidence() -> None:
     before, after = _metrics("base", 0.7), _metrics("adapter", 0.72)
     after["scenes"][0]["critic_score"] = None
-    assert _gate(before, after)["promotable"] is True
+    result = _gate(before, after)
+    assert result["promotable"] is False
+    assert result["summary"]["paired_cases"] == 20
+    assert result["summary"]["valid_critic_pairs"] == 19
+
+
+def test_snapshot_or_decision_checkpoint_drift_blocks_promotion() -> None:
+    for field in ("memory_snapshot_fingerprint", "initial_checkpoints"):
+        before, after = _metrics("base", 0.7), _metrics("adapter", 0.8)
+        after["scenes"][0][field] = "different"
+        assert not _gate(before, after)["promotable"]
+
+
+def test_single_numeric_pair_does_not_satisfy_twenty_pair_threshold() -> None:
+    before, after = _metrics("base", 0.7), _metrics("adapter", 0.8)
+    for row in after["scenes"][1:]:
+        row["critic_score"] = None
+        row["relation_satisfaction"] = None
+    result = _gate(before, after)
+    assert not result["promotable"]
+    assert (
+        result["summary"]["valid_critic_pairs"]
+        == result["summary"]["valid_relation_pairs"]
+        == 1
+    )
+
+
+def test_critic_gain_without_a_whole_scene_gain_is_insufficient() -> None:
+    before, after = _metrics("base", 0.7), _metrics("adapter", 0.8)
+    for row in after["scenes"]:
+        row["sceneexpert_pass_scene"] = False
+    result = _gate(before, after)
+    assert not result["promotable"]
+    assert any("whole-scene" in item for item in result["failures"])
 
 
 def test_finite_operands_with_overflowed_delta_cannot_pass() -> None:

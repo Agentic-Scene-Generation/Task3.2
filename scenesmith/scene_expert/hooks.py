@@ -37,7 +37,10 @@ from scenesmith.scene_expert.config_utils import (
 from scenesmith.scene_expert.context_bundle import build_stage_context_bundle
 from scenesmith.scene_expert.evaluation_inputs import FrozenCompiledInputStore
 from scenesmith.scene_expert.experiment_identity import (
+    FURNITURE_INITIAL_ADAPTER_DIMENSION,
     MEMORY_RETRIEVAL_EVALUATION_DIMENSION,
+    MEMORY_SELECTION_EVALUATION_DIMENSION,
+    SELECTION_ARMS,
     shared_base_scene_identity as _shared_base_scene_identity,
     stable_config_hash as _stable_config_hash,
     stable_control_signature as _stable_control_signature,
@@ -3263,6 +3266,9 @@ def build_hook_runner(
         str(evaluation_cfg.get("controlled_dimension") or "").strip().casefold()
     )
     evaluation_arm = str(evaluation_cfg.get("arm") or "").strip().casefold()
+    evaluation_start_mode = str(evaluation_cfg.get("start_mode") or "checkpoint")
+    injection_cfg = memory_cfg.get("injection_budget", {}) or {}
+    selection_mode = str(injection_cfg.get("selection_mode") or "priority")
     require_frozen_memory = _cfg_bool(
         evaluation_cfg.get("require_frozen_memory"), False
     )
@@ -3301,18 +3307,36 @@ def build_hook_runner(
             raise ValueError("Paired Memory evaluation requires scene_expert.mode=full")
         if not evaluation_pair_id:
             raise ValueError("Paired Memory evaluation requires a non-empty pair_id")
-        if evaluation_dimension != MEMORY_RETRIEVAL_EVALUATION_DIMENSION:
+        if evaluation_dimension == MEMORY_RETRIEVAL_EVALUATION_DIMENSION:
+            if (
+                evaluation_arm not in {"memory_off", "memory_on"}
+                or selection_mode != "priority"
+            ):
+                raise ValueError(
+                    "Retrieval evaluation requires memory_off/on with priority selection"
+                )
+            retrieval_expected = evaluation_arm == "memory_on"
+        elif evaluation_dimension == MEMORY_SELECTION_EVALUATION_DIMENSION:
+            if selection_mode != SELECTION_ARMS.get(evaluation_arm):
+                raise ValueError("Selection evaluation arm and selection mode disagree")
+            retrieval_expected = True
+        elif evaluation_dimension == FURNITURE_INITIAL_ADAPTER_DIMENSION:
+            if (
+                evaluation_arm not in {"base", "adapter"}
+                or selection_mode != "coverage_exact"
+            ):
+                raise ValueError(
+                    "Adapter evaluation requires base/adapter with exact selection"
+                )
+            retrieval_expected = True
+        else:
             raise ValueError(
-                "Paired Memory evaluation supports only controlled_dimension="
-                f"{MEMORY_RETRIEVAL_EVALUATION_DIMENSION!r}"
+                f"Unsupported evaluation dimension: {evaluation_dimension!r}"
             )
-        if evaluation_arm not in {"memory_off", "memory_on"}:
-            raise ValueError(
-                "Paired Memory evaluation arm must be 'memory_off' or 'memory_on'"
-            )
+        if evaluation_start_mode not in {"checkpoint", "text"}:
+            raise ValueError("Paired evaluation start_mode must be checkpoint or text")
         if not require_frozen_memory:
             raise ValueError("Paired Memory evaluation requires a frozen Memory bank")
-        retrieval_expected = evaluation_arm == "memory_on"
         if component_flags["fast_memory_retrieval"] != retrieval_expected:
             raise ValueError(
                 "Evaluation arm and fast_memory_retrieval component disagree"
@@ -3433,11 +3457,11 @@ def build_hook_runner(
                 f"Unsupported SceneExpert memory retriever_type={retriever_type!r}. "
                 "Use 'lexical' or 'hybrid'."
             )
-        injection_cfg = memory_cfg.get("injection_budget", {}) or {}
         retriever = BudgetedMemoryRetriever(
             retriever,
             store=memory_store,
             policy=MemoryInjectionPolicy(
+                mode=selection_mode,
                 max_total_records=_cfg_int(injection_cfg.get("max_total_records"), 3),
                 max_success_cases=_cfg_int(injection_cfg.get("max_success_cases"), 1),
                 max_failure_cases=_cfg_int(injection_cfg.get("max_failure_cases"), 1),
@@ -3730,12 +3754,25 @@ def build_hook_runner(
         if resume_from_path
         else {}
     )
+    if evaluation_requested and evaluation_start_mode == "text":
+        if resume_from_path or start_stage != "floor_plan":
+            raise ValueError("Text-start evaluation requires a fresh floor-plan stage")
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                [scene_id, prompt], ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+        ).hexdigest()
+        shared_base_identity = {
+            "fingerprint": f"sceneexpert.text_start.v1:{fingerprint}"
+        }
     evaluation_contract = (
         {
             "schema_version": "sceneexpert.memory_evaluation_contract.v1",
             "pair_id": evaluation_pair_id,
             "controlled_dimension": evaluation_dimension,
             "arm": evaluation_arm,
+            "start_mode": evaluation_start_mode,
+            "selection_mode": selection_mode,
             "require_frozen_memory": require_frozen_memory,
             "fast_memory_retrieval_enabled": component_flags["fast_memory_retrieval"],
             "memory_writer_enabled": component_flags["memory_writer"],

@@ -40,6 +40,7 @@ evaluation:
   pair_id: "${oc.env:SCENEEXPERT_EVAL_PAIR_ID,''}"
   controlled_dimension: "${oc.env:SCENEEXPERT_EVAL_DIMENSION,''}"
   arm: "${oc.env:SCENEEXPERT_EVAL_ARM,''}"
+  start_mode: "${oc.env:SCENEEXPERT_EVAL_START_MODE,checkpoint}"
   require_frozen_memory: ${oc.env:SCENEEXPERT_EVAL_REQUIRE_FROZEN_MEMORY,false}
   # Pair-scoped, cross-arm cache for the exact TaskCompiler and critic intent
   # inputs. The controlled pair launcher sets this automatically.
@@ -177,6 +178,7 @@ memory:
   # Retrieval may recall several candidates for audit, but only this bounded,
   # cross-bank set can reach GlobalPlanner or a native designer prompt.
   injection_budget:
+    selection_mode: ${oc.env:SCENEEXPERT_MEMORY_SELECTION_MODE,priority}
     max_total_records: ${oc.env:SCENEEXPERT_MEMORY_MAX_TOTAL_RECORDS,3}
     max_success_cases: ${oc.env:SCENEEXPERT_MEMORY_INJECT_MAX_SUCCESS,1}
     max_failure_cases: ${oc.env:SCENEEXPERT_MEMORY_INJECT_MAX_FAILURE,1}

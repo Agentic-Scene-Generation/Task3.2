@@ -142,6 +142,44 @@ def test_incomplete_run_keeps_outcome_comparison_but_guards_quality_claim() -> N
     assert "treatment_not_quality_ready" in result["data_quality_warnings"]
 
 
+def test_zero_delivery_stays_in_assignment_and_terminal_denominators() -> None:
+    before = _run("cold", ready=True, time_sec=100, critic=0.8)
+    after = _run("warm", ready=True, time_sec=80, critic=0.9)
+    for key in (
+        "memory_retrieved_stages",
+        "memory_injection_verified_stages",
+        "memory_cross_task_verified_stages",
+    ):
+        after["scenes"][0][key] = []
+    result = compare_run_metrics(before, after)
+    assert result["outcome_comparison_ready"]
+    assert not result["memory_mechanism_observed"]
+    assert result["summary"]["terminal_outcome_pairs"] == 1
+
+    after["scenes"][0]["status"] = "missing"
+    result = compare_run_metrics(before, after)
+    assert result["assignment_comparison_ready"]
+    assert not result["outcome_comparison_ready"]
+    assert result["summary"]["unknown_outcome_pairs"] == 1
+
+
+def test_selection_comparison_requires_declared_mode_in_each_case() -> None:
+    before = _run("cold", ready=True, time_sec=100, critic=0.8)
+    after = _run("warm", ready=True, time_sec=80, critic=0.9)
+    for run, arm, mode in (
+        (before, "greedy", "coverage_greedy"),
+        (after, "exact", "coverage_exact"),
+    ):
+        run["evaluation_contract"].update(
+            controlled_dimensions=["fast_memory_selection"], arms=[arm]
+        )
+        run["scenes"][0]["component_flags"]["fast_memory_retrieval"] = True
+        run["scenes"][0]["memory_selection_mode"] = mode
+    assert compare_run_metrics(before, after)["outcome_comparison_ready"]
+    after["scenes"][0]["memory_selection_mode"] = "priority"
+    assert not compare_run_metrics(before, after)["outcome_comparison_ready"]
+
+
 def test_changed_memory_snapshot_blocks_causal_comparison() -> None:
     baseline = _run("cold", ready=True, time_sec=100.0, critic=0.8)
     treatment = _run("warm", ready=True, time_sec=80.0, critic=0.9)

@@ -91,6 +91,53 @@ def _png_evidence(path: Path, resolution: int) -> dict[str, Any]:
     return {"path": str(path), "sha256": digest.hexdigest(), "dimensions": dimensions}
 
 
+def inspect_final_views(
+    blend: Path,
+    *,
+    output: Path,
+    project_root: Path,
+    resolution: int = 1536,
+    samples: int = 4,
+    engine: str = "eevee",
+) -> dict[str, Any]:
+    """Check the fixed camera artifacts against the exact saved house input."""
+    blend = blend.resolve()
+    if not blend.is_relative_to(output):
+        raise ValueError("Combined house checkpoint escapes arm output")
+    if not blend.is_file() or blend.stat().st_size == 0:
+        raise ValueError("Expected one nonempty combined house checkpoint")
+    view_root = blend.parent.parent / "critic_final_views"
+    manifest_path = view_root / "render_manifest.json"
+    if not manifest_path.resolve().is_relative_to(output):
+        raise ValueError("Final render manifest escapes arm output")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if not isinstance(manifest, dict):
+        raise ValueError("Final render manifest must be an object")
+    if _inside(manifest.get("input"), output, project_root) != blend:
+        raise ValueError("Final render manifest names another checkpoint")
+    if (
+        type(manifest.get("resolution")) is not int
+        or manifest["resolution"] != resolution
+        or type(manifest.get("samples")) is not int
+        or manifest["samples"] != samples
+        or manifest.get("engine") != engine
+        or manifest.get("renderer") != "BlenderRenderer.render_agent_observation_views"
+    ):
+        raise ValueError("Final render settings differ from the expected protocol")
+    renders = manifest.get("renders")
+    if not isinstance(renders, list) or len(renders) != 2:
+        raise ValueError("Expected exactly two final camera paths")
+    paths = [_inside(value, view_root, project_root) for value in renders]
+    expected = {view_root / name for name in FINAL_VIEW_NAMES.values()}
+    if len(set(paths)) != 2 or set(paths) != expected:
+        raise ValueError("Final camera identities are missing or duplicated")
+    return {
+        "final_views": [_png_evidence(path, resolution) for path in paths],
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+    }
+
+
 def check_native_pair_completion(
     report: dict[str, Any],
     *,
@@ -145,38 +192,16 @@ def check_native_pair_completion(
                 raise ValueError("Arm output roots must be distinct scene runs")
             outputs.add(output)
             blends = sorted(output.glob("scene_*/combined_house/house.blend"))
-            if len(blends) != 1 or not blends[0].is_file() or blends[0].stat().st_size == 0:
+            if len(blends) != 1:
                 raise ValueError("Expected one nonempty combined house checkpoint")
-            blend = blends[0].resolve()
-            if not blend.is_relative_to(output):
-                raise ValueError("Combined house checkpoint escapes arm output")
-            view_root = blend.parent.parent / "critic_final_views"
-            manifest_path = view_root / "render_manifest.json"
-            if not manifest_path.resolve().is_relative_to(output):
-                raise ValueError("Final render manifest escapes arm output")
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("Final render manifest must be an object")
-            if _inside(manifest.get("input"), output, project_root) != blend:
-                raise ValueError("Final render manifest names another checkpoint")
-            if (
-                type(manifest.get("resolution")) is not int
-                or manifest["resolution"] != resolution
-                or type(manifest.get("samples")) is not int
-                or manifest["samples"] != samples
-                or manifest.get("engine") != engine
-                or manifest.get("renderer") != "BlenderRenderer.render_agent_observation_views"
-            ):
-                raise ValueError("Final render settings differ from the expected protocol")
-            renders = manifest.get("renders")
-            if not isinstance(renders, list) or len(renders) != 2:
-                raise ValueError("Expected exactly two final camera paths")
-            paths = [_inside(value, view_root, project_root) for value in renders]
-            expected = {view_root / name for name in FINAL_VIEW_NAMES.values()}
-            if len(set(paths)) != 2 or set(paths) != expected:
-                raise ValueError("Final camera identities are missing or duplicated")
-            item["final_views"] = [_png_evidence(path, resolution) for path in paths]
-            item["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            item.update(inspect_final_views(
+                blends[0],
+                output=output,
+                project_root=project_root,
+                resolution=resolution,
+                samples=samples,
+                engine=engine,
+            ))
         except (OSError, ValueError, TypeError, struct.error) as error:
             failures.append(f"{arm}: {error}")
     complete = not failures

@@ -32,6 +32,8 @@ INSTRUCTION = (
     "root episode_ids supply context only, or code binds same-snapshot context. "
     "Stage reports and episode-specific outcomes are authoritative, not task "
     "inventories or retrieved advice. Omitted evidence is unknown, not passing. "
+    "For repeated stages cite one visible stage_evidence_id or bind the exact "
+    "placement episodes. "
     "Local pair passes do not certify a failed stage. Include a supported placement action. "
     "Final geometry does not prove an optimal layout or a successful repair. "
     "If no supported method exists, return empty arrays and explain noop_reason.\n"
@@ -50,6 +52,23 @@ def encoded(value: Any) -> str:
 def byte_size(value: Any) -> int:
     """Measure serialized bytes without estimating language-specific tokens."""
     return len(encoded(value).encode("utf-8"))
+
+
+def stage_evidence_id(row: dict[str, Any]) -> str:
+    """Bind an observed stage row to its snapshot and result, independent of order."""
+    return evidence_hash(
+        {
+            key: row.get(key)
+            for key in (
+                "stage",
+                "scene_state_path",
+                "verify_report",
+                "repair_actions",
+                "execution_evidence",
+                "relation_context",
+            )
+        }
+    )
 
 
 def _small(value: Any, limit: int = 2048) -> Any:
@@ -165,10 +184,15 @@ def build_writer_prompt(
     omitted: list[dict] = []
     stage_details = []
     for index, stage in enumerate(evidence.get("stages") or []):
+        if not isinstance(stage, dict):
+            continue
         report = stage.get("verify_report") or {}
+        if not isinstance(report, dict):
+            report = {}
         compact = {
             "stage": stage.get("stage"),
             "attempt_index": index,
+            "stage_evidence_id": stage_evidence_id(stage),
             "verify_report": {
                 k: _small(report.get(k))
                 for k in ("pass_stage", "score_source", "scores", "visual_scores")
@@ -277,6 +301,9 @@ def build_writer_prompt(
         "eligible_episode_ids": eligible_ids,
         "selected_episode_ids": selected_ids,
         "selected_critic_ids": selected_critic_ids,
+        "selected_stage_evidence_ids": [
+            stage["stage_evidence_id"] for stage in projected["stages"]
+        ],
         "omissions": omitted,
         "has_catalog": has_catalog,
     }

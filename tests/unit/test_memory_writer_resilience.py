@@ -16,6 +16,7 @@ from scenesmith.scene_expert.memory.schemas import (
 )
 from scenesmith.scene_expert.memory.store import FastMemoryStore
 from scenesmith.scene_expert.memory.writer import MemoryWriter
+from scenesmith.scene_expert.memory.writer_prompt import stage_evidence_id
 from scenesmith.scene_expert.schemas import (
     FullVerifyReport,
     SceneTaskSpec,
@@ -134,6 +135,43 @@ class _FakeStructuredClient:
 
 
 class MemoryWriterResilienceTest(unittest.TestCase):
+
+    def test_explicit_stage_binding_survives_reversed_attempt_order(self) -> None:
+        passing = _evidence(stage_passed=True)
+        fail_row = _evidence(stage_passed=False)["stages"][0]
+        fail_row["scene_state_path"] = "/tmp/scene/furniture_retry"
+        pass_row = passing["stages"][0]
+        binding = stage_evidence_id(pass_row)
+        response = MemoryWriterResponse(
+            success_cases=[
+                SuccessMemoryCandidate(
+                    stage="furniture",
+                    stage_evidence_id=binding,
+                    successful_pattern=[
+                        "Place the required anchor before surrounding furniture."
+                    ],
+                )
+            ]
+        )
+        writer = MemoryWriter(
+            model="qwen",
+            llm_client=_FakeStructuredClient(StructuredLLMResult(value=response)),
+        )
+        for stages in ([pass_row, fail_row], [fail_row, pass_row]):
+            operations = writer.write(
+                "Trace: trace_000001",
+                _full_report(),
+                evidence_payload={**passing, "stages": stages},
+            )
+            self.assertEqual(1, len(operations))
+            self.assertEqual(
+                binding, operations[0].content["provenance"]["stage_evidence_id"]
+            )
+            self.assertEqual(
+                pass_row["scene_state_path"],
+                operations[0].content["provenance"]["scene_state_path"],
+            )
+
     def test_trace_evidence_has_globally_scoped_run_locator(self) -> None:
         with TemporaryDirectory() as temp_dir:
             logger = TraceLogger(

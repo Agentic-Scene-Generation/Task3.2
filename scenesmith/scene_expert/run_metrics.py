@@ -13,6 +13,7 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import statistics
 
 from collections import Counter
@@ -212,11 +213,12 @@ def _as_int(value: Any) -> int:
 
 
 def _as_float(value: Any) -> float | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -672,7 +674,8 @@ def _critic_metrics(scene_dir: Path, warnings: list[str]) -> dict[str, Any]:
     score_sum = 0.0
     score_weight = 0
     for summary in summaries:
-        score = _as_float(summary.get("score"))
+        raw_score = summary.get("score")
+        score = _as_float(raw_score) if type(raw_score) in (int, float) else None
         weight = _as_int(summary.get("effective_checks"))
         if score is not None and weight > 0:
             score_sum += score * weight
@@ -976,6 +979,8 @@ def _scene_metrics(
             evaluation_contract.get("controlled_dimension") or ""
         ),
         "evaluation_arm": str(evaluation_contract.get("arm") or ""),
+        "evaluation_start_mode": str(evaluation_contract.get("start_mode") or ""),
+        "memory_selection_mode": str(evaluation_contract.get("selection_mode") or ""),
         "evaluation_require_frozen_memory": evaluation_contract.get(
             "require_frozen_memory"
         ),

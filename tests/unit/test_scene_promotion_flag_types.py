@@ -10,28 +10,7 @@ import pytest
 
 from scenesmith.scene_expert.run_metrics import collect_run_metrics
 from scenesmith.scene_expert.slow_memory.evaluation import evaluate_scene_level_promotion
-
-
-def _metrics(model: str, score: float) -> dict:
-    return {
-        "run_id": "synthetic-" + model,
-        "quality_comparison_ready": True,
-        "experiment_identity": {"models": [model]},
-        "code_provenance": {"source_bundle_hash": "synthetic-identical-source"},
-        "memory_identity": {"memory_bank_ids": ["synthetic-frozen-bank"]},
-        "scenes": [
-            {
-                "case_id": f"synthetic-{index}",
-                "prompt": f"synthetic prompt {index}",
-                "status": "completed",
-                "hard_constraint_pass": False,
-                "sceneexpert_pass_scene": False,
-                "critic_score": score,
-                "relation_satisfaction": score,
-            }
-            for index in range(20)
-        ],
-    }
+from tests.unit.test_scene_promotion_number_identity_guard import _metrics
 
 
 def _gate(before: dict, after: dict) -> dict:
@@ -46,12 +25,11 @@ def _gate(before: dict, after: dict) -> dict:
     )
 
 
-def test_valid_boolean_evidence_keeps_existing_relative_gate_policy() -> None:
-    """Type validation adds no new absolute pass-rate requirement."""
+def test_valid_boolean_evidence_allows_controlled_gain() -> None:
     result = _gate(_metrics("base", 0.7), _metrics("adapter", 0.8))
     assert result["promotable"] is True
-    assert result["summary"]["candidate_scene_pass_rate"] == 0.0
-    assert result["summary"]["candidate_hard_pass_rate"] == 0.0
+    assert result["summary"]["candidate_scene_pass_rate"] == 0.95
+    assert result["summary"]["candidate_hard_pass_rate"] == 0.95
 
 
 @pytest.mark.parametrize("side", ["baseline", "candidate"])
@@ -86,12 +64,16 @@ def test_malformed_pass_flags_cannot_create_promotion_evidence(
     assert result["pairs"][0]["candidate_hard_pass"] is False
 
 
-def test_null_and_missing_pass_flags_keep_legacy_unknown_behavior() -> None:
+def test_null_and_missing_pass_flags_hold_promotion() -> None:
     before, after = _metrics("base", 0.7), _metrics("adapter", 0.8)
     for metrics in (before, after):
         metrics["scenes"][0]["sceneexpert_pass_scene"] = None
         del metrics["scenes"][0]["hard_constraint_pass"]
-    assert _gate(before, after)["promotable"] is True
+    result = _gate(before, after)
+    assert result["promotable"] is False
+    assert any(
+        "incomplete typed whole-scene evidence" in item for item in result["failures"]
+    )
 
 
 def _write_run(root: Path, final_flag: object, stage_flag: object) -> None:

@@ -40,7 +40,22 @@ _VOLATILE_CONFIG_KEYS = frozenset(
 )
 
 MEMORY_RETRIEVAL_EVALUATION_DIMENSION = "fast_memory_retrieval"
-_SUPPORTED_CONTROLLED_DIMENSIONS = frozenset({MEMORY_RETRIEVAL_EVALUATION_DIMENSION})
+MEMORY_SELECTION_EVALUATION_DIMENSION = "fast_memory_selection"
+FURNITURE_INITIAL_ADAPTER_DIMENSION = "furniture_initial_adapter"
+SELECTION_ARMS = {
+    "priority": "priority",
+    "greedy": "coverage_greedy",
+    "exact": "coverage_exact",
+}
+EVALUATION_PAIRS = {
+    "A-B": (MEMORY_RETRIEVAL_EVALUATION_DIMENSION, "memory_off", "memory_on"),
+    "B-C": (MEMORY_SELECTION_EVALUATION_DIMENSION, "priority", "exact"),
+    "Bprime-C": (MEMORY_SELECTION_EVALUATION_DIMENSION, "greedy", "exact"),
+    "C-D": (FURNITURE_INITIAL_ADAPTER_DIMENSION, "base", "adapter"),
+}
+_SUPPORTED_CONTROLLED_DIMENSIONS = frozenset(
+    pair[0] for pair in EVALUATION_PAIRS.values()
+)
 
 
 def stable_config_hash(cfg_dict: dict[str, Any]) -> str:
@@ -150,9 +165,64 @@ def stable_control_signature(
         # two otherwise identical arms appear semantically different.
         scene_expert_cfg.pop("evaluation", None)
         components = scene_expert_cfg.get("components")
-        if isinstance(components, dict):
+        if dimension == MEMORY_RETRIEVAL_EVALUATION_DIMENSION and isinstance(
+            components, dict
+        ):
             components.pop(MEMORY_RETRIEVAL_EVALUATION_DIMENSION, None)
+        if dimension == MEMORY_SELECTION_EVALUATION_DIMENSION:
+            memory = scene_expert_cfg.get("memory")
+            budget = (
+                memory.get("injection_budget") if isinstance(memory, dict) else None
+            )
+            if isinstance(budget, dict):
+                budget.pop("selection_mode", None)
     return stable_experiment_signature(controlled)
+
+
+def initial_checkpoint_fingerprint(row: dict[str, Any]) -> str:
+    """Return the one recorded decision-state fingerprint or an empty value."""
+    stage = row.get("checkpoint_stage")
+    checkpoints = row.get("initial_checkpoints")
+    if not isinstance(stage, str) or not stage or not isinstance(checkpoints, dict):
+        return ""
+    records = checkpoints.get(stage)
+    if not isinstance(records, list) or not records:
+        return ""
+    fingerprints = [
+        record.get("fingerprint") if isinstance(record, dict) else None
+        for record in records
+    ]
+    first = fingerprints[0]
+    return (
+        first
+        if isinstance(first, str)
+        and first.strip()
+        and all(x == first for x in fingerprints)
+        else ""
+    )
+
+
+def matching_decision_start(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Keep text-start and a reused physical decision checkpoint distinct."""
+    mode = before.get("evaluation_start_mode") or "checkpoint"
+    if mode != (after.get("evaluation_start_mode") or "checkpoint"):
+        return False
+    stage = before.get("checkpoint_stage")
+    if stage != after.get("checkpoint_stage"):
+        return False
+    if mode == "text":
+        return stage == "floor_plan" and all(
+            str(row.get("shared_base_fingerprint") or "").startswith(
+                "sceneexpert.text_start.v1:"
+            )
+            for row in (before, after)
+        )
+    checkpoint = initial_checkpoint_fingerprint(before)
+    return (
+        mode == "checkpoint"
+        and bool(checkpoint)
+        and checkpoint == initial_checkpoint_fingerprint(after)
+    )
 
 
 def shared_base_scene_identity(

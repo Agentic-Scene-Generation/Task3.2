@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+from uuid import uuid4
 
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -22,6 +23,10 @@ from openai import APIConnectionError, AsyncOpenAI, Omit, OpenAI
 from PIL import Image
 
 from scenesmith.agent_utils.thinking import openrouter_extra_body
+from scenesmith.utils.tool_response_integrity import (
+    ToolResponseIntegrityError,
+    validate_tool_response,
+)
 
 console_logger = logging.getLogger(__name__)
 
@@ -259,12 +264,7 @@ async def reasoning_persistence_context(
     ``asyncio.to_thread`` calls. Missing or in-memory paths are no-ops.
     """
     provider = reasoning_persistence_provider()
-    if (
-        not reasoning_persistence_enabled()
-        or provider == "disabled"
-        or db_path is None
-        or str(db_path) == ":memory:"
-    ):
+    if db_path is None or str(db_path) == ":memory:":
         yield
         return
 
@@ -272,7 +272,8 @@ async def reasoning_persistence_context(
     # These are tiny, bounded SQLite operations (1s busy timeout). Running them
     # inline avoids an observed CPython/Blender runtime failure where
     # ``asyncio.to_thread`` completes the worker call but never wakes the loop.
-    _ensure_reasoning_schema(path, provider)
+    if reasoning_persistence_enabled() and provider != "disabled":
+        _ensure_reasoning_schema(path, provider)
     token = _reasoning_persistence_ctx.set(
         ReasoningPersistenceContext(session_id=session_id, db_path=path)
     )
@@ -1021,6 +1022,42 @@ def _stream_retry_warning(
     )
 
 
+def _guard_native_chat_response(response: Any, kwargs: dict[str, Any]) -> None:
+    """Quarantine invalid responses before the SDK appends or dispatches them."""
+    ctx = _reasoning_persistence_ctx.get()
+    tools = kwargs.get("tools")
+    if ctx is None or not isinstance(tools, (list, tuple)) or not tools:
+        return
+    try:
+        validate_tool_response(response)
+    except ToolResponseIntegrityError as exc:
+        path = (
+            ctx.db_path.parent / "quarantined_chat_completions" / f"{uuid4().hex}.json"
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "schema_version": "sceneexpert.quarantined_chat_completion.v1",
+                        "session_id": ctx.session_id,
+                        "error": str(exc),
+                        "dispatch": "rejected_before_tool_dispatch",
+                        "response": _to_jsonable(response),
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    default=str,
+                )
+        except (OSError, ValueError, TypeError) as write_error:
+            console_logger.warning(
+                "Saving quarantined tool response failed: %s",
+                type(write_error).__name__,
+            )
+            raise exc from write_error
+        raise ToolResponseIntegrityError(f"{exc}; quarantined_response={path}") from exc
+
+
 class _SyncCompletionsWrapper:
     def __init__(
         self,
@@ -1072,6 +1109,8 @@ class _SyncCompletionsWrapper:
         else:
             response = self._completions.create(*args, **kwargs)
 
+        if stream_reason is not None or kwargs.get("stream") is not True:
+            _guard_native_chat_response(response, kwargs)
         _persist_response_sync(
             response,
             api_kind="chat",
@@ -1134,6 +1173,8 @@ class _AsyncCompletionsWrapper:
                     await asyncio.sleep(delay)
         else:
             response = await self._completions.create(*args, **kwargs)
+        if stream_reason is not None or kwargs.get("stream") is not True:
+            _guard_native_chat_response(response, kwargs)
         await _persist_response_async(
             response,
             api_kind="chat",

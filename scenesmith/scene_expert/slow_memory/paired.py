@@ -274,6 +274,13 @@ def validate_candidate_artifacts(
                 "relative_profile"
             ] != report_profile(read_json(group / name / "report.json")):
                 reasons.append(f"{name}_relative_profile_mismatch")
+        if "native_obligation_outcomes" in record.evidence.details:
+            from scenesmith.scene_expert.slow_memory.pareto import obligation_outcomes
+
+            if record.evidence.details[
+                "native_obligation_outcomes"
+            ] != obligation_outcomes(read_json(group / name / "report.json")):
+                reasons.append(f"{name}_native_obligation_outcomes_mismatch")
         if (
             record.task_type != "designer_initial"
             or record.stage != "furniture"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -59,6 +60,7 @@ from scenesmith.scene_expert.memory.writer_prompt import (
     WriterPromptBudgetError,
     build_writer_prompt,
     byte_size,
+    stage_evidence_id,
 )
 from scenesmith.scene_expert.schemas import FullVerifyReport
 from scenesmith.scene_expert.structured_llm import (
@@ -306,6 +308,7 @@ class MemoryWriter:
         evidence = dict(evidence_payload or {})
         self._prompt_attempts: list[dict] = []
         self._visible_episode_ids: set[str] | None = None
+        self._visible_stage_evidence_ids: set[str] | None = None
         # Save the complete source before any model request, including failure.
         if self._debug_dir is not None:
             self._debug_dir.mkdir(parents=True, exist_ok=True)
@@ -549,7 +552,10 @@ class MemoryWriter:
         context = self._canonical_context(evidence_payload, trace_summary)
         ops: list[MemoryUpdateOp] = []
         self.last_trace["placement_candidate_decisions"] = []
+        self.last_trace["stage_binding_rejections"] = []
         for candidate in response.success_cases:
+            if not self._valid_stage_binding(candidate, context):
+                continue
             content = self._success_content(candidate, context, full_report)
             if not self._bind_placement(
                 content, candidate, evidence_payload, failure=False
@@ -559,6 +565,8 @@ class MemoryWriter:
                 MemoryUpdateOp(op="ADD", memory_type="success_case", content=content)
             )
         for candidate in response.failure_cases:
+            if not self._valid_stage_binding(candidate, context):
+                continue
             content = self._failure_content(candidate, context)
             if not self._bind_placement(
                 content, candidate, evidence_payload, failure=True
@@ -568,6 +576,8 @@ class MemoryWriter:
                 MemoryUpdateOp(op="ADD", memory_type="failure_case", content=content)
             )
         for candidate in response.skills:
+            if not self._valid_stage_binding(candidate, context):
+                continue
             content = self._skill_content(candidate, context, full_report)
             ops.append(MemoryUpdateOp(op="ADD", memory_type="skill", content=content))
         return ops
@@ -812,7 +822,8 @@ class MemoryWriter:
         context: dict[str, Any],
         full_report: FullVerifyReport,
     ) -> dict[str, Any]:
-        stage_evidence = self._stage_evidence(context, candidate.stage)
+        binding = candidate.stage_evidence_id
+        stage_evidence = self._stage_evidence(context, candidate.stage, binding)
         required_objects = self._required_objects(context["task_spec"], candidate.stage)
         scores = self._stage_scores(stage_evidence)
         scene_passed = bool(full_report.pass_scene)
@@ -852,9 +863,9 @@ class MemoryWriter:
             source_task_ids=[context["source_task_id"]],
             source_run_ids=[context["source_run_id"]],
             prompt_fingerprint=context["prompt_fingerprint"],
-            evidence_refs=self._evidence_refs(context, candidate.stage),
+            evidence_refs=self._evidence_refs(context, candidate.stage, binding),
             critic_evidence=self._critic_evidence(stage_evidence),
-            provenance=self._provenance(context, candidate.stage),
+            provenance=self._provenance(context, candidate.stage, binding),
             spatial_relations=self._spatial_relations(stage_evidence),
         )
         return record.model_dump()
@@ -864,7 +875,8 @@ class MemoryWriter:
         candidate: FailureMemoryCandidate,
         context: dict[str, Any],
     ) -> dict[str, Any]:
-        stage_evidence = self._stage_evidence(context, candidate.stage)
+        binding = candidate.stage_evidence_id
+        stage_evidence = self._stage_evidence(context, candidate.stage, binding)
         required_objects = self._required_objects(context["task_spec"], candidate.stage)
         now = self._now()
         record = FailureCase(
@@ -896,9 +908,9 @@ class MemoryWriter:
             source_task_ids=[context["source_task_id"]],
             source_run_ids=[context["source_run_id"]],
             prompt_fingerprint=context["prompt_fingerprint"],
-            evidence_refs=self._evidence_refs(context, candidate.stage),
+            evidence_refs=self._evidence_refs(context, candidate.stage, binding),
             critic_evidence=self._critic_evidence(stage_evidence),
-            provenance=self._provenance(context, candidate.stage),
+            provenance=self._provenance(context, candidate.stage, binding),
             spatial_relations=self._spatial_relations(
                 stage_evidence,
                 focus_terms=[
@@ -922,7 +934,8 @@ class MemoryWriter:
         relation_types_override: list[str] | None = None,
         constraint_ids: set[str] | None = None,
     ) -> dict[str, Any]:
-        stage_evidence = self._stage_evidence(context, candidate.stage)
+        binding = candidate.stage_evidence_id
+        stage_evidence = self._stage_evidence(context, candidate.stage, binding)
         required_objects = (
             self._clean_list(required_objects_override)
             if required_objects_override is not None
@@ -995,7 +1008,7 @@ class MemoryWriter:
             prompt_fingerprint=context["prompt_fingerprint"],
             evidence_refs=self._evidence_refs(context, candidate.stage),
             critic_evidence=self._critic_evidence(stage_evidence),
-            provenance=self._provenance(context, candidate.stage),
+            provenance=self._provenance(context, candidate.stage, binding),
             spatial_relations=spatial_relations,
             applicability=SkillApplicability(
                 room_types=[context["room_type"]] if context["room_type"] else [],
@@ -1060,7 +1073,15 @@ class MemoryWriter:
                 if record is None:
                     record_decision(op, "rejected", "schema_invalid")
                     continue
-                stage_evidence = self._stage_evidence(evidence, record.stage)
+                stage_evidence = self._stage_evidence(
+                    evidence, record.stage, record.provenance.stage_evidence_id
+                )
+                if not stage_evidence and (
+                    record.provenance.stage_evidence_id
+                    or (has_structured_evidence and record.placement_experience is None)
+                ):
+                    record_decision(op, "rejected", "stage_evidence_unbound")
+                    continue
                 stage_passed = self._stage_passed(stage_evidence)
                 relation_local_success = False
                 if record.placement_experience is not None:
@@ -1182,7 +1203,15 @@ class MemoryWriter:
                 if record is None:
                     record_decision(op, "rejected", "schema_invalid")
                     continue
-                stage_evidence = self._stage_evidence(evidence, record.stage)
+                stage_evidence = self._stage_evidence(
+                    evidence, record.stage, record.provenance.stage_evidence_id
+                )
+                if not stage_evidence and (
+                    record.provenance.stage_evidence_id
+                    or (has_structured_evidence and record.placement_experience is None)
+                ):
+                    record_decision(op, "rejected", "stage_evidence_unbound")
+                    continue
                 if record.placement_experience is not None:
                     repair_verified = False
                     deterministic = any(
@@ -1239,7 +1268,14 @@ class MemoryWriter:
                         }
                     )
                     continue
-                stage_evidence = self._stage_evidence(evidence, record.stage)
+                stage_evidence = self._stage_evidence(
+                    evidence, record.stage, record.provenance.stage_evidence_id
+                )
+                if not stage_evidence and (
+                    has_structured_evidence or record.provenance.stage_evidence_id
+                ):
+                    record_decision(op, "rejected", "stage_evidence_unbound")
+                    continue
                 stage_report = self._stage_report(stage_evidence)
                 stage_passed = self._stage_passed(stage_evidence)
                 repair_verified = self._repair_verified(stage_evidence)
@@ -1449,8 +1485,9 @@ class MemoryWriter:
         self,
         context: dict[str, Any],
         stage: str,
+        binding: str = "",
     ) -> MemorySourceProvenance:
-        stage_evidence = self._stage_evidence(context, stage)
+        stage_evidence = self._stage_evidence(context, stage, binding)
         report = self._stage_report(stage_evidence)
         return MemorySourceProvenance(
             task_id=context.get("source_task_id", ""),
@@ -1458,8 +1495,11 @@ class MemoryWriter:
             trace_id=context.get("trace_id", ""),
             scene_state_path=str(stage_evidence.get("scene_state_path") or ""),
             stage=stage,
+            stage_evidence_id=(
+                stage_evidence_id(stage_evidence) if stage_evidence else binding
+            ),
             prompt_fingerprint=context.get("prompt_fingerprint", ""),
-            evidence_refs=self._evidence_refs(context, stage),
+            evidence_refs=self._evidence_refs(context, stage, binding),
             critic_source=str(report.get("score_source") or "unknown"),
         )
 
@@ -1632,8 +1672,12 @@ class MemoryWriter:
             "prefix": prefix,
             "source_run_id": context["source_run_id"],
             "prompt_fingerprint": context["prompt_fingerprint"],
-            "candidate": candidate.model_dump(),
+            "candidate": candidate.model_dump(exclude={"stage_evidence_id"}),
         }
+        if candidate.stage_evidence_id and not self._stage_evidence(
+            context, candidate.stage
+        ):
+            payload["stage_evidence_id"] = candidate.stage_evidence_id
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:16]
@@ -1653,11 +1697,44 @@ class MemoryWriter:
         return MemoryWriter._clean_list(value)
 
     @staticmethod
-    def _stage_evidence(payload: dict[str, Any], stage: str) -> dict[str, Any]:
-        for item in payload.get("stages", []) or []:
-            if isinstance(item, dict) and str(item.get("stage")) == stage:
-                return item
-        return {}
+    def _stage_evidence(
+        payload: dict[str, Any], stage: str, binding: str = ""
+    ) -> dict[str, Any]:
+        matches = [
+            item
+            for item in payload.get("stages", []) or []
+            if isinstance(item, dict)
+            and item.get("stage") == stage
+            and (not binding or stage_evidence_id(item) == binding)
+        ]
+        return matches[0] if len(matches) == 1 else {}
+
+    def _valid_stage_binding(
+        self,
+        candidate: (
+            SuccessMemoryCandidate | FailureMemoryCandidate | SkillMemoryCandidate
+        ),
+        evidence: dict[str, Any],
+    ) -> bool:
+        binding = candidate.stage_evidence_id
+        stage = self._stage_evidence(evidence, candidate.stage, binding)
+        visible = getattr(self, "_visible_stage_evidence_ids", None)
+        if binding:
+            valid = bool(stage) and (visible is None or binding in visible)
+        else:
+            valid = (
+                not evidence.get("stages")
+                or bool(stage)
+                or bool(getattr(candidate, "episode_ids", ()))
+                or any(
+                    step.episode_ids for step in getattr(candidate, "method_steps", ())
+                )
+            )
+        if not valid:
+            self.last_trace["stage_binding_rejections"].append(
+                {"stage": candidate.stage, "reason": "stage_evidence_unbound"}
+            )
+        return valid
 
     @staticmethod
     def _stage_report(stage_evidence: dict[str, Any]) -> dict[str, Any]:
@@ -1665,7 +1742,7 @@ class MemoryWriter:
         return report if isinstance(report, dict) else {}
 
     def _stage_passed(self, stage_evidence: dict[str, Any]) -> bool:
-        return bool(self._stage_report(stage_evidence).get("pass_stage", False))
+        return self._stage_report(stage_evidence).get("pass_stage") is True
 
     def _stage_scores(self, stage_evidence: dict[str, Any]) -> dict[str, float]:
         report = self._stage_report(stage_evidence)
@@ -1675,7 +1752,7 @@ class MemoryWriter:
         return {
             str(key): float(value)
             for key, value in raw.items()
-            if isinstance(value, (int, float))
+            if type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value)
         }
 
     @staticmethod
@@ -1689,7 +1766,7 @@ class MemoryWriter:
     def _repair_verified(self, stage_evidence: dict[str, Any]) -> bool:
         repairs = stage_evidence.get("repair_actions") or []
         return any(
-            isinstance(item, dict) and bool(item.get("repair_verified"))
+            isinstance(item, dict) and item.get("repair_verified") is True
             for item in repairs
         )
 
@@ -1747,8 +1824,10 @@ class MemoryWriter:
                 )
         return self._unique(values)
 
-    def _evidence_refs(self, context: dict[str, Any], stage: str) -> list[str]:
-        stage_evidence = self._stage_evidence(context, stage)
+    def _evidence_refs(
+        self, context: dict[str, Any], stage: str, binding: str = ""
+    ) -> list[str]:
+        stage_evidence = self._stage_evidence(context, stage, binding)
         return self._unique(
             [
                 context.get("source_run_id", ""),
@@ -1787,6 +1866,7 @@ class MemoryWriter:
             set(metadata["selected_episode_ids"]) if metadata["has_catalog"] else None
         )
         self._visible_critic_ids = set(metadata.get("selected_critic_ids", []))
+        self._visible_stage_evidence_ids = set(metadata["selected_stage_evidence_ids"])
         if not hasattr(self, "_prompt_attempts"):
             self._prompt_attempts = []
         self._prompt_attempts.append(metadata)

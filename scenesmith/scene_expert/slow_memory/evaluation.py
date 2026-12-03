@@ -10,7 +10,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from scenesmith.scene_expert.experiment_identity import stable_source_bundle_hash
+from scenesmith.scene_expert.experiment_identity import (
+    matching_decision_start,
+    stable_source_bundle_hash,
+)
+from scenesmith.scene_expert.model_routing import assess_routing, attach_routing_review
 
 
 _COMPLETE = {"completed", "completed_with_quality_issues"}
@@ -24,6 +28,15 @@ def _load_run_metrics(path_or_root: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"run metrics must be a JSON object: {path}")
+    root = path.parent.parent if path.parent.name == "metrics" else path.parent
+    if (root / "model_routing_review.json").is_file():
+        try:
+            attach_routing_review(root, path, payload)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            payload["routing_review_error"] = str(exc)
+            for row in payload.get("scenes", []):
+                if isinstance(row, dict):
+                    row.pop("model_routing", None)
     return payload
 
 
@@ -120,6 +133,37 @@ def _pass_flag(value: Any, label: str, failures: list[str]) -> bool:
     return value
 
 
+def _matching_string(before: dict[str, Any], after: dict[str, Any], key: str) -> bool:
+    value = before.get(key)
+    return isinstance(value, str) and bool(value.strip()) and value == after.get(key)
+
+
+def _frozen_identity(metrics: dict[str, Any]) -> tuple[str, str, int] | None:
+    identity = metrics.get("memory_identity")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("frozen_all_unchanged") is not True
+    ):
+        return None
+    values = [
+        identity.get(name)
+        for name in ("memory_bank_ids", "snapshot_fingerprints", "snapshot_revisions")
+    ]
+    if not all(isinstance(value, list) and len(value) == 1 for value in values):
+        return None
+    bank, fingerprint, revision = (value[0] for value in values)
+    if (
+        not isinstance(bank, str)
+        or not bank.strip()
+        or not isinstance(fingerprint, str)
+        or not fingerprint.strip()
+        or type(revision) is not int
+        or revision < 0
+    ):
+        return None
+    return bank, fingerprint, revision
+
+
 def evaluate_scene_level_promotion(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -131,6 +175,11 @@ def evaluate_scene_level_promotion(
     thresholds = thresholds or {}
     failures: list[str] = []
     warnings: list[str] = []
+    for arm, run in (("base", baseline), ("adapter", candidate)):
+        if run.get("routing_review_error"):
+            failures.append(f"{arm}: {run['routing_review_error']}")
+    if baseline.get("routing_plan_sha256") != candidate.get("routing_plan_sha256"):
+        failures.append("the model routing reviews bind different plans")
     baseline_rows = _case_rows(baseline, "base", failures)
     candidate_rows = _case_rows(candidate, "adapter", failures)
     if set(baseline_rows) != set(candidate_rows):
@@ -139,8 +188,6 @@ def evaluate_scene_level_promotion(
     candidate_models = _identity_values(candidate, "models")
     if not baseline_models or not candidate_models:
         failures.append("model identity is missing")
-    elif baseline_models == candidate_models:
-        failures.append("base and adapter runs unexpectedly use the same model")
     baseline_provenance = baseline.get("code_provenance") or {}
     candidate_provenance = candidate.get("code_provenance") or {}
     baseline_bundle = str(baseline_provenance.get("source_bundle_hash") or "")
@@ -159,32 +206,83 @@ def evaluate_scene_level_promotion(
         )
     if not baseline_bundle or baseline_bundle != candidate_bundle:
         failures.append("controlled code provenance mismatch: source_bundle_hash")
-    left_memory = sorted(
-        str(value)
-        for value in (baseline.get("memory_identity") or {}).get("memory_bank_ids", [])
-    )
-    right_memory = sorted(
-        str(value)
-        for value in (candidate.get("memory_identity") or {}).get("memory_bank_ids", [])
-    )
-    if left_memory != right_memory:
-        failures.append("memory bank snapshot differs between base and adapter runs")
-    if thresholds.get("require_memory_snapshot", True) and not left_memory:
+    memory = _frozen_identity(baseline)
+    if memory is None or memory != _frozen_identity(candidate):
         failures.append(
-            "controlled evaluation is missing a frozen memory bank snapshot"
+            "frozen memory bank id, content fingerprint, or revision mismatch"
         )
+    if any(
+        run.get("assignment_inventory_complete") is not True
+        for run in (baseline, candidate)
+    ):
+        failures.append("complete assigned-case inventories are required on both sides")
+    control_signatures = _identity_values(baseline, "control_signatures")
+    if len(control_signatures) != 1 or control_signatures != _identity_values(
+        candidate, "control_signatures"
+    ):
+        failures.append("controlled configuration signature is missing or differs")
     if baseline.get("quality_comparison_ready") is not True:
         failures.append("base run is not quality-comparison ready")
     if candidate.get("quality_comparison_ready") is not True:
         failures.append("adapter run is not quality-comparison ready")
 
     pairs: list[dict[str, Any]] = []
+    routing_identities: set[tuple[str, str]] = set()
+    adapter_requests = 0
     for case_id in sorted(set(baseline_rows) & set(candidate_rows)):
         before = baseline_rows[case_id]
         after = candidate_rows[case_id]
-        prompt_match = str(before.get("prompt") or "") == str(after.get("prompt") or "")
+        prompt_match = _matching_string(before, after, "prompt")
         if not prompt_match:
             failures.append(f"prompt mismatch: {case_id}")
+        for key in (
+            "shared_base_fingerprint",
+            "compiled_input_fingerprint",
+            "task_spec_fingerprint",
+            "intent_contract_fingerprint",
+            "control_signature",
+            "source_bundle_hash",
+        ):
+            if not _matching_string(before, after, key):
+                failures.append(f"{case_id}: missing or different {key}")
+        if (
+            control_signatures != [before.get("control_signature")]
+            or before.get("source_bundle_hash") != baseline_bundle
+        ):
+            failures.append(
+                f"{case_id}: per-case and run-level control identities differ"
+            )
+        if not matching_decision_start(before, after):
+            failures.append(f"{case_id}: decision checkpoint missing or different")
+        route = assess_routing(before, after)
+        if route is None:
+            failures.append(
+                f"{case_id}: actual furniture-initial-only adapter route is unverified"
+            )
+        else:
+            routing_identities.add((route[0], route[1]))
+            adapter_requests += route[2]
+        software = [
+            (row.get("runtime_identity") or {}).get("software")
+            for row in (before, after)
+        ]
+        if (
+            not isinstance(software[0], dict)
+            or not software[0]
+            or software[0] != software[1]
+        ):
+            failures.append(f"{case_id}: runtime software missing or different")
+        if memory is not None and any(
+            row.get("memory_snapshot_fingerprint") != memory[1]
+            or type(row.get("memory_snapshot_revision")) is not int
+            or row.get("memory_snapshot_revision") != memory[2]
+            or row.get("memory_read_only") is not True
+            or row.get("memory_snapshot_unchanged") is not True
+            for row in (before, after)
+        ):
+            failures.append(
+                f"{case_id}: per-case frozen memory identity missing or different"
+            )
         before_score = _metric_number(
             before.get("critic_score"), f"base {case_id}: critic_score", failures
         )
@@ -216,6 +314,15 @@ def evaluate_scene_level_promotion(
             f"adapter {case_id}: sceneexpert_pass_scene",
             failures,
         )
+        for role, row in (("base", before), ("adapter", after)):
+            if not isinstance(row.get("hard_constraint_pass"), bool) or not isinstance(
+                row.get("sceneexpert_pass_scene"), bool
+            ):
+                failures.append(
+                    f"{role} {case_id}: incomplete typed whole-scene evidence"
+                )
+        before_scene_pass = before_complete and before_hard and before_scene_pass
+        after_scene_pass = after_complete and after_hard and after_scene_pass
         before_relation = _metric_number(
             before.get("relation_satisfaction"),
             f"base {case_id}: relation_satisfaction",
@@ -273,20 +380,37 @@ def evaluate_scene_level_promotion(
         )
 
     minimum_pairs = int(thresholds.get("minimum_paired_cases", 20))
+    if len(routing_identities) != 1 or adapter_requests == 0:
+        failures.append("one fixed route with observed adapter delivery is required")
     if len(pairs) < minimum_pairs:
         failures.append(f"paired cases {len(pairs)} < required {minimum_pairs}")
     score_deltas = [
         float(row["critic_score_delta"])
         for row in pairs
-        if row["critic_score_delta"] is not None
+        if row["baseline_complete"]
+        and row["candidate_complete"]
+        and row["critic_score_delta"] is not None
     ]
     relation_deltas = [
         float(row["relation_satisfaction_delta"])
         for row in pairs
-        if row["relation_satisfaction_delta"] is not None
+        if row["baseline_complete"]
+        and row["candidate_complete"]
+        and row["relation_satisfaction_delta"] is not None
     ]
+    for name, values in (
+        ("critic", score_deltas),
+        ("spatial relation", relation_deltas),
+    ):
+        if len(values) < minimum_pairs:
+            failures.append(
+                f"valid bilateral {name} pairs {len(values)} < required {minimum_pairs}"
+            )
     summary = {
         "paired_cases": len(pairs),
+        "verified_adapter_initial_requests": adapter_requests,
+        "valid_critic_pairs": len(score_deltas),
+        "valid_relation_pairs": len(relation_deltas),
         "baseline_completion_rate": _rate([row["baseline_complete"] for row in pairs]),
         "candidate_completion_rate": _rate(
             [row["candidate_complete"] for row in pairs]
@@ -319,6 +443,8 @@ def evaluate_scene_level_promotion(
     summary["scene_pass_rate_delta"] = _delta(
         summary["candidate_scene_pass_rate"], summary["baseline_scene_pass_rate"]
     )
+    if (summary["scene_pass_rate_delta"] or 0) <= 0:
+        failures.append("no positive all-assigned verified whole-scene pass difference")
     gates = (
         (
             "completion_rate_delta",
@@ -368,6 +494,7 @@ def evaluate_scene_level_promotion(
         "schema_version": "sceneexpert.dpo_scene_promotion.v1",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "promotable": promotable,
+        "requires_separate_scientific_approval": True,
         "status": "scene_gate_passed" if promotable else "scene_gate_failed",
         "baseline_run_id": str(baseline.get("run_id") or ""),
         "candidate_run_id": str(candidate.get("run_id") or ""),

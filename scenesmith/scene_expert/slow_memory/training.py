@@ -223,6 +223,8 @@ def validate_training_request(
         split: _read_split_stats(dataset_dir / f"{split}.jsonl")
         for split in ("train", "validation", "test")
     }
+    for split, group_count in validation["split_independent_groups"].items():
+        split_stats[split]["unique_leakage_groups"] = group_count
     allow_small = bool(data_cfg.get("allow_unsafe_small_dataset", False))
     min_train_pairs = int(data_cfg.get("minimum_train_pairs", 16) or 0)
     min_groups = int(data_cfg.get("minimum_unique_train_groups", 8) or 0)

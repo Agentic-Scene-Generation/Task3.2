@@ -918,31 +918,11 @@ def test_training_promotion_rejects_weak_offline_preference_accuracy() -> None:
 
 def test_scene_level_promotion_requires_controlled_paired_gain() -> None:
     def metrics(model: str, score: float) -> dict:
-        return {
-            "run_id": model,
-            "quality_comparison_ready": True,
-            "experiment_identity": {
-                "models": [model],
-                "code_revisions": ["revision"],
-            },
-            "code_provenance": {
-                "git_status_hash": "clean",
-                "source_hashes": {"slow_memory": "same"},
-            },
-            "memory_identity": {"memory_bank_ids": ["frozen_bank"]},
-            "scenes": [
-                {
-                    "case_id": f"case_{index}",
-                    "prompt": f"prompt {index}",
-                    "status": "completed",
-                    "critic_zero_fail": True,
-                    "sceneexpert_pass_scene": True,
-                    "critic_score": score,
-                    "relation_satisfaction": score,
-                }
-                for index in range(2)
-            ],
-        }
+        from tests.unit.test_scene_promotion_number_identity_guard import _metrics
+
+        report = _metrics(model, score)
+        report["scenes"] = report["scenes"][:2]
+        return report
 
     thresholds = {
         "minimum_paired_cases": 2,

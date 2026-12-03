@@ -86,26 +86,29 @@ def bootstrap_grounded_skills(
     unrelated assets.
     """
 
-    stage_map = {
-        str(item.get("stage") or ""): item
+    stage_rows = [
+        item
         for item in evidence_payload.get("stages", []) or []
         if isinstance(item, dict)
-    }
+    ]
     task_spec = dict(evidence_payload.get("task_spec") or {})
     room_type = _clean_text(task_spec.get("room_type")) or "room"
     drafts: list[GroundedSkillDraft] = []
     decisions: list[dict[str, Any]] = []
 
     for stage in STAGE_ORDER:
-        stage_evidence = stage_map.get(stage, {})
+        matches = [row for row in stage_rows if row.get("stage") == stage]
+        stage_evidence = matches[0] if len(matches) == 1 else {}
         reasons: list[str] = []
         if not stage_evidence:
-            reasons.append("missing_stage_evidence")
+            reasons.append(
+                "ambiguous_stage_evidence" if matches else "missing_stage_evidence"
+            )
         report = _mapping(stage_evidence.get("verify_report"))
         execution = _mapping(stage_evidence.get("execution_evidence"))
-        if not report or not bool(report.get("pass_stage")):
+        if report.get("pass_stage") is not True:
             reasons.append("stage_not_verified_passing")
-        if not bool(execution.get("stage_agent_invoked")):
+        if execution.get("stage_agent_invoked") is not True:
             reasons.append("stage_agent_not_proven_invoked")
         if _has_deterministic_failure(report):
             reasons.append("deterministic_stage_failure")

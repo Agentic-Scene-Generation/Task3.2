@@ -29,6 +29,7 @@ class MemorySourceProvenance(BaseModel):
     trace_id: str = ""
     scene_state_path: str = ""
     stage: str = ""
+    stage_evidence_id: str = Field(default="", exclude_if=lambda value: value == "")
     prompt_fingerprint: str = ""
     evidence_refs: list[str] = Field(default_factory=list)
     critic_source: str = ""
@@ -600,6 +601,7 @@ class SuccessMemoryCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     stage: str = Field(min_length=1)
+    stage_evidence_id: str = ""
     successful_pattern: list[str] = Field(min_length=1)
     positive_guidance: list[str] = Field(default_factory=list)
     episode_ids: list[str] = Field(default_factory=list, max_length=2)
@@ -616,6 +618,7 @@ class FailureMemoryCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     stage: str = Field(min_length=1)
+    stage_evidence_id: str = ""
     object: str = ""
     failure_type: str = Field(min_length=1)
     bad_pattern: str = Field(min_length=1)
@@ -641,6 +644,7 @@ class SkillMemoryCandidate(BaseModel):
 
     skill_name: str = Field(min_length=1)
     stage: str = Field(min_length=1)
+    stage_evidence_id: str = ""
     preconditions: list[str] = Field(default_factory=list)
     procedure: list[str] = Field(min_length=2)
     failure_avoidance: list[str] = Field(default_factory=list)

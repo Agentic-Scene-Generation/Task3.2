@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import re
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import combinations
 from typing import Any
 
-from scenesmith.scene_expert.memory.adaptation import source_conflicts
+from scenesmith.scene_expert.memory.adaptation import (
+    selection_conflicts,
+    source_conflicts,
+)
 from scenesmith.scene_expert.memory.contracts import selection_from_record
+from scenesmith.scene_expert.memory.coverage import (
+    MAX_CANDIDATES,
+    MAX_RECORDS,
+    CoverCandidate,
+    choose_cover,
+    decision_obligations,
+    record_coverage,
+)
 from scenesmith.scene_expert.memory.placement import experience_priority, inventory_only
 from scenesmith.scene_expert.memory.schemas import FailureCase, Skill, SuccessCase
 from scenesmith.scene_expert.memory.scoring import (
@@ -16,7 +28,7 @@ from scenesmith.scene_expert.memory.scoring import (
     record_required_objects,
     task_required_objects,
 )
-from scenesmith.scene_expert.memory.state import observed_roles
+from scenesmith.scene_expert.memory.state import observed_roles, state_hash
 from scenesmith.scene_expert.memory.store import FastMemoryStore
 from scenesmith.scene_expert.schemas import (
     MemoryPack,
@@ -40,6 +52,15 @@ class MemoryInjectionPolicy:
     require_verified_failures: bool = True
     require_failure_grounding: bool = True
     object_overlap_threshold: float = 0.15
+    mode: str = "priority"
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"priority", "coverage_greedy", "coverage_exact"}:
+            raise ValueError(f"unknown Fast Memory selection mode: {self.mode!r}")
+        if self.mode != "priority" and not 0 <= self.max_total_records <= MAX_RECORDS:
+            raise ValueError(
+                "coverage selection supports at most three admitted records"
+            )
 
 
 def _normalized_text(value: str) -> str:
@@ -130,6 +151,16 @@ class BudgetedMemoryRetriever:
         consumed_chars = 0
         consumed_records = 0
         admitted_rows: list[RetrievedMemorySelection] = []
+        coverage_active = self.policy.mode != "priority"
+        available_roles = observed_roles(pack.current_scene_state)
+        obligations, omitted = (
+            decision_obligations(task_spec, relation_context, pack.current_scene_state)
+            if coverage_active
+            else ([], {})
+        )
+        choices: list[CoverCandidate] = []
+        candidates: dict[tuple[str, str], RetrievedMemorySelection] = {}
+        coverage_audit: dict[str, Any] = {}
 
         # Positive patterns and verified procedures establish a plan before the
         # single negative guard is admitted. This prevents a failure-heavy bank
@@ -144,7 +175,7 @@ class BudgetedMemoryRetriever:
                     task_spec=task_spec,
                     stage=stage,
                     relation_context=relation_context,
-                    available_objects=observed_roles(pack.current_scene_state),
+                    available_objects=available_roles,
                 )
                 if (memory_type, memory_id) in records and record is None:
                     reasons = ["ambiguous_record_identity"]
@@ -170,9 +201,14 @@ class BudgetedMemoryRetriever:
                         and row.content_hash != canonical.content_hash
                     ):
                         reasons.append("source_content_changed")
-                if len(selected[memory_type]) >= limits[memory_type]:
+                if (
+                    not coverage_active
+                    and len(selected[memory_type]) >= limits[memory_type]
+                ):
                     reasons.append("type_budget_pruned")
-                if consumed_records >= max(0, self.policy.max_total_records):
+                if not coverage_active and consumed_records >= max(
+                    0, self.policy.max_total_records
+                ):
                     reasons.append("record_budget_pruned")
                 text = canonical.injected_text if canonical is not None else ""
                 layout = canonical.placement_text if canonical is not None else ""
@@ -193,8 +229,22 @@ class BudgetedMemoryRetriever:
                         self._decision(memory_id, memory_type, row, "rejected", reasons)
                     )
                     continue
-                selected[memory_type].append(memory_id)
                 assert canonical is not None
+                if coverage_active:
+                    assert record is not None
+                    key = (memory_type, memory_id)
+                    candidates[key] = canonical
+                    choices.append(
+                        CoverCandidate(
+                            key=key,
+                            cost=extra_chars,
+                            rank=canonical.rank,
+                            covers=record_coverage(record, obligations),
+                            payload_key=text_key,
+                        )
+                    )
+                    continue
+                selected[memory_type].append(memory_id)
                 admitted_rows.append(
                     canonical.model_copy(update={"rank": len(selected[memory_type])})
                 )
@@ -206,6 +256,95 @@ class BudgetedMemoryRetriever:
                     self._decision(memory_id, memory_type, row, "selected", [])
                 )
 
+        if coverage_active:
+            weights = {item.constraint_id: 1 for item in obligations}
+            overflow = len(choices) > MAX_CANDIDATES
+            if not overflow:
+                incompatible = {item.key: set() for item in choices}
+                for first, second in combinations(choices, 2):
+                    if selection_conflicts(
+                        candidates[first.key], candidates[second.key], stage
+                    ):
+                        incompatible[first.key].add(second.key)
+                        incompatible[second.key].add(first.key)
+                choices = [
+                    replace(item, excludes=frozenset(incompatible[item.key]))
+                    for item in choices
+                ]
+            chosen, covered = (
+                ((), 0)
+                if overflow
+                else choose_cover(
+                    choices,
+                    weights,
+                    mode=self.policy.mode,
+                    limits=limits,
+                    max_records=self.policy.max_total_records,
+                    max_chars=max(0, self.policy.max_total_chars),
+                )
+            )
+            chosen_keys = {item.key for item in chosen}
+            for item in choices:
+                kind, memory_id = item.key
+                reason = (
+                    "coverage_pool_exceeds_bound"
+                    if overflow
+                    else (
+                        "no_verified_obligation"
+                        if not item.covers
+                        else "coverage_subset_not_selected"
+                    )
+                )
+                decisions.append(
+                    self._decision(
+                        memory_id,
+                        kind,
+                        selections_by_id.get(item.key),
+                        "selected" if item.key in chosen_keys else "rejected",
+                        [] if item.key in chosen_keys else [reason],
+                    )
+                )
+            # Preserve the legacy renderer's type grouping. Choice is set-based.
+            for item in sorted(
+                chosen,
+                key=lambda item: (
+                    ("success", "skill", "failure").index(item.key[0]),
+                    item.rank,
+                    item.key,
+                ),
+            ):
+                kind, memory_id = item.key
+                selected[kind].append(memory_id)
+                admitted_rows.append(
+                    candidates[item.key].model_copy(
+                        update={"rank": len(selected[kind])}
+                    )
+                )
+            consumed_chars = sum(item.cost for item in chosen)
+            consumed_records = len(chosen)
+            coverage_audit = {
+                "schema_version": "sceneexpert.decision_coverage.v1",
+                "stage": stage,
+                "state_fingerprint": state_hash(pack.current_scene_state),
+                "obligations": [asdict(obligation) for obligation in obligations],
+                "weights": weights,
+                "omissions": omitted,
+                "pool": [
+                    {
+                        "key": list(item.key),
+                        "cost": item.cost,
+                        "rank": item.rank,
+                        "covers": sorted(item.covers),
+                        "excludes": sorted(item.excludes),
+                        "content_hash": candidates[item.key].content_hash,
+                        "payload_sha256": state_hash(item.payload_key),
+                    }
+                    for item in sorted(choices, key=lambda item: (item.rank, item.key))
+                ],
+                "selected": [list(item.key) for item in chosen],
+                "objective": covered,
+                "pool_exceeds_bound": overflow,
+            }
         success_ids = selected["success"]
         failure_ids = selected["failure"]
         skill_names = selected["skill"]
@@ -256,6 +395,7 @@ class BudgetedMemoryRetriever:
                 "selection_decisions": decisions,
                 "selection_policy": {
                     "schema_version": "sceneexpert.memory_injection_policy.v2",
+                    "mode": self.policy.mode,
                     "max_total_records": self.policy.max_total_records,
                     "max_success_cases": self.policy.max_success_cases,
                     "max_failure_cases": self.policy.max_failure_cases,
@@ -265,6 +405,7 @@ class BudgetedMemoryRetriever:
                     "require_failure_grounding": self.policy.require_failure_grounding,
                     "selected_records": consumed_records,
                     "selected_chars": consumed_chars,
+                    **({"coverage": coverage_audit} if coverage_active else {}),
                 },
                 "skill_filter_decisions": skill_decisions,
             }
