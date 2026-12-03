@@ -1,4 +1,5 @@
-* text=auto
+# Keep tracked text bytes consistent across Windows and Linux checkouts.
+* text=auto eol=lf
 
 # Linux cluster entrypoints must never be checked out with CRLF.
 *.sh text eol=lf

@@ -654,8 +654,14 @@ validation or experiments. Verify both tracked file contents and the commit/inde
 state, not just copied files. When server Git networking is unavailable, transfer
 an offline bundle of the committed changes and fast-forward the server checkout.
 Preserve and reconcile any remote edits into an English local commit and push;
-never discard them or leave file-only changes uncommitted. Report synchronization
-only after matching HEADs and a clean intended worktree have been verified.
+never discard them or leave file-only changes uncommitted.
+
+Keep local-only drafts, presentation edits, and generated artifacts in the
+ignored `tmp/local_only/` directory. Before synchronizing, move any local-only
+changes there and verify the preserved files before restoring affected tracked
+paths to their committed contents. Report synchronization after confirming that
+local, actual origin, and CCI point to the same commit, both indexes and worktrees
+are clean, and the tracked file bytes match the commit.
 
 ## Experiment Delivery Convention
 
