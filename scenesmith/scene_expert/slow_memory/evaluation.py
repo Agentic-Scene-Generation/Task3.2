@@ -14,7 +14,8 @@ from scenesmith.scene_expert.experiment_identity import (
     matching_decision_start,
     stable_source_bundle_hash,
 )
-from scenesmith.scene_expert.model_routing import assess_routing, attach_routing_review
+from scenesmith.scene_expert.model_routing import assess_routing
+from scenesmith.scene_expert.policy_pair import InspectedPair, inspect_policy_pair
 
 
 _COMPLETE = {"completed", "completed_with_quality_issues"}
@@ -28,15 +29,6 @@ def _load_run_metrics(path_or_root: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"run metrics must be a JSON object: {path}")
-    root = path.parent.parent if path.parent.name == "metrics" else path.parent
-    if (root / "model_routing_review.json").is_file():
-        try:
-            attach_routing_review(root, path, payload)
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            payload["routing_review_error"] = str(exc)
-            for row in payload.get("scenes", []):
-                if isinstance(row, dict):
-                    row.pop("model_routing", None)
     return payload
 
 
@@ -169,12 +161,27 @@ def evaluate_scene_level_promotion(
     candidate: dict[str, Any],
     *,
     thresholds: dict[str, Any] | None = None,
+    _inspected: InspectedPair | None = None,
 ) -> dict[str, Any]:
-    """Require controlled paired gains before an adapter becomes deployable."""
+    """Require verified C/D evidence before automated eligibility."""
 
     thresholds = thresholds or {}
     failures: list[str] = []
     warnings: list[str] = []
+    primary = _inspected.report.get("reviewed_primary", {}) if _inspected else {}
+    if (
+        _inspected is None
+        or _inspected.contrast != "C-D"
+        or primary.get("inference_ready") is not True
+    ):
+        failures.append(
+            "verified C/D plan, terminal receipts, native routes and blind review are required"
+        )
+    if _inspected is not None:
+        failures.extend(
+            f"{arm}: {error}"
+            for arm, error in _inspected.report["route_errors"].items()
+        )
     for arm, run in (("base", baseline), ("adapter", candidate)):
         if run.get("routing_review_error"):
             failures.append(f"{arm}: {run['routing_review_error']}")
@@ -254,7 +261,7 @@ def evaluate_scene_level_promotion(
             )
         if not matching_decision_start(before, after):
             failures.append(f"{case_id}: decision checkpoint missing or different")
-        route = assess_routing(before, after)
+        route = assess_routing(before, after) if _inspected is not None else None
         if route is None:
             failures.append(
                 f"{case_id}: actual furniture-initial-only adapter route is unverified"
@@ -321,8 +328,11 @@ def evaluate_scene_level_promotion(
                 failures.append(
                     f"{role} {case_id}: incomplete typed whole-scene evidence"
                 )
-        before_scene_pass = before_complete and before_hard and before_scene_pass
-        after_scene_pass = after_complete and after_hard and after_scene_pass
+        native_before = before_complete and before_hard and before_scene_pass
+        native_after = after_complete and after_hard and after_scene_pass
+        outcomes = primary.get("case_outcomes", {}).get(case_id, {})
+        before_scene_pass = outcomes.get("base", {}).get("passed")
+        after_scene_pass = outcomes.get("adapter", {}).get("passed")
         before_relation = _metric_number(
             before.get("relation_satisfaction"),
             f"base {case_id}: relation_satisfaction",
@@ -345,7 +355,7 @@ def evaluate_scene_level_promotion(
                 and score_delta > 0
             )
             or (not before_hard and after_hard)
-            or (not before_scene_pass and after_scene_pass)
+            or (before_scene_pass is False and after_scene_pass is True)
         )
         loss = bool(
             (before_complete and not after_complete)
@@ -356,7 +366,7 @@ def evaluate_scene_level_promotion(
                 and score_delta < 0
             )
             or (before_hard and not after_hard)
-            or (before_scene_pass and not after_scene_pass)
+            or (before_scene_pass is True and after_scene_pass is False)
         )
         pairs.append(
             {
@@ -368,6 +378,8 @@ def evaluate_scene_level_promotion(
                 "candidate_hard_pass": after_hard,
                 "baseline_scene_pass": before_scene_pass,
                 "candidate_scene_pass": after_scene_pass,
+                "baseline_native_scene_flag": native_before,
+                "candidate_native_scene_flag": native_after,
                 "baseline_critic_score": before_score,
                 "candidate_critic_score": after_score,
                 "critic_score_delta": score_delta,
@@ -419,11 +431,15 @@ def evaluate_scene_level_promotion(
         "candidate_hard_pass_rate": _rate(
             [row["candidate_hard_pass"] for row in pairs]
         ),
-        "baseline_scene_pass_rate": _rate(
-            [row["baseline_scene_pass"] for row in pairs]
+        "baseline_scene_pass_rate": (
+            _rate([row["baseline_scene_pass"] for row in pairs])
+            if all(row["baseline_scene_pass"] is not None for row in pairs)
+            else None
         ),
-        "candidate_scene_pass_rate": _rate(
-            [row["candidate_scene_pass"] for row in pairs]
+        "candidate_scene_pass_rate": (
+            _rate([row["candidate_scene_pass"] for row in pairs])
+            if all(row["candidate_scene_pass"] is not None for row in pairs)
+            else None
         ),
         "mean_critic_score_delta": _mean_delta(
             score_deltas, "mean_critic_score_delta", failures
@@ -505,15 +521,41 @@ def evaluate_scene_level_promotion(
         "failures": sorted(set(failures)),
         "warnings": sorted(set(warnings)),
         "pairs": pairs,
+        "reviewed_primary": primary or None,
     }
 
 
 def evaluate_scene_level_paths(
     *,
-    baseline: Path,
-    candidate: Path,
+    baseline: Path | None = None,
+    candidate: Path | None = None,
     thresholds: dict[str, Any] | None = None,
+    plan: Path | None = None,
+    blinded_review: Path | None = None,
+    config_sha256: str | None = None,
 ) -> dict[str, Any]:
+    if plan is not None:
+        try:
+            root = Path(__file__).resolve().parents[3]
+            inspected = inspect_policy_pair(root, plan, blinded_review)
+            if inspected.contrast != "C-D":
+                raise ValueError("promotion requires a C-D plan")
+            if config_sha256 != inspected.report["promotion_config_sha256"]:
+                raise ValueError(
+                    "promotion configuration differs from the frozen C-D plan"
+                )
+            return evaluate_scene_level_promotion(
+                inspected.runs["base"],
+                inspected.runs["adapter"],
+                thresholds=thresholds,
+                _inspected=inspected,
+            )
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            result = evaluate_scene_level_promotion({}, {}, thresholds=thresholds)
+            result["failures"].insert(0, str(exc))
+            return result
+    if baseline is None or candidate is None:
+        raise ValueError("two metric paths are required for legacy diagnostics")
     return evaluate_scene_level_promotion(
         _load_run_metrics(baseline),
         _load_run_metrics(candidate),

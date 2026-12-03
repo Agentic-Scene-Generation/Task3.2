@@ -48,7 +48,12 @@ from scenesmith.agent_utils.blender.renderer import BlenderRenderer
 from scenesmith.agent_utils.blender.scene_utils import compute_scene_bounds
 from scenesmith.agent_utils.blender.wall_utils import looks_like_wall
 from scenesmith.agent_utils.blender import renderer as renderer_module
-from scenesmith.scene_expert.native_completion import required_final_view_sources
+from scenesmith.scene_expert.native_completion import (
+    FINAL_VIEW_NAMES,
+    FINAL_VIEW_SCHEMA,
+    artifact_sha256,
+    required_final_view_sources,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -250,7 +255,18 @@ def install_geometry_wall_visibility() -> object:
 
 
 def render_one(blend_path: Path, args: argparse.Namespace) -> Path:
+    blend_path = blend_path.resolve()
+    output_dir = blend_path.parent.parent / "critic_final_views"
+    if output_dir.exists():
+        raise ValueError(f"Final view output already exists: {output_dir}")
+    input_sha = artifact_sha256(blend_path)
     bpy.ops.wm.open_mainfile(filepath=str(blend_path))
+    dependencies = {}
+    for name in bpy.utils.blend_paths(absolute=True, packed=False):
+        path = Path(name).resolve(strict=True)
+        if not path.is_relative_to(PROJECT_ROOT):
+            raise ValueError(f"Pack external render dependency before review: {path}")
+        dependencies[str(path)] = artifact_sha256(path)
     for obj in bpy.context.scene.objects:
         if "ceiling" in obj.name.lower():
             obj.hide_render = True
@@ -304,27 +320,38 @@ def render_one(blend_path: Path, args: argparse.Namespace) -> Path:
             side_view_start_azimuth_degrees=side_start_azimuth,
         )
         sources = required_final_view_sources(rendered)
-        output_dir = blend_path.parent.parent / "critic_final_views"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_paths = {
-            "0_top": output_dir / "00_top.png",
-            "0_side": output_dir / "01_side.png",
-        }
-        for stem, source in sources.items():
-            shutil.copy2(source, output_paths[stem])
+        if artifact_sha256(blend_path) != input_sha or any(
+            artifact_sha256(Path(name)) != digest
+            for name, digest in dependencies.items()
+        ):
+            raise ValueError("House or its dependencies changed during rendering")
         manifest = {
+            "schema_version": FINAL_VIEW_SCHEMA,
             "input": str(blend_path),
+            "input_sha256": input_sha,
+            "dependencies": dependencies,
             "renderer": "BlenderRenderer.render_agent_observation_views",
             "engine": args.engine,
             "resolution": resolution,
             "taa_samples": args.samples,
             "samples": args.samples,
             "side": args.side or "production_default_corner",
-            "renders": [str(path) for path in output_paths.values()],
+            "layout": "top_plus_sides",
+            "renders": [str(output_dir / name) for name in FINAL_VIEW_NAMES.values()],
         }
-        (output_dir / "render_manifest.json").write_text(
-            json.dumps(manifest, indent=2), encoding="utf-8"
-        )
+        with tempfile.TemporaryDirectory(dir=output_dir.parent) as temp:
+            pending = Path(temp) / "views"
+            pending.mkdir()
+            for stem, source in sources.items():
+                shutil.copy2(source, pending / FINAL_VIEW_NAMES[stem])
+            manifest["render_sha256"] = {
+                name: artifact_sha256(pending / name)
+                for name in FINAL_VIEW_NAMES.values()
+            }
+            (pending / "render_manifest.json").write_text(
+                json.dumps(manifest, indent=2), encoding="utf-8"
+            )
+            pending.rename(output_dir)
         return output_dir
     finally:
         if original_wall_visibility is not None:

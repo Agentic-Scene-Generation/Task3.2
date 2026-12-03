@@ -12,7 +12,6 @@ import re
 import shlex
 import subprocess
 import sys
-
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,10 +24,13 @@ from scenesmith.scene_expert.experiment_identity import (
 from scenesmith.scene_expert.memory.coverage import CoverCandidate, choose_cover
 from scenesmith.scene_expert.model_routing import attach_routing_review, is_sha256
 from scenesmith.scene_expert.native_completion import inspect_final_views
-from scenesmith.scene_expert.paired_metrics import compare_run_metrics
 from scenesmith.scene_expert.paired_inference import summarize_binary
+from scenesmith.scene_expert.paired_metrics import compare_run_metrics
 
 SCHEMA = "sceneexpert.policy_pair.v1"
+H1_PROTOCOL = "sceneexpert.h1_sceneeval500.v1"
+SCENEEVAL_SOURCE = "scripts/assets/annotations.csv"
+SCENEEVAL_SHA256 = "1cee1fb5ee2e62b60a56de46fa2366f45d101d54668862c0a114f5200b838303"
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 _MEMORY_FILES = (
     "manifest.json",
@@ -49,6 +51,9 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/hooks.py",
     "scenesmith/scene_expert/experiment_identity.py",
     "scenesmith/scene_expert/native_completion.py",
+    "scenesmith/scene_expert/model_routing.py",
+    "scenesmith/scene_expert/paired_metrics.py",
+    "scenesmith/scene_expert/paired_inference.py",
     "scenesmith/scene_expert/run_metrics.py",
     "scenesmith/scene_expert/memory/adaptation.py",
     "scenesmith/scene_expert/memory/coverage.py",
@@ -125,12 +130,22 @@ class AssignedCase:
     def scene_id(self) -> str:
         return f"scene_{self.scene_index:03d}"
 
+    def artifacts(self, output: Path) -> dict[str, Path]:
+        hydra = output / "critic_on" / self.batch_id / "hydra"
+        scene = hydra / self.scene_id
+        return {
+            "status": scene / "scene_status.json",
+            "trace": hydra / "traces" / f"trace_{self.scene_index:06d}.json",
+            "render": scene / "critic_final_views" / "render_manifest.json",
+        }
+
 
 def _assigned_cases(
     plan: dict[str, Any], root: Path
 ) -> tuple[Path, dict[str, AssignedCase]]:
     """Check the frozen sources and recover the exact native scene locations."""
-    original = _rows(_verified_file(root, plan["original_csv"]))
+    source = _verified_file(root, plan["original_csv"])
+    original = _rows(source)
     registry = _verified_file(root, plan["registry_csv"])
     derived = _rows(registry)
     stripped_ids: set[str] = set()
@@ -167,6 +182,41 @@ def _assigned_cases(
         or not all(_safe_id(row["family"]) for row in cases)
     ):
         raise ValueError("freeze one unique case per independent family")
+    official = plan["dataset_namespace"] == "sceneeval500"
+    cohort = {}
+    if official:
+        if (
+            plan.get("protocol_id") != H1_PROTOCOL
+            or source != root / SCENEEVAL_SOURCE
+            or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            != SCENEEVAL_SHA256
+        ):
+            raise ValueError(
+                "SceneEval500 requires the pinned official annotation source and H1 protocol"
+            )
+        manifest = _load(_verified_file(root, plan["cohort_manifest"]))
+        phase = manifest.get("phase")
+        if (
+            manifest.get("schema_version") != "sceneexpert.scientific_cohort.v1"
+            or manifest.get("protocol_id") != H1_PROTOCOL
+            or manifest.get("dataset_namespace") != "sceneeval500"
+            or manifest.get("official_source_sha256") != SCENEEVAL_SHA256
+            or phase not in {"development", "confirmation"}
+            or not isinstance(manifest.get("reviewer"), str)
+            or not manifest["reviewer"].strip()
+        ):
+            raise ValueError("invalid frozen scientific cohort")
+        cohort = {entry["id"]: entry for entry in manifest["cases"]}
+        if len(cohort) != len(manifest["cases"]) or len(
+            {entry["family"] for entry in cohort.values()}
+        ) != len(cohort):
+            raise ValueError("cohort repeats a case or independent family")
+    elif (
+        plan["dataset_namespace"] != "synthetic" or plan.get("protocol_id") is not None
+    ):
+        raise ValueError(
+            "policy pairs require the reviewed SceneEval500 protocol or a synthetic draft"
+        )
     indices = {identifier: index for index, identifier in enumerate(derived)}
     assigned: dict[str, AssignedCase] = {}
     for case in cases:
@@ -192,6 +242,31 @@ def _assigned_cases(
             raise ValueError(
                 f"{identifier}: raw annotation or single-room scope changed"
             )
+        if official:
+            frozen = cohort.get(identifier, {})
+            axes = frozen.get("complexity_axes")
+            exposures = frozen.get("exposures")
+            if (
+                not identifier.isascii()
+                or not identifier.isdecimal()
+                or int(identifier) <= 100
+                or raw["Difficulty"].strip().casefold() != "hard"
+                or frozen.get("raw_row_sha256") != digest
+                or frozen.get("family") != case["family"]
+                or frozen.get("split") != phase
+                or frozen.get("scope") != "single_room"
+                or frozen.get("assets_observable") is not True
+                or not isinstance(axes, list)
+                or not all(isinstance(x, str) and x.strip() for x in axes)
+                or len({x.strip().casefold() for x in axes}) < 2
+                or not isinstance(exposures, list)
+                or not all(isinstance(x, str) and x.strip() for x in exposures)
+                or phase == "confirmation"
+                and exposures
+            ):
+                raise ValueError(
+                    f"{identifier}: assignment violates the frozen complex cohort or exposure boundary"
+                )
         assigned[identifier] = AssignedCase(indices[identifier], description)
     return registry, assigned
 
@@ -258,6 +333,7 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
             "runtime receipt must bind the base model hash, endpoint, renderer, and seed"
         )
     if plan["contrast"] == "C-D":
+        _verified_file(root, plan["promotion_config"])
         route = runtime.get("adapter_route") or {}
         if (
             route.get("verified_furniture_initial_only") is not True
@@ -284,6 +360,7 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
         "checkpoint_fingerprints": checkpoint_fingerprints,
         "registry": registry,
         "case_ids": list(assigned),
+        "assigned": assigned,
         "memory": memory,
         "base": base,
         "start_mode": start_mode,
@@ -410,6 +487,7 @@ def _write_terminal(
     start: dict[str, Any],
     code: int | None,
     *,
+    assigned: dict[str, AssignedCase],
     startup_error: str | None = None,
 ) -> None:
     metrics_path = output / "metrics" / "run_metrics.json"
@@ -422,6 +500,14 @@ def _write_terminal(
         **start,
         "process_exit_code": code,
         "run_metrics_sha256": metrics_sha,
+        "case_artifact_sha256": {
+            case_id: {
+                name: _sha(path)
+                for name, path in case.artifacts(output).items()
+                if path.resolve().is_relative_to(output) and path.is_file()
+            }
+            for case_id, case in assigned.items()
+        },
     }
     if startup_error is not None:
         terminal["startup_error"] = startup_error
@@ -512,6 +598,65 @@ _PRIMARY_CHECKS = (
     "front_access",
 )
 
+_NATIVE_STAGES = (
+    "floor_plan",
+    "furniture",
+    "wall_mounted",
+    "ceiling_mounted",
+    "manipuland",
+)
+_COMPLETE = {"completed", "completed_with_quality_issues"}
+
+
+def _native_case(
+    case: AssignedCase, row: dict, output: Path, digests: dict
+) -> tuple[bool | None, str]:
+    """Accept completion only from the case's terminal, byte-bound native output."""
+    artifacts = case.artifacts(output)
+    evidence = {}
+    for name in ("status", "trace"):
+        path = artifacts[name]
+        if name in digests:
+            if (
+                not path.resolve().is_relative_to(output)
+                or not path.is_file()
+                or _sha(path) != digests[name]
+            ):
+                return None, f"native_{name}_changed"
+            evidence[name] = _load(path)
+    status = evidence.get("status")
+    if status and (
+        status.get("scene_id") != case.scene_index
+        or status.get("prompt") != case.prompt
+        or status.get("status") != row.get("status")
+    ):
+        return None, "native_status_conflicts_with_metrics"
+    if row.get("status") == "failed" or row.get("generation_status") in {
+        "partial",
+        "failed",
+    }:
+        return False, "native_generation_failed"
+    trace = evidence.get("trace") or {}
+    stages = trace.get("stages") or []
+    if (
+        status
+        and row.get("status") in _COMPLETE
+        and row.get("generation_status") == "complete"
+        and trace.get("status") == "completed"
+        and trace.get("scene_id") == case.scene_id
+        and trace.get("prompt") == case.prompt
+        and (trace.get("final_report") or {}).get("generation_status") == "complete"
+        and tuple(item.get("stage") for item in stages) == _NATIVE_STAGES
+        and all(
+            (item.get("execution_evidence") or {}).get("stage_agent_invoked") is True
+            and item["execution_evidence"].get("stage_outcome")
+            in {"passed", "quality_issue"}
+            for item in stages
+        )
+    ):
+        return True, "native_five_stages_completed"
+    return None, "native_completion_unverified"
+
 
 def _reviewed_primary(
     root: Path,
@@ -520,18 +665,72 @@ def _reviewed_primary(
     plan: dict[str, Any],
     arms: tuple[str, str],
     assigned: dict[str, AssignedCase],
+    native: dict[tuple[str, str], tuple[bool | None, str]],
+    terminals: dict[str, dict],
 ) -> dict:
     review = _load(manifest)
-    if (
-        review.get("plan_sha256") != plan_sha
-        or review.get("schema_version") != "sceneexpert.blinded_scene_review.v1"
-    ):
+    version = review.get("schema_version")
+    if review.get("plan_sha256") != plan_sha or version not in {
+        "sceneexpert.blinded_scene_review.v1",
+        "sceneexpert.blinded_scene_review.v2",
+    }:
         raise ValueError("primary review must bind the frozen pair plan")
-    pairs = {}
+    blind_verified = version == "sceneexpert.blinded_scene_review.v2"
+    if blind_verified:
+        anonymous = _load(_verified_file(root, review["anonymous_review"]))
+        unblind = _load(_verified_file(root, review["unblind_map"]))
+        if (
+            anonymous.get("schema_version") != "sceneexpert.anonymous_scene_review.v1"
+            or unblind.get("schema_version") != "sceneexpert.scene_review_unblind.v1"
+            or unblind.get("plan_sha256") != plan_sha
+            or unblind.get("anonymous_sha256") != review["anonymous_review"]["sha256"]
+            or not _safe_id(anonymous.get("reviewer"))
+            or not _safe_id(unblind.get("reviewer"))
+            or anonymous["reviewer"] == unblind["reviewer"]
+        ):
+            raise ValueError(
+                "review requires distinct anonymous reviewer and unblinding receipts"
+            )
+        blinded_rows = {row["blind_id"]: row for row in anonymous["cases"]}
+        mappings = {
+            row["blind_id"]: (row["case_id"], row["arm"]) for row in unblind["cases"]
+        }
+        if (
+            len(blinded_rows) != len(anonymous["cases"])
+            or len(mappings) != len(unblind["cases"])
+            or len(mappings) != len(set(mappings.values()))
+            or blinded_rows.keys() != mappings.keys()
+            or set(mappings.values())
+            != {(row["case_id"], row["arm"]) for row in review["cases"]}
+        ):
+            raise ValueError("anonymous cases and unblinding assignments differ")
+        for row in review["cases"]:
+            original = blinded_rows.get(row["blind_id"], {})
+            if (
+                mappings.get(row["blind_id"]) != (row["case_id"], row["arm"])
+                or original.get("checks") != row["checks"]
+                or original.get("evidence_sha256")
+                != sorted(ref["sha256"] for ref in row["evidence"])
+                or row["reviewer"] != anonymous["reviewer"]
+            ):
+                raise ValueError(
+                    "unblinded review differs from the signed anonymous record"
+                )
+    pairs = {
+        key: False if value is False else None for key, (value, _) in native.items()
+    }
+    seen = set()
+    conflicts = [
+        {"case_id": case_id, "arm": arm, "reason": reason}
+        for (case_id, arm), (_, reason) in native.items()
+        if reason.endswith("_changed")
+        or reason == "native_status_conflicts_with_metrics"
+    ]
     for item in review["cases"]:
         key = item["case_id"], item["arm"]
-        if key in pairs or key[0] not in assigned or key[1] not in arms:
+        if key in seen or key[0] not in assigned or key[1] not in arms:
             raise ValueError("primary review has duplicated or unassigned observations")
+        seen.add(key)
         checks = item["checks"]
         if set(checks) != set(_PRIMARY_CHECKS) or any(
             value is not None and type(value) is not bool for value in checks.values()
@@ -546,6 +745,8 @@ def _reviewed_primary(
             raise ValueError(
                 "each reviewed outcome must cite its reviewer and original evidence"
             )
+        if key[1] not in terminals:
+            continue
         case = assigned[key[0]]
         batch = output / "critic_on" / case.batch_id
         scene = batch / "hydra" / case.scene_id
@@ -562,14 +763,39 @@ def _reviewed_primary(
                     f"{key[1]}/{key[0]}: review evidence is from another case"
                 )
             evidence[path] = ref["sha256"]
-        blend = scene / "combined_house" / "house.blend"
-        if checks["canonical_house"] is True or checks["fixed_final_views"] is True:
-            if blend not in evidence or blend.stat().st_size == 0:
-                raise ValueError(
-                    f"{key[1]}/{key[0]}: review must cite its saved house.blend"
+        native_complete, _ = native[key]
+        if native_complete is False:
+            if checks["five_native_stages"] is True:
+                conflicts.append(
+                    {
+                        "case_id": key[0],
+                        "arm": key[1],
+                        "reason": "blind_completion_conflicts_with_native_failure",
+                    }
                 )
+            continue
+        if native_complete is None and native[key][1] != "native_completion_unverified":
+            continue
+        if native_complete is True and checks["five_native_stages"] is False:
+            conflicts.append(
+                {
+                    "case_id": key[0],
+                    "arm": key[1],
+                    "reason": "blind_failure_conflicts_with_native_completion",
+                }
+            )
+            continue
+        blend = scene / "combined_house" / "house.blend"
+        if (
+            checks["canonical_house"] is True or checks["fixed_final_views"] is True
+        ) and (blend not in evidence or blend.stat().st_size == 0):
+            raise ValueError(
+                f"{key[1]}/{key[0]}: review must cite its saved house.blend"
+            )
         if checks["fixed_final_views"] is True:
-            views = inspect_final_views(blend, output=scene, project_root=root)
+            views = inspect_final_views(
+                blend, output=scene, project_root=root, side="production_default_corner"
+            )
             manifest_path = scene / "critic_final_views" / "render_manifest.json"
             if evidence.get(manifest_path) != views["manifest_sha256"] or any(
                 evidence.get(Path(view["path"])) != view["sha256"]
@@ -578,14 +804,189 @@ def _reviewed_primary(
                 raise ValueError(
                     f"{key[1]}/{key[0]}: review must cite both checked views and their manifest"
                 )
-        values = checks.values()
-        pairs[key] = False if False in values else None if None in values else True
-    return summarize_binary(
+            if (
+                terminals[key[1]]
+                .get("case_artifact_sha256", {})
+                .get(key[0], {})
+                .get("render")
+                != views["manifest_sha256"]
+            ):
+                raise ValueError(
+                    "Final render manifest is not bound to native termination"
+                )
+        if (
+            native_complete is True
+            and checks["canonical_house"] is True
+            and checks["fixed_final_views"] is True
+        ):
+            values = checks.values()
+            pairs[key] = False if False in values else True if all(values) else None
+    result = summarize_binary(
         [
             (pairs.get((case["id"], arms[0])), pairs.get((case["id"], arms[1])))
             for case in plan["cases"]
         ]
     )
+    return {
+        **result,
+        "conflicts": conflicts,
+        "by_arm": {
+            arm: {
+                "passed": sum(pairs[case_id, arm] is True for case_id in assigned),
+                "failed": sum(pairs[case_id, arm] is False for case_id in assigned),
+                "unknown": sum(pairs[case_id, arm] is None for case_id in assigned),
+            }
+            for arm in arms
+        },
+        "blind_identity_verified": blind_verified,
+        "case_outcomes": {
+            case_id: {
+                arm: {
+                    "passed": pairs.get((case_id, arm)),
+                    "native_complete": native[case_id, arm][0],
+                    "native_reason": native[case_id, arm][1],
+                }
+                for arm in arms
+            }
+            for case_id in assigned
+        },
+    }
+
+
+@dataclass(frozen=True)
+class InspectedPair:
+    contrast: str
+    runs: dict[str, dict]
+    report: dict
+
+
+def inspect_policy_pair(
+    root: Path, plan_path: Path, review: Path | None
+) -> InspectedPair:
+    """Read and verify the same native evidence for inspection and promotion."""
+    plan_bytes = plan_path.read_bytes()
+    plan = json.loads(plan_bytes)
+    if not isinstance(plan, dict):
+        raise ValueError("pair plan must be a JSON object")
+    plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+    dimension, left, right = _pair_arms(plan)
+    _, assigned = _assigned_cases(plan, root)
+    runtime = _load(_verified_file(root, plan["runtime_receipt"]))
+    runs = {}
+    terminals = {}
+    native = {}
+    route_errors = {}
+    evidence_gaps = {}
+    for arm in (left, right):
+        output = _arm_output(root, plan["pair_id"], arm)
+        terminal_path = output / "policy_exit.json"
+        if not terminal_path.is_file():
+            if review is None:
+                raise ValueError(f"{arm}: native terminal receipt is missing")
+            evidence_gaps[arm] = "native_terminal_receipt_missing"
+            continue
+        terminal = _terminal_receipt(output, plan_sha, arm)
+        if plan["dataset_namespace"] == "sceneeval500" and (
+            terminal.get("cohort_sha256") != plan["cohort_manifest"]["sha256"]
+            or not is_sha256(terminal.get("approval_sha256"))
+        ):
+            raise ValueError(
+                f"{arm}: native launch did not bind the official cohort approval"
+            )
+        if (
+            not is_sha256(runtime.get("base_model_sha256"))
+            or terminal.get("base_model_sha256") != runtime["base_model_sha256"]
+            or terminal.get("adapter_sha256")
+            != (runtime.get("adapter_route") or {}).get("adapter_sha256")
+        ):
+            raise ValueError(
+                f"{arm}: native launch model identities differ from the frozen runtime"
+            )
+        metrics_path = output / "metrics" / "run_metrics.json"
+        if (
+            not is_sha256(terminal.get("run_metrics_sha256"))
+            or not metrics_path.is_file()
+        ):
+            if review is None:
+                raise ValueError(f"{arm}: native exit has no bound run metrics")
+            evidence_gaps[arm] = "bound_run_metrics_missing"
+            continue
+        terminals[arm] = terminal
+        metrics_bytes = metrics_path.read_bytes()
+        if terminal["run_metrics_sha256"] != hashlib.sha256(metrics_bytes).hexdigest():
+            raise ValueError(f"{arm}: run metrics differ from the terminal receipt")
+        run = json.loads(metrics_bytes)
+        if not isinstance(run, dict):
+            raise ValueError(f"{arm}: run metrics must be a JSON object")
+        _verify_arm_metrics(
+            run,
+            plan=plan,
+            dimension=dimension,
+            arm=arm,
+            assigned=assigned,
+            terminal=terminal,
+        )
+        run.pop("routing_plan_sha256", None)
+        for row in run["scenes"]:
+            row.pop("model_routing", None)
+            case_id = row["case_id"]
+            native[case_id, arm] = _native_case(
+                assigned[case_id],
+                row,
+                output,
+                terminal.get("case_artifact_sha256", {}).get(case_id, {}),
+            )
+        if plan["contrast"] == "C-D":
+            try:
+                attach_routing_review(output, metrics_path, run, terminal=terminal)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                route_errors[arm] = str(exc)
+        runs[arm] = run
+    for arm, reason in evidence_gaps.items():
+        runs[arm] = {}
+        native.update({(case_id, arm): (None, reason) for case_id in assigned})
+    if len(terminals) == 2 and any(
+        terminals[left][key] == terminals[right][key]
+        for key in ("job_uid", "worker_uid")
+    ):
+        raise ValueError("paired arms must have distinct job and worker UIDs")
+    report = compare_run_metrics(runs[left], runs[right])
+    report["plan_sha256"] = plan_sha
+    if plan["contrast"] == "C-D":
+        report["promotion_config_sha256"] = _sha(
+            _verified_file(root, plan["promotion_config"])
+        )
+    report["route_errors"] = route_errors
+    report["native_evidence_gaps"] = evidence_gaps
+    report["native_arm_receipts"] = {
+        arm: {
+            key: terminal[key]
+            for key in (
+                "job_uid",
+                "worker_uid",
+                "process_exit_code",
+                "run_metrics_sha256",
+            )
+        }
+        for arm, terminal in terminals.items()
+    }
+    if review is not None:
+        reviewed = _reviewed_primary(
+            root, review, plan_sha, plan, (left, right), assigned, native, terminals
+        )
+        reviewed["inference_ready"] = (
+            report["outcome_comparison_ready"]
+            and not route_errors
+            and reviewed["unknown_pairs"] == 0
+            and not reviewed["conflicts"]
+            and reviewed["blind_identity_verified"]
+            and plan["dataset_namespace"] == "sceneeval500"
+        )
+        if not reviewed["inference_ready"]:
+            reviewed["conservative_95pct_risk_difference_interval"] = None
+            reviewed["exact_mcnemar_two_sided_p"] = None
+        report["reviewed_primary"] = reviewed
+    return InspectedPair(plan["contrast"], runs, report)
 
 
 def replay_coverage(path: Path) -> dict[str, Any]:
@@ -643,6 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--dry-run", action="store_true")
     actions.add_argument("--replay", type=Path, metavar="SELECTION_POLICY_JSON")
+    actions.add_argument("--replay-decision", type=Path, metavar="FROZEN_DECISION_JSON")
     actions.add_argument("--run", action="store_true")
     actions.add_argument("--inspect", action="store_true")
     parser.add_argument("--plan", type=Path)
@@ -658,6 +1060,18 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(replay_coverage(args.replay), ensure_ascii=False, indent=2)
             )
             return 0
+        if args.replay_decision:
+            from scenesmith.scene_expert.decision_replay import replay_decision
+
+            print(
+                json.dumps(
+                    replay_decision(root, args.replay_decision),
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+            return 0
         if args.plan is None:
             raise ValueError("--plan is required")
         raw_plan = args.plan.read_bytes()
@@ -666,71 +1080,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("pair plan must be a JSON object")
         plan_sha = hashlib.sha256(raw_plan).hexdigest()
         if args.inspect:
-            dimension, left, right = _pair_arms(plan)
-            _, assigned = _assigned_cases(plan, root)
-            metrics = []
-            receipts = {}
-            for arm in (left, right):
-                output = _arm_output(root, plan["pair_id"], arm)
-                terminal = _terminal_receipt(output, plan_sha, arm)
-                metrics_path = output / "metrics" / "run_metrics.json"
-                if not is_sha256(terminal.get("run_metrics_sha256")):
-                    raise ValueError(f"{arm}: native exit has no bound run metrics")
-                metrics_bytes = metrics_path.read_bytes()
-                if (
-                    terminal.get("run_metrics_sha256")
-                    != hashlib.sha256(metrics_bytes).hexdigest()
-                ):
-                    raise ValueError(
-                        f"{arm}: run metrics differ from the terminal receipt"
-                    )
-                run = json.loads(metrics_bytes)
-                if not isinstance(run, dict):
-                    raise ValueError(f"{arm}: run metrics must be a JSON object")
-                _verify_arm_metrics(
-                    run,
-                    plan=plan,
-                    dimension=dimension,
-                    arm=arm,
-                    assigned=assigned,
-                    terminal=terminal,
-                )
-                if plan["contrast"] == "C-D":
-                    attach_routing_review(output, metrics_path, run)
-                metrics.append(run)
-                receipts[arm] = {
-                    key: terminal[key]
-                    for key in (
-                        "job_uid",
-                        "worker_uid",
-                        "process_exit_code",
-                        "run_metrics_sha256",
-                    )
-                }
-            if any(
-                receipts[left][key] == receipts[right][key]
-                for key in ("job_uid", "worker_uid")
-            ):
-                raise ValueError("paired arms must have distinct job and worker UIDs")
-            report = compare_run_metrics(*metrics)
-            report["plan_sha256"] = plan_sha
-            report["native_arm_receipts"] = receipts
-            if args.blinded_review is not None:
-                reviewed = _reviewed_primary(
-                    root, args.blinded_review, plan_sha, plan, (left, right), assigned
-                )
-                # Retain reviewed failures and unknowns for all plan assignments,
-                # even when early failure left no trace to establish comparability.
-                reviewed["inference_ready"] = (
-                    report["outcome_comparison_ready"]
-                    and reviewed["unknown_pairs"] == 0
-                )
-                if not reviewed["inference_ready"]:
-                    reviewed["conservative_95pct_risk_difference_interval"] = None
-                    reviewed["exact_mcnemar_two_sided_p"] = None
-                report["reviewed_primary"] = reviewed
+            inspected = inspect_policy_pair(root, args.plan, args.blinded_review)
+            report = inspected.report
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
-            return 0 if report["outcome_comparison_ready"] else 3
+            ready = report["outcome_comparison_ready"]
+            if args.blinded_review is not None:
+                ready = ready and report["reviewed_primary"]["inference_ready"]
+            return 0 if ready else 3
         frozen = _read_plan(plan, root)
         if args.dry_run:
             specifications = []
@@ -741,12 +1097,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(
                 json.dumps(
-                    {"plan_sha256": plan_sha, "runs": specifications},
+                    {
+                        "plan_sha256": plan_sha,
+                        "scope": (
+                            "reviewed_cohort"
+                            if plan["dataset_namespace"] == "sceneeval500"
+                            else "synthetic_draft"
+                        ),
+                        "runs": specifications,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 )
             )
             return 0
+        if plan["dataset_namespace"] != "sceneeval500":
+            raise ValueError(
+                "synthetic draft is limited to dry-run and offline diagnosis"
+            )
         if (
             args.approval is None
             or args.allocation_receipt is None
@@ -805,6 +1173,8 @@ def main(argv: list[str] | None = None) -> int:
             "plan_sha256": plan_sha,
             "arm": args.arm,
             "allocation_receipt_sha256": _sha(args.allocation_receipt),
+            "approval_sha256": _sha(args.approval),
+            "cohort_sha256": plan["cohort_manifest"]["sha256"],
             "job_uid": allocation["job_uid"],
             "worker_uid": allocation["worker_uid"],
             "base_model_sha256": frozen["runtime"].get("base_model_sha256"),
@@ -823,9 +1193,17 @@ def main(argv: list[str] | None = None) -> int:
                 cmd, cwd=root, env={**os.environ, **env}, check=False
             )
         except OSError as exc:
-            _write_terminal(output, receipt, None, startup_error=str(exc))
+            _write_terminal(
+                output,
+                receipt,
+                None,
+                assigned=frozen["assigned"],
+                startup_error=str(exc),
+            )
             raise
-        _write_terminal(output, receipt, process.returncode)
+        _write_terminal(
+            output, receipt, process.returncode, assigned=frozen["assigned"]
+        )
         return process.returncode
     except (KeyError, TypeError, ValueError, OSError) as exc:
         print(f"policy pair: {exc}", file=sys.stderr)

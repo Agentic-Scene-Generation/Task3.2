@@ -50,7 +50,7 @@ jobs:
             testmon-unit-${{ runner.os }}-
 
       - name: Run unit tests
-        run: uv run pytest tests/unit/ --testmon
+        run: uv run pytest tests/unit/ --testmon --ignore=tests/unit/test_dpo_hf_checkpoint.py
 
       - name: Save testmon cache
         uses: actions/cache/save@v4
@@ -63,3 +63,27 @@ jobs:
             .testmondata-shm
             .testmondata-wal
           key: ${{ steps.cache-testmon-restore.outputs.cache-primary-key }}
+
+  dpo-checkpoint:
+    runs-on: ubuntu-latest
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HF_HUB_OFFLINE: "1"
+      WANDB_MODE: disabled
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.7.8"
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+      - name: Install dedicated CPU checkpoint test dependencies
+        run: |
+          uv venv .venv_dpo
+          uv pip install --python .venv_dpo/bin/python --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          uv pip install --python .venv_dpo/bin/python transformers==5.15.0 peft==0.20.0 accelerate==1.14.0 pytest safetensors
+      - name: Verify actual optimizer resume
+        run: |
+          .venv_dpo/bin/python -c 'from importlib.metadata import version; print({p: version(p) for p in ("torch", "transformers", "peft", "accelerate")})'
+          .venv_dpo/bin/python -m pytest -q --confcutdir=tests/unit -p no:cacheprovider tests/unit/test_dpo_hf_checkpoint.py

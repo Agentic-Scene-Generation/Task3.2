@@ -274,12 +274,19 @@ def validate_candidate_artifacts(
                 "relative_profile"
             ] != report_profile(read_json(group / name / "report.json")):
                 reasons.append(f"{name}_relative_profile_mismatch")
-        if "native_obligation_outcomes" in record.evidence.details:
-            from scenesmith.scene_expert.slow_memory.pareto import obligation_outcomes
+        if "native_obligation_audit_schema" in record.evidence.details:
+            from scenesmith.scene_expert.slow_memory.pareto import (
+                OBLIGATION_AUDIT_SCHEMA,
+                obligation_audit,
+            )
 
+            expected = obligation_audit(read_json(group / name / "report.json"))
             if record.evidence.details[
-                "native_obligation_outcomes"
-            ] != obligation_outcomes(read_json(group / name / "report.json")):
+                "native_obligation_audit_schema"
+            ] != OBLIGATION_AUDIT_SCHEMA or expected != (
+                record.evidence.details.get("native_obligation_outcomes"),
+                record.evidence.details.get("native_obligation_abstention"),
+            ):
                 reasons.append(f"{name}_native_obligation_outcomes_mismatch")
         if (
             record.task_type != "designer_initial"

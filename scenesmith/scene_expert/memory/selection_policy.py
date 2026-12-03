@@ -109,7 +109,21 @@ class BudgetedMemoryRetriever:
             stage,
             relation_context=relation_context,
             **({"scene_state": scene_state} if scene_state is not None else {}),
-        ).deduplicated()
+        )
+        return self.select_recalled(
+            candidate_pack, task_spec, stage, relation_context, scene_state
+        )
+
+    def select_recalled(
+        self,
+        candidate_pack: MemoryPack,
+        task_spec: SceneTaskSpec,
+        stage: str,
+        relation_context: StageRelationContext | None,
+        scene_state: dict | None = None,
+    ) -> MemoryPack:
+        """Apply runtime admission to a previously observed retrieval result."""
+        candidate_pack = candidate_pack.deduplicated()
         if scene_state is not None:
             candidate_pack = candidate_pack.model_copy(
                 update={"current_scene_state": scene_state}

@@ -941,7 +941,8 @@ def test_scene_level_promotion_requires_controlled_paired_gain() -> None:
         thresholds=thresholds,
     )
 
-    assert passed["promotable"]
+    assert not passed["promotable"]
+    assert passed["summary"]["verified_adapter_initial_requests"] == 0
     assert passed["summary"]["mean_critic_score_delta"] > 0
     assert not failed["promotable"]
 

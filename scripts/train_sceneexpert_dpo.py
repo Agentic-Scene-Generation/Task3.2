@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import os
@@ -531,6 +532,22 @@ def main() -> int:
         dataset_dir=dataset_dir,
         model_name_or_path=args.model,
     )
+    packages = {}
+    for name in ("torch", "transformers", "trl", "peft", "datasets", "accelerate"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
+    resume = args.resume_from_checkpoint or train_cfg.get("resume_from_checkpoint")
+    preflight["runtime_packages"] = packages
+    if resume:
+        from packaging.version import Version
+
+        if not packages["torch"] or Version(packages["torch"]) < Version("2.6.0"):
+            preflight["valid"] = False
+            preflight.setdefault("errors", []).append(
+                "Optimizer checkpoint resume requires Torch >=2.6 in the dedicated training interpreter"
+            )
     print(json.dumps(preflight, indent=2, ensure_ascii=False))
     if not preflight["valid"]:
         return 2
@@ -543,8 +560,11 @@ def main() -> int:
             _verify_processing_contract(processor, dataset_features=features)
             audit = _audit_template_boundaries(processor, [train_dataset, eval_dataset])
             report = {
-                "valid": True, "model_weights_loaded": False,
-                "dataset_features": features, "template_boundary_audit": audit,
+                "valid": True,
+                "model_weights_loaded": False,
+                "runtime_packages": packages,
+                "dataset_features": features,
+                "template_boundary_audit": audit,
                 "dataset_sha256": {
                     name: _file_sha256(dataset_dir / name)
                     for name in ("train.jsonl", "validation.jsonl", "test.jsonl")
@@ -575,7 +595,6 @@ def main() -> int:
             "qualification_sha256": approval["qualification_sha256"],
         }
     output_dir.mkdir(parents=True, exist_ok=True)
-    resume = args.resume_from_checkpoint or train_cfg.get("resume_from_checkpoint")
     identity_training = {
         key: value for key, value in train_cfg.items()
         if key not in {"output_dir", "run_name", "resume_from_checkpoint", "report_to"}
@@ -730,6 +749,7 @@ def main() -> int:
         },
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "training_profile": args.profile,
+        "runtime_packages": packages,
         "training_scope_approval": scope_approval,
         "code_provenance": collect_code_provenance(include_git=False),
         "config_path": str(args.config.resolve()),

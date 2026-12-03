@@ -153,7 +153,7 @@ def _conflicts_with_relations(
     source: RetrievedMemorySelection, relations: list[dict], stage: str
 ) -> bool:
     rows = []
-    for relation in relations:
+    for index, relation in enumerate(relations):
         cardinality = relation.get("cardinality") or {}
         row = {
                 key: value
@@ -161,13 +161,13 @@ def _conflicts_with_relations(
                 if not key.startswith(("subject_", "target_"))
             }
         row.update(
-                {
-                    "constraint_id": item.source.memory_id,
-                    "relation": relation.get("relation_type"),
-                    "subjects": {"category": relation.get("subject_role")},
-                    "targets": {"category": relation.get("target_role")},
-                }
-            )
+            {
+                "constraint_id": f"memory_relation_{index}",
+                "relation": relation.get("relation_type"),
+                "subjects": {"category": relation.get("subject_role")},
+                "targets": {"category": relation.get("target_role")},
+            }
+        )
         if "subject_count" in cardinality:
             row["subjects"]["count"] = cardinality["subject_count"]
         if "target_count" in cardinality:

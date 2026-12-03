@@ -227,15 +227,19 @@ def rescore_pairs(
                     restoration_proof_sha256=proof["restoration_proof_sha256"],
                 )
                 from scenesmith.scene_expert.slow_memory.pareto import (
-                    obligation_outcomes,
+                    OBLIGATION_AUDIT_SCHEMA,
+                    obligation_audit,
                 )
                 from scenesmith.scene_expert.slow_memory.relative import report_profile
 
                 record["evidence"]["details"]["relative_profile"] = report_profile(
                     report
                 )
-                record["evidence"]["details"]["native_obligation_outcomes"] = (
-                    obligation_outcomes(report)
+                obligations, obligation_reason = obligation_audit(report)
+                record["evidence"]["details"].update(
+                    native_obligation_audit_schema=OBLIGATION_AUDIT_SCHEMA,
+                    native_obligation_outcomes=obligations,
+                    native_obligation_abstention=obligation_reason,
                 )
                 record["outcome"].update(
                     hard_passed=failures == 0,

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import random
-
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scenesmith.scene_expert import policy_pair
+from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.experiment_identity import stable_control_signature
 from scenesmith.scene_expert.memory.coverage import CoverCandidate, choose_cover
 from scenesmith.scene_expert.memory.schemas import (
@@ -32,7 +34,9 @@ from scenesmith.scene_expert.schemas import (
     StageRelationContext,
 )
 from scenesmith.scene_expert.slow_memory.pareto import (
+    OBLIGATION_AUDIT_SCHEMA,
     native_pareto_reason,
+    obligation_audit,
     obligation_outcomes,
 )
 from scenesmith.scene_expert.slow_memory.relative import RELATIVE_POLICY
@@ -44,9 +48,9 @@ from scenesmith.utils.tool_response_integrity import (
     ToolResponseIntegrityError,
     validate_tool_response,
 )
-from tests.unit.test_native_completion import _png
-from tests.unit.test_sceneexpert_paired_metrics import _run
+from tests.unit.test_native_completion import _final_view_fixture
 from tests.unit.test_sceneexpert_memory_selection_policy import _Delegate, _selection
+from tests.unit.test_sceneexpert_paired_metrics import _run
 
 
 def test_exact_optimum_matches_bitmask_reference_independent_of_order() -> None:
@@ -187,6 +191,134 @@ def test_selector_reads_current_bindings_and_replays_only_frozen_pool(
     ).selections
 
 
+def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_path):
+    bank = tmp_path / "bank"
+    store = FastMemoryStore(str(bank))
+    store.add_success_case(
+        SuccessCase(
+            case_id="ordinary",
+            room_type="kitchen",
+            stage="manipuland",
+            positive_guidance=["Keep the walkway open while placing items."],
+            source_task_ids=["train-task"],
+            source_run_ids=["train-run"],
+        )
+    )
+    store.add_success_case(
+        SuccessCase(
+            case_id="memo",
+            room_type="kitchen",
+            stage="manipuland",
+            positive_guidance=["Place the kettle within reach of the table."],
+            spatial_relations=[
+                _verified_relation("near", "kettle", "table", "verified")
+            ],
+            source_task_ids=["train-task"],
+            source_run_ids=["train-run"],
+        )
+    )
+    observation = {
+        "objects": [
+            {"object_id": "kel", "category": "kettle"},
+            {"object_id": "tab", "category": "table"},
+        ]
+    }
+    relation = {
+        "relation": "near",
+        "source": "explicit_prompt",
+        "subjects": {"category": "kettle"},
+        "targets": {"category": "table"},
+    }
+    reverse = {
+        **relation,
+        "subjects": relation["targets"],
+        "targets": relation["subjects"],
+    }
+    context = {
+        "stage": "manipuland",
+        "hard_constraints": [
+            {**relation, "constraint_id": "a"},
+            {**reverse, "constraint_id": "z"},
+        ],
+    }
+    authorization = {
+        "schema_version": "sceneexpert.replay_train_sources.v1",
+        "reviewer": "fixture-reviewer",
+        "sources": [
+            {
+                "task_id": "train-task",
+                "run_id": "train-run",
+                "split": "train",
+                "family": "train-family",
+                "namespace": "fixture",
+                "raw_row_sha256": "1" * 64,
+            }
+        ],
+    }
+    frozen = {
+        "schema_version": "sceneexpert.frozen_decision_replay.v1",
+        "review_family": "dev-family",
+        "memory_dir": "bank",
+        "memory_sha256": {
+            file.name: _ref(bank, file)["sha256"]
+            for file in bank.iterdir()
+            if file.name
+            in {
+                "manifest.json",
+                "events.jsonl",
+                "success_cases.jsonl",
+                "failure_cases.jsonl",
+                "skills.jsonl",
+            }
+        },
+        "budget": {"max_total_records": 1},
+        "random_draws": 4,
+        "random_seed": 42,
+        "match_tolerance_chars": 16,
+    }
+    sources = {
+        "task_spec": SceneTaskSpec(room_type="kitchen", style="").model_dump(),
+        "relation_context": context,
+        "observation": observation,
+        "recall": MemoryPack(success_case_ids=["ordinary", "memo"]).model_dump(),
+        "source_authorization": authorization,
+    }
+    for key, value in sources.items():
+        frozen[key] = _ref(tmp_path, _save_json(tmp_path / f"{key}.json", value))
+    path = _save_json(tmp_path / "replay.json", frozen)
+    first = replay_decision(tmp_path, path)
+    assert first == replay_decision(tmp_path, path)
+    assert first["actual_delivery_and_outcome"] == "unobserved"
+    assert first["arms"]["priority"]["objective"] == 0
+    assert (
+        first["arms"]["coverage_exact"]["objective"]
+        == first["arms"]["coverage_greedy"]["objective"]
+        == 1
+    )
+    assert first["arms"]["coverage_exact"]["records"][0]["key"] == ["success", "memo"]
+    assert len(first["arms"]["matched_random"]["draws"]) == 4
+
+    context["hard_constraints"] = [
+        {**reverse, "constraint_id": "a"},
+        {**relation, "constraint_id": "z"},
+    ]
+    frozen["relation_context"] = _ref(
+        tmp_path, _save_json(tmp_path / "relation_context.json", context)
+    )
+    replayed = replay_decision(tmp_path, _save_json(path, frozen))
+    assert (
+        replayed["arms"]["coverage_exact"]["records"]
+        == first["arms"]["coverage_exact"]["records"]
+    )
+
+    authorization["sources"][0]["family"] = "dev-family"
+    frozen["source_authorization"] = _ref(
+        tmp_path, _save_json(tmp_path / "source_authorization.json", authorization)
+    )
+    with pytest.raises(ValueError, match="training or review family"):
+        replay_decision(tmp_path, _save_json(path, frozen))
+
+
 def test_control_signature_only_ignores_selection_mode() -> None:
     def cfg(mode: str, budget: int) -> dict:
         return {
@@ -272,25 +404,48 @@ def frozen_pair(tmp_path, monkeypatch):
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         }
 
-    def digest(value: dict) -> str:
-        return hashlib.sha256(
-            json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-
-    row = {
-        "ID": "370",
-        "Description": "A complex synthetic classroom.",
-        "Difficulty": "hard",
-    }
-    source = create(
-        "data/original.csv",
-        "ID,Description,Difficulty\n370,A complex synthetic classroom.,hard\n",
+    official = (
+        Path(__file__).resolve().parents[2] / policy_pair.SCENEEVAL_SOURCE
+    ).read_text(encoding="utf-8")
+    source = create(policy_pair.SCENEEVAL_SOURCE, official)
+    rows = {row["ID"]: row for row in csv.DictReader(io.StringIO(official))}
+    row = rows["370"]
+    row_sha = hashlib.sha256(
+        json.dumps(
+            row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    derived = io.StringIO(newline="")
+    writer = csv.DictWriter(derived, fieldnames=[*row, "SceneScope"])
+    writer.writeheader()
+    writer.writerows(
+        dict(rows[key], SceneScope="single_room") for key in ("369", "370")
     )
-    registry = create(
-        "data/registry.csv",
-        "ID,Description,Difficulty,SceneScope\n"
-        "369,An earlier classroom.,hard,single_room\n"
-        "370,A complex synthetic classroom.,hard,single_room\n",
+    registry = create("data/registry.csv", derived.getvalue())
+    cohort = create(
+        "cohort.json",
+        json.dumps(
+            {
+                "schema_version": "sceneexpert.scientific_cohort.v1",
+                "protocol_id": policy_pair.H1_PROTOCOL,
+                "dataset_namespace": "sceneeval500",
+                "official_source_sha256": policy_pair.SCENEEVAL_SHA256,
+                "phase": "development",
+                "reviewer": "fixture-pi",
+                "cases": [
+                    {
+                        "id": "370",
+                        "raw_row_sha256": row_sha,
+                        "family": "frozen-family",
+                        "split": "development",
+                        "scope": "single_room",
+                        "complexity_axes": ["count", "support"],
+                        "assets_observable": True,
+                        "exposures": ["fixture"],
+                    }
+                ],
+            }
+        ),
     )
     runtime = create(
         "runtime.json",
@@ -318,10 +473,10 @@ def frozen_pair(tmp_path, monkeypatch):
         "hard_limit_sec": 7200,
         "original_csv": source,
         "registry_csv": registry,
-        "dataset_namespace": "synthetic",
-        "cases": [
-            {"id": "370", "raw_row_sha256": digest(row), "family": "frozen-family"}
-        ],
+        "dataset_namespace": "sceneeval500",
+        "protocol_id": policy_pair.H1_PROTOCOL,
+        "cohort_manifest": cohort,
+        "cases": [{"id": "370", "raw_row_sha256": row_sha, "family": "frozen-family"}],
         "memory_dir": "data/ablation_4c",
         "runtime_receipt": runtime,
         "source_files": files,
@@ -346,6 +501,13 @@ def _save_json(path, value):
     return path
 
 
+def _ref(root, path):
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
 def _run_args(root, frozen_pair, arm, *, allocation_overrides=None):
     plan_file, plan_sha = frozen_pair
     approval = _save_json(
@@ -354,7 +516,7 @@ def _run_args(root, frozen_pair, arm, *, allocation_overrides=None):
             "scope": "one_policy_pair_arm_per_acp_job",
             "plan_sha256": plan_sha,
             "approved": True,
-            "authorized_arms": ["greedy", "exact"],
+            "authorized_arms": json.loads(plan_file.read_bytes())["arm_order"],
         },
     )
     allocation = _save_json(
@@ -399,6 +561,32 @@ def test_pair_requires_base_model_hash_and_typed_seed(frozen_pair, tmp_path, cap
         assert (
             "base model hash, endpoint, renderer, and seed" in capsys.readouterr().err
         )
+
+
+def test_official_cohort_refuses_spoofed_source_and_exposure(
+    frozen_pair, tmp_path, capsys
+):
+    plan_path = frozen_pair[0]
+    plan = json.loads(plan_path.read_bytes())
+    cohort_path = tmp_path / plan["cohort_manifest"]["path"]
+    official = tmp_path / plan["original_csv"]["path"]
+    original_bytes = official.read_bytes()
+    changed = original_bytes.replace(b"A bedroom", b"A class room", 1)
+    assert original_bytes != changed
+    official.write_bytes(changed)
+    _save_json(plan_path, {**plan, "original_csv": _ref(tmp_path, official)})
+    args = ["--dry-run", "--plan", str(plan_path)]
+    assert policy_pair.main(args) == 2
+    assert "pinned official" in capsys.readouterr().err
+    official.write_bytes(original_bytes)
+
+    cohort = json.loads(cohort_path.read_bytes())
+    cohort.update(phase="confirmation")
+    cohort["cases"][0]["split"] = "confirmation"
+    _save_json(cohort_path, cohort)
+    _save_json(plan_path, {**plan, "cohort_manifest": _ref(tmp_path, cohort_path)})
+    assert policy_pair.main(args) == 2
+    assert "cohort or exposure boundary" in capsys.readouterr().err
 
 
 def test_frozen_pair_cli_prints_arm_diff_and_checks_launch_order(
@@ -465,16 +653,21 @@ def test_frozen_pair_cli_prints_arm_diff_and_checks_launch_order(
     assert len(calls) == 2
 
 
-def _policy_metrics(arm):
+def _policy_metrics(arm, prompt):
+    adapter_pair = arm in {"base", "adapter"}
+    dimension = "furniture_initial_adapter" if adapter_pair else "fast_memory_selection"
     run = _run(
-        "warm" if arm == "exact" else "cold", ready=True, time_sec=90, critic=0.8
+        "warm" if arm in {"exact", "adapter"} else "cold",
+        ready=True,
+        time_sec=90,
+        critic=0.85 if arm == "adapter" else 0.8,
     )
     shared_base = "sceneexpert.text_start.v1:" + "a" * 64
     run["run_id"] = f"synthetic_{arm}"
     run["process_exit_code"] = 0
     run["evaluation_contract"].update(
         pair_ids=["synthetic"],
-        controlled_dimensions=["fast_memory_selection"],
+        controlled_dimensions=[dimension],
         arms=[arm],
         shared_base_fingerprints=[shared_base],
     )
@@ -484,35 +677,80 @@ def _policy_metrics(arm):
         scene_index=1,
         scene_id="scene_001",
         batch_id="batch_002",
-        prompt="A complex synthetic classroom.",
+        prompt=prompt,
         evaluation_pair_id="synthetic",
-        evaluation_dimension="fast_memory_selection",
+        evaluation_dimension=dimension,
         evaluation_arm=arm,
         evaluation_start_mode="text",
         checkpoint_stage="floor_plan",
         shared_base_fingerprint=shared_base,
-        memory_selection_mode=f"coverage_{arm}",
+        memory_selection_mode="coverage_exact" if adapter_pair else f"coverage_{arm}",
+        sceneexpert_pass_scene=True,
+        memory_snapshot_fingerprint=run["memory_identity"]["snapshot_fingerprints"][0],
+        memory_snapshot_revision=run["memory_identity"]["snapshot_revisions"][0],
+        memory_read_only=True,
+        memory_snapshot_unchanged=True,
     )
     row["component_flags"]["fast_memory_retrieval"] = True
+    run["code_provenance"]["source_bundle_hash"] = row["source_bundle_hash"]
     return run
 
 
 @pytest.fixture
 def run_policy_pair(frozen_pair, tmp_path, monkeypatch):
     def run(replace_metrics=None):
+        plan = json.loads(frozen_pair[0].read_bytes())
+        plan_ref = (
+            frozen_pair[0],
+            hashlib.sha256(frozen_pair[0].read_bytes()).hexdigest(),
+        )
+        _, assigned = policy_pair._assigned_cases(plan, tmp_path)
+        case = assigned["370"]
+
         def native_stub(cmd, **kwargs):
             assert cmd[:2] == ["bash", "scripts/run_parallel_critic_on.sh"]
             output = Path(kwargs["env"]["OUTPUT_ROOT"])
             arm = kwargs["env"]["SCENEEXPERT_EVAL_ARM"]
-            metrics = _policy_metrics(arm)
+            metrics = _policy_metrics(arm, case.prompt)
             if replace_metrics is not None:
                 replace_metrics(metrics)
             _save_json(output / "metrics/run_metrics.json", metrics)
+            row = metrics["scenes"][0]
+            artifacts = case.artifacts(output)
+            _save_json(
+                artifacts["status"],
+                {
+                    "scene_id": case.scene_index,
+                    "prompt": case.prompt,
+                    "status": row["status"],
+                },
+            )
+            if row["status"] != "failed":
+                _save_json(
+                    artifacts["trace"],
+                    {
+                        "scene_id": case.scene_id,
+                        "prompt": case.prompt,
+                        "status": "completed",
+                        "final_report": {"generation_status": "complete"},
+                        "stages": [
+                            {
+                                "stage": stage,
+                                "execution_evidence": {
+                                    "stage_agent_invoked": True,
+                                    "stage_outcome": "passed",
+                                },
+                            }
+                            for stage in policy_pair._NATIVE_STAGES
+                        ],
+                    },
+                )
+                _final_view_fixture(artifacts["status"].parent, resolution=1536)
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(policy_pair.subprocess, "run", native_stub)
-        for arm in ("greedy", "exact"):
-            assert policy_pair.main(_run_args(tmp_path, frozen_pair, arm)) == 0
+        for arm in plan["arm_order"]:
+            assert policy_pair.main(_run_args(tmp_path, plan_ref, arm)) == 0
         return ["--inspect", "--plan", str(frozen_pair[0])]
 
     return run
@@ -570,25 +808,9 @@ def test_blinded_scene_review_binds_case_house_and_both_views(
     output = tmp_path / "outputs/critic_probe/synthetic_greedy"
     scene = output / "critic_on/batch_002/hydra/scene_001"
     blend = scene / "combined_house/house.blend"
-    blend.parent.mkdir(parents=True)
-    blend.write_bytes(b"synthetic house")
     views = scene / "critic_final_views"
-    views.mkdir()
     top, side = views / "00_top.png", views / "01_side.png"
-    png = _png(1536)
-    for path in (top, side):
-        path.write_bytes(png)
-    view_manifest = _save_json(
-        views / "render_manifest.json",
-        {
-            "input": str(blend),
-            "renderer": "BlenderRenderer.render_agent_observation_views",
-            "engine": "eevee",
-            "resolution": 1536,
-            "samples": 4,
-            "renders": [str(top), str(side)],
-        },
-    )
+    view_manifest = views / "render_manifest.json"
 
     def ref(path):
         return {
@@ -611,7 +833,7 @@ def test_blinded_scene_review_binds_case_house_and_both_views(
     }
     args += ["--blinded-review", str(path)]
     _save_json(path, review)
-    assert policy_pair.main(args) == 0
+    assert policy_pair.main(args) == 3
     primary = json.loads(capsys.readouterr().out)["reviewed_primary"]
     assert primary["unknown_pairs"] == 1
     assert primary["identified_risk_difference_bounds"] == [-1.0, 0.0]
@@ -652,10 +874,10 @@ def test_review_keeps_early_terminal_failures_in_assigned_denominator(
     for arm in ("greedy", "exact"):
         path = "critic_on/batch_002.log"
         log = tmp_path / f"outputs/critic_probe/synthetic_{arm}" / path
-        log.parent.mkdir()
+        log.parent.mkdir(exist_ok=True)
         log.write_text("synthetic startup failure before hook\n", encoding="utf-8")
         checks = dict.fromkeys(policy_pair._PRIMARY_CHECKS)
-        checks["five_native_stages"] = False
+        checks["five_native_stages"] = arm == "exact"
         entries.append(
             {
                 "case_id": "370",
@@ -683,9 +905,261 @@ def test_review_keeps_early_terminal_failures_in_assigned_denominator(
     assert report["assignment_comparison_ready"] is False
     primary = report["reviewed_primary"]
     assert primary["assigned_families"] == primary["both_fail"] == 1
+    assert primary["rescues"] == 0
+    assert primary["conflicts"] == [
+        {
+            "case_id": "370",
+            "arm": "exact",
+            "reason": "blind_completion_conflicts_with_native_failure",
+        }
+    ]
     assert primary["inference_ready"] is False
     assert primary["exact_mcnemar_two_sided_p"] is None
     assert primary["conservative_95pct_risk_difference_interval"] is None
+
+
+def _blind_review(root, plan, outcomes):
+    plan_ref = _ref(root, plan)
+    anonymous, mapping, cases = [], [], []
+    for arm, passed in outcomes.items():
+        output = root / f"outputs/critic_probe/synthetic_{arm}"
+        scene = output / "critic_on/batch_002/hydra/scene_001"
+        evidence = [
+            _ref(output, scene / path)
+            for path in (
+                "combined_house/house.blend",
+                "critic_final_views/render_manifest.json",
+                "critic_final_views/00_top.png",
+                "critic_final_views/01_side.png",
+            )
+        ]
+        blind_id = f"uuid-{len(cases)}"
+        checks = {
+            **dict.fromkeys(policy_pair._PRIMARY_CHECKS, True),
+            "required_inventory": passed,
+        }
+        assignment = {"blind_id": blind_id, "case_id": "370", "arm": arm}
+        mapping.append(assignment)
+        anonymous.append(
+            {
+                "blind_id": blind_id,
+                "checks": checks,
+                "evidence_sha256": sorted(ref["sha256"] for ref in evidence),
+            }
+        )
+        cases.append(
+            {
+                **assignment,
+                "reviewer": "blind-reviewer",
+                "checks": checks,
+                "evidence": evidence,
+            }
+        )
+    anonymous_path = _save_json(
+        root / "anonymous.json",
+        {
+            "schema_version": "sceneexpert.anonymous_scene_review.v1",
+            "reviewer": "blind-reviewer",
+            "cases": anonymous,
+        },
+    )
+    unblind_path = _save_json(
+        root / "unblind.json",
+        {
+            "schema_version": "sceneexpert.scene_review_unblind.v1",
+            "reviewer": "separate-unblinder",
+            "plan_sha256": plan_ref["sha256"],
+            "anonymous_sha256": _ref(root, anonymous_path)["sha256"],
+            "cases": mapping,
+        },
+    )
+    return _save_json(
+        root / "review.json",
+        {
+            "schema_version": "sceneexpert.blinded_scene_review.v2",
+            "plan_sha256": plan_ref["sha256"],
+            "anonymous_review": _ref(root, anonymous_path),
+            "unblind_map": _ref(root, unblind_path),
+            "cases": cases,
+        },
+    )
+
+
+def _write_routes(output, *, unexpected_scale=False):
+    terminal = json.loads((output / "policy_exit.json").read_bytes())
+    identity = {
+        key: terminal[key] for key in ("plan_sha256", "arm", "job_uid", "worker_uid")
+    }
+    adapter = terminal["arm"] == "adapter"
+    original = [
+        {
+            "request_id": "req-1",
+            "stage": "furniture",
+            "role": "designer",
+            "event": "request_initial_design",
+            "request_sha256": "1" * 64,
+            "adapter_scale": int(adapter),
+        },
+        {
+            "request_id": "req-2",
+            "stage": "furniture",
+            "role": "critic",
+            "event": "request_critique",
+            "request_sha256": "2" * 64,
+            "adapter_scale": int(unexpected_scale),
+        },
+    ]
+    model = _save_json(
+        output / "model_load.json",
+        {
+            "schema_version": "sceneexpert.native_model_load.v1",
+            **identity,
+            "loaded": True,
+            "base_model_sha256": terminal["base_model_sha256"],
+            "adapter_sha256": terminal["adapter_sha256"] if adapter else None,
+        },
+    )
+    index = _save_json(
+        output / "wire_index.json",
+        {
+            "schema_version": "sceneexpert.native_routing_index.v1",
+            "case_id": "370",
+            "complete": True,
+            "requests": original,
+        },
+    )
+    forwarded = [
+        {**row, "sent": True, "forwarded_wire_sha256": row["request_sha256"]}
+        for row in original
+    ]
+    transport = _save_json(
+        output / "forwarded.json",
+        {
+            "schema_version": "sceneexpert.native_forwarded_inventory.v1",
+            **identity,
+            "case_id": "370",
+            "complete": True,
+            "forwarded_count": len(forwarded),
+            "forwarded": forwarded,
+        },
+    )
+    return _save_json(
+        output / "model_routing_review.json",
+        {
+            "schema_version": "sceneexpert.routing_review.v2",
+            **identity,
+            "run_metrics_sha256": terminal["run_metrics_sha256"],
+            "model_load_receipt": _ref(output, model),
+            "cases": [
+                {
+                    "case_id": "370",
+                    "wire_index": _ref(output, index),
+                    "transport_receipt": _ref(output, transport),
+                }
+            ],
+        },
+    )
+
+
+def test_shared_route_and_blind_review_gate_at_promotion_cli(
+    run_policy_pair, frozen_pair, tmp_path, monkeypatch, capsys
+):
+    from scenesmith.scene_expert.slow_memory import evaluation
+    from scripts.evaluate_sceneexpert_dpo import main as evaluate
+
+    monkeypatch.setattr(
+        evaluation, "__file__", str(tmp_path / "dummy/a/b/evaluation.py")
+    )
+    plan_path = frozen_pair[0]
+    plan = json.loads(plan_path.read_bytes())
+    runtime_path = tmp_path / plan["runtime_receipt"]["path"]
+    runtime = json.loads(runtime_path.read_bytes())
+    runtime["adapter_route"] = {
+        "verified_furniture_initial_only": True,
+        "adapter_sha256": "d" * 64,
+        "endpoint": "http://127.0.0.1:8300/v1",
+    }
+    _save_json(runtime_path, runtime)
+    config = _save_json(
+        tmp_path / "threshold.json",
+        {
+            "quality_gate": {"scene_level": {"minimum_paired_cases": 1}},
+        },
+    )
+    plan.update(
+        contrast="C-D",
+        arm_order=["base", "adapter"],
+        runtime_receipt=_ref(tmp_path, runtime_path),
+        promotion_config=_ref(tmp_path, config),
+    )
+    _save_json(plan_path, plan)
+    inspect = run_policy_pair()
+    review = _blind_review(tmp_path, plan_path, {"base": False, "adapter": True})
+    for arm in plan["arm_order"]:
+        _write_routes(tmp_path / f"outputs/critic_probe/synthetic_{arm}")
+    report = tmp_path / "promotion.json"
+    args = ["--plan", str(plan_path), "--blinded-review", str(review)]
+    cli = [*args, "--output", str(report), "--config", str(config)]
+    assert policy_pair.main([*inspect, "--blinded-review", str(review)]) == 0
+    assert json.loads(capsys.readouterr().out)["reviewed_primary"]["rescues"] == 1
+    assert evaluate(cli) == 0
+    assert (
+        json.loads(report.read_bytes())["summary"]["verified_adapter_initial_requests"]
+        == 1
+    )
+
+    adapter = tmp_path / "outputs/critic_probe/synthetic_adapter"
+    for missing in (
+        adapter / "model_routing_review.json",
+        adapter / "forwarded.json",
+        tmp_path / "unblind.json",
+    ):
+        backup = missing.read_bytes()
+        missing.unlink()
+        assert evaluate(cli) == 3
+        assert json.loads(report.read_bytes())["promotable"] is False
+        missing.write_bytes(backup)
+
+    model = adapter / "model_load.json"
+    route_review = adapter / "model_routing_review.json"
+    load = json.loads(model.read_bytes())
+    load["adapter_sha256"] = "f" * 64
+    _save_json(model, load)
+    receipt = json.loads(route_review.read_bytes())
+    receipt["model_load_receipt"] = _ref(adapter, model)
+    _save_json(route_review, receipt)
+    assert evaluate(cli) == 3
+    assert any(
+        "Loaded model receipt differs" in reason
+        for reason in json.loads(report.read_bytes())["failures"]
+    )
+
+    _write_routes(adapter, unexpected_scale=True)
+    assert evaluate(cli) == 3
+    assert (
+        json.loads(report.read_bytes())["summary"]["verified_adapter_initial_requests"]
+        == 0
+    )
+
+
+def test_missing_native_arm_preserves_each_assigned_outcome(
+    run_policy_pair, frozen_pair, tmp_path, capsys
+):
+    args = run_policy_pair()
+    review = _blind_review(tmp_path, frozen_pair[0], {"greedy": True, "exact": True})
+    args += ["--blinded-review", str(review)]
+    assert policy_pair.main(args) == 0
+    primary = json.loads(capsys.readouterr().out)["reviewed_primary"]
+    assert primary["assigned_families"] == primary["both_pass"] == 1
+    (tmp_path / "outputs/critic_probe/synthetic_exact/policy_exit.json").unlink()
+    assert policy_pair.main(args) == 3
+    primary = json.loads(capsys.readouterr().out)["reviewed_primary"]
+    assert primary["assigned_families"] == primary["unknown_pairs"] == 1
+    assert (
+        primary["by_arm"]["greedy"]["passed"]
+        == primary["by_arm"]["exact"]["unknown"]
+        == 1
+    )
 
 
 def test_wire_audit_counts_an_adapter_call_outside_furniture_initial() -> None:
@@ -737,6 +1211,7 @@ def test_preference_abstains_on_obligation_regression_with_native_quality_gain()
                 quality_score=quality,
                 details={
                     "native_obligation_outcomes": obligations,
+                    "native_obligation_audit_schema": OBLIGATION_AUDIT_SCHEMA,
                     "relative_profile": {
                         "schema_version": RELATIVE_POLICY,
                         "report_sha256": verdict,
@@ -757,38 +1232,92 @@ def test_preference_abstains_on_obligation_regression_with_native_quality_gain()
     assert native_pareto_reason(chosen, rejected) == ""
     chosen.evidence.details["native_obligation_outcomes"]["a"] = 0
     assert native_pareto_reason(chosen, rejected) == "pareto_obligation_regression"
+    del chosen.evidence.details["native_obligation_audit_schema"]
+    assert (
+        native_pareto_reason(chosen, rejected)
+        == "pareto_native_obligation_reaudit_required"
+    )
 
 
 def test_native_obligations_use_actual_execution_and_skip_future_stages():
+    pytest.importorskip("pydrake")
+    from copy import deepcopy
+
+    from scenesmith.scenebenchmark_critic.intent_contract import (
+        apply_contract_execution_states,
+    )
+
     constraint = {
         "constraint_id": "f",
         "stage": "furniture",
         "source": "explicit_prompt",
         "relation": "next_to",
+        "subjects": {"category": "chair", "quantifier": "at_least", "count": 1},
+        "targets": {"category": "table"},
     }
     report = {
         "stage": "furniture",
         "case_pack": {
+            "stage": "furniture",
             "intent_contract": {
                 "constraints": [
                     constraint,
                     {**constraint, "constraint_id": "later", "stage": "manipuland"},
                 ],
-                "execution": [
-                    {"constraint_id": "f", "state": "passed"},
-                    {"constraint_id": "later", "state": "pending"},
-                ],
-            }
+            },
         },
         "results": [
             {
                 "check_id": "native-check",
                 "scoring_tier": "core",
                 "label": "pass",
+                "primary_object": "chair-1",
+                "related_objects": ["table-1"],
                 "evidence": {"intent_constraint": constraint},
             }
         ],
     }
+    second_candidate = {
+        **deepcopy(report["results"][0]),
+        "check_id": "second-check",
+        "primary_object": "chair-2",
+        "label": "fail",
+    }
+    report["results"].append(second_candidate)
+    apply_contract_execution_states(report["case_pack"], report["results"])
     assert list(obligation_outcomes(report).values()) == [1]
     report["results"][0]["check_id"] = "intent_execution__f"
     assert obligation_outcomes(report) == {}
+
+
+def test_count_conflict_abstains_before_using_execution_summary():
+    constraint = {
+        "constraint_id": "count",
+        "stage": "furniture",
+        "source": "explicit_prompt",
+        "relation": "required_count",
+        "subjects": {"category": "chair", "quantifier": "exactly", "count": 2},
+    }
+    report = {
+        "stage": "furniture",
+        "case_pack": {
+            "intent_contract": {
+                "constraints": [constraint],
+                "execution": [{"constraint_id": "count", "state": "passed"}],
+            }
+        },
+        "results": [
+            {
+                "check_id": "count-check",
+                "scoring_tier": "core",
+                "label": "fail",
+                "evidence": {"intent_constraint": constraint},
+                "diagnostics": {
+                    "observed_count": 1,
+                    "observed_ids": ["chair-1"],
+                    "required_count": 2,
+                },
+            }
+        ],
+    }
+    assert obligation_audit(report) == ({}, "pareto_native_execution_conflicts")

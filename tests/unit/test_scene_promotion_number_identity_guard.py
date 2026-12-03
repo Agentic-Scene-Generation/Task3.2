@@ -84,10 +84,11 @@ def _gate(before: dict, after: dict) -> dict:
     return evaluate_scene_level_promotion(before, after, thresholds=_thresholds())
 
 
-def test_valid_control_and_verified_scene_gain() -> None:
+def test_inline_routes_and_valid_control_provide_diagnostics_only() -> None:
     result = _gate(_metrics("base", 0.7), _metrics("adapter", 0.72))
-    assert result["promotable"] is True
-    assert result["summary"]["candidate_scene_pass_rate"] == 0.95
+    assert result["promotable"] is False
+    assert result["summary"]["verified_adapter_initial_requests"] == 0
+    assert result["summary"]["candidate_scene_pass_rate"] is None
 
 
 @pytest.mark.parametrize("field", ["critic_score", "relation_satisfaction"])

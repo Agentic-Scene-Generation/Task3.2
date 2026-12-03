@@ -381,7 +381,10 @@ class InitialPair:
             save_scoring_proof,
             score_raw_candidate,
         )
-        from scenesmith.scene_expert.slow_memory.pareto import obligation_outcomes
+        from scenesmith.scene_expert.slow_memory.pareto import (
+            OBLIGATION_AUDIT_SCHEMA,
+            obligation_audit,
+        )
         from scenesmith.scene_expert.slow_memory.relative import report_profile
         from scenesmith.scene_expert.slow_memory.schemas import (
             PreferenceEvidence,
@@ -458,6 +461,7 @@ class InitialPair:
             max_prompt_chars=4 * 1024**2,
             max_response_chars=4 * 1024**2,
         )
+        obligations, obligation_reason = obligation_audit(report)
         collector.capture_candidate(
             payload=payload,
             evidence=PreferenceEvidence(
@@ -472,7 +476,9 @@ class InitialPair:
                     "raw_state_sha256": raw_hash,
                     "candidate": candidate,
                     "relative_profile": report_profile(report),
-                    "native_obligation_outcomes": obligation_outcomes(report),
+                    "native_obligation_audit_schema": OBLIGATION_AUDIT_SCHEMA,
+                    "native_obligation_outcomes": obligations,
+                    "native_obligation_abstention": obligation_reason,
                     **(
                         {"shadow_sampling_sha256": sampling_hash}
                         if sampling_hash

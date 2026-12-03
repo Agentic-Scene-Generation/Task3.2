@@ -25,10 +25,10 @@ def _gate(before: dict, after: dict) -> dict:
     )
 
 
-def test_valid_boolean_evidence_allows_controlled_gain() -> None:
+def test_valid_boolean_evidence_is_not_an_independent_promotion_review() -> None:
     result = _gate(_metrics("base", 0.7), _metrics("adapter", 0.8))
-    assert result["promotable"] is True
-    assert result["summary"]["candidate_scene_pass_rate"] == 0.95
+    assert result["promotable"] is False
+    assert result["summary"]["candidate_scene_pass_rate"] is None
     assert result["summary"]["candidate_hard_pass_rate"] == 0.95
 
 
@@ -60,7 +60,7 @@ def test_malformed_pass_flags_cannot_create_promotion_evidence(
     result = _gate(before, after)
     assert result["promotable"] is False
     assert any(field in item and "boolean" in item for item in result["failures"])
-    assert result["pairs"][0]["candidate_scene_pass"] is False
+    assert result["pairs"][0]["candidate_scene_pass"] is None
     assert result["pairs"][0]["candidate_hard_pass"] is False
 
 

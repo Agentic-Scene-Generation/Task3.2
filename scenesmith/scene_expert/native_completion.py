@@ -6,12 +6,17 @@ import hashlib
 import json
 import struct
 import zlib
-
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
-
+from typing import Any
 
 FINAL_VIEW_NAMES = {"0_top": "00_top.png", "0_side": "01_side.png"}
+FINAL_VIEW_SCHEMA = "sceneexpert.final_view_manifest.v2"
+
+
+def artifact_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def required_final_view_sources(rendered: Iterable[Path]) -> dict[str, Path]:
@@ -99,6 +104,7 @@ def inspect_final_views(
     resolution: int = 1536,
     samples: int = 4,
     engine: str = "eevee",
+    side: str | None = None,
 ) -> dict[str, Any]:
     """Check the fixed camera artifacts against the exact saved house input."""
     blend = blend.resolve()
@@ -112,8 +118,11 @@ def inspect_final_views(
         raise ValueError("Final render manifest escapes arm output")
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
-    if not isinstance(manifest, dict):
-        raise ValueError("Final render manifest must be an object")
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != FINAL_VIEW_SCHEMA
+    ):
+        raise ValueError("Final render provenance is unbound or uses an older manifest")
     if _inside(manifest.get("input"), output, project_root) != blend:
         raise ValueError("Final render manifest names another checkpoint")
     if (
@@ -123,6 +132,11 @@ def inspect_final_views(
         or manifest["samples"] != samples
         or manifest.get("engine") != engine
         or manifest.get("renderer") != "BlenderRenderer.render_agent_observation_views"
+        or manifest.get("layout") != "top_plus_sides"
+        or manifest.get("side")
+        not in {"production_default_corner", "north", "east", "south", "west"}
+        or side is not None
+        and manifest["side"] != side
     ):
         raise ValueError("Final render settings differ from the expected protocol")
     renders = manifest.get("renders")
@@ -132,8 +146,21 @@ def inspect_final_views(
     expected = {view_root / name for name in FINAL_VIEW_NAMES.values()}
     if len(set(paths)) != 2 or set(paths) != expected:
         raise ValueError("Final camera identities are missing or duplicated")
+    if manifest.get("input_sha256") != artifact_sha256(blend):
+        raise ValueError("Saved house bytes differ from the rendered input")
+    views = [_png_evidence(path, resolution) for path in paths]
+    if manifest.get("render_sha256") != {
+        Path(view["path"]).name: view["sha256"] for view in views
+    }:
+        raise ValueError("Final view bytes differ from their render manifest")
+    dependencies = manifest.get("dependencies")
+    if not isinstance(dependencies, dict):
+        raise TypeError("Final render dependency inventory is missing")
+    for name, digest in dependencies.items():
+        if artifact_sha256(_inside(name, project_root, project_root)) != digest:
+            raise ValueError(f"Final render dependency changed: {name}")
     return {
-        "final_views": [_png_evidence(path, resolution) for path in paths],
+        "final_views": views,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
     }
 
@@ -165,7 +192,9 @@ def check_native_pair_completion(
     if not isinstance(rows, list):
         rows = []
         failures.append("results must be a list")
-    if [row.get("arm") if isinstance(row, dict) else None for row in rows] != list(expected_arms):
+    if [row.get("arm") if isinstance(row, dict) else None for row in rows] != list(
+        expected_arms
+    ):
         failures.append("assigned arm count, identity or order differs")
     outputs: set[Path] = set()
     for row in rows:
@@ -175,15 +204,21 @@ def check_native_pair_completion(
         arm = row.get("arm")
         native_exit = row.get("native_generation_exit_code")
         render_exits = row.get("final_view_render_exit_codes")
-        item = {"arm": arm, "native_generation_exit_code": native_exit,
-                "final_view_render_exit_codes": render_exits, "final_views": []}
+        item = {
+            "arm": arm,
+            "native_generation_exit_code": native_exit,
+            "final_view_render_exit_codes": render_exits,
+            "final_views": [],
+        }
         evidence.append(item)
         if type(native_exit) is not int or native_exit != 0:
             failures.append(f"{arm}: native generation did not succeed")
         if type(row.get("exit_code")) is not int or row["exit_code"] != 0:
             failures.append(f"{arm}: supervisor reported a failed or unknown exit")
-        if not isinstance(render_exits, list) or len(render_exits) != 1 or any(
-            type(code) is not int or code != 0 for code in render_exits
+        if (
+            not isinstance(render_exits, list)
+            or len(render_exits) != 1
+            or any(type(code) is not int or code != 0 for code in render_exits)
         ):
             failures.append(f"{arm}: final camera rendering did not succeed")
         try:
@@ -194,14 +229,16 @@ def check_native_pair_completion(
             blends = sorted(output.glob("scene_*/combined_house/house.blend"))
             if len(blends) != 1:
                 raise ValueError("Expected one nonempty combined house checkpoint")
-            item.update(inspect_final_views(
-                blends[0],
-                output=output,
-                project_root=project_root,
-                resolution=resolution,
-                samples=samples,
-                engine=engine,
-            ))
+            item.update(
+                inspect_final_views(
+                    blends[0],
+                    output=output,
+                    project_root=project_root,
+                    resolution=resolution,
+                    samples=samples,
+                    engine=engine,
+                )
+            )
         except (OSError, ValueError, TypeError, struct.error) as error:
             failures.append(f"{arm}: {error}")
     complete = not failures

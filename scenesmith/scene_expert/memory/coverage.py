@@ -133,12 +133,10 @@ def decision_obligations(
         if not subject_id or not target_id or subject_id == target_id:
             omitted[key] = "unbound_current_subject_or_anchor"
             continue
-        endpoints = (
-            (subject_id, target_id)
-            if support
-            else tuple(sorted((subject_id, target_id)))
-        )
-        semantics = (relation, *endpoints)
+        if not support and target_id < subject_id:
+            subject, target = target, subject
+            subject_id, target_id = target_id, subject_id
+        semantics = (relation, subject_id, target_id)
         if semantics in bound_semantics:
             omitted[key] = "duplicate_bound_obligation"
             continue
@@ -196,6 +194,10 @@ def record_coverage(
         item.constraint_id
         for item in obligations
         if (item.relation, item.subject, item.target) in verified
+        or (
+            item.relation in {"near", "next_to"}
+            and (item.relation, item.target, item.subject) in verified
+        )
     )
 
 
@@ -235,14 +237,8 @@ def choose_cover(
         return sum(weights[key] for key in covered)
 
     def feasible(pick: tuple[CoverCandidate, ...]) -> bool:
-        counts = Counter(candidate.key[0] for candidate in pick)
-        selected_keys = {candidate.key for candidate in pick}
-        return (
-            len(pick) <= max_records
-            and sum(item.cost for item in pick) <= max_chars
-            and len({item.payload_key for item in pick}) == len(pick)
-            and not any(item.excludes & selected_keys for item in pick)
-            and all(count <= limits[kind] for kind, count in counts.items())
+        return feasible_cover(
+            pick, limits=limits, max_records=max_records, max_chars=max_chars
         )
 
     chosen: tuple[CoverCandidate, ...] = ()
@@ -278,3 +274,22 @@ def choose_cover(
             )
             chosen = (*chosen, item)
     return chosen, value(chosen)
+
+
+def feasible_cover(
+    pick: tuple[CoverCandidate, ...],
+    *,
+    limits: dict[str, int],
+    max_records: int,
+    max_chars: int,
+) -> bool:
+    """Apply the same resource and compatibility limits to any selector."""
+    counts = Counter(candidate.key[0] for candidate in pick)
+    keys = {candidate.key for candidate in pick}
+    return (
+        len(pick) <= max_records
+        and sum(item.cost for item in pick) <= max_chars
+        and len({item.payload_key for item in pick}) == len(pick)
+        and not any(item.excludes & keys for item in pick)
+        and all(count <= limits[kind] for kind, count in counts.items())
+    )

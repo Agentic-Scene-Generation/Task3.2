@@ -33,7 +33,7 @@ def count_wire_routes(index: dict[str, Any], case_id: str) -> dict[str, int]:
     )
     for row in index["requests"]:
         if not isinstance(row, dict):
-            raise ValueError(f"{case_id}: native request entries must be objects")
+            raise TypeError(f"{case_id}: native request entries must be objects")
         fingerprint = row.get("request_sha256")
         request_id = row.get("request_id")
         scale = row.get("adapter_scale")
@@ -62,24 +62,70 @@ def count_wire_routes(index: dict[str, Any], case_id: str) -> dict[str, int]:
     return counts
 
 
+def _read_bound_receipt(output: Path, ref: dict[str, str]) -> tuple[dict, str]:
+    path = (output / ref["path"]).resolve()
+    if not path.is_relative_to(output):
+        raise ValueError("Routing originals must remain inside their arm output")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != ref["sha256"]:
+        raise ValueError("Routing original differs from its reviewed digest")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise TypeError("Routing original must be a JSON object")
+    return value, digest
+
+
+def _wire_identity(row: dict, hash_key: str) -> tuple:
+    scale = row.get("adapter_scale")
+    if type(scale) not in (int, float) or scale not in (0, 1):
+        raise ValueError("Invalid recorded adapter scale")
+    return (
+        row["request_id"],
+        row["stage"],
+        row["role"],
+        row["event"],
+        scale,
+        row[hash_key],
+    )
+
+
 def attach_routing_review(
-    output: Path, metrics_path: Path, run: dict[str, Any]
+    output: Path, metrics_path: Path, run: dict[str, Any], *, terminal: dict
 ) -> None:
     """Bind the route evidence to the exact plan, arm and frozen run bytes."""
     output = output.resolve()
-    receipt = json.loads((output / "policy_run_receipt.json").read_bytes())
     review = json.loads((output / "model_routing_review.json").read_bytes())
     if (
-        review.get("schema_version") != "sceneexpert.routing_review.v1"
+        review.get("schema_version") != "sceneexpert.routing_review.v2"
         or review.get("run_metrics_sha256")
         != hashlib.sha256(metrics_path.read_bytes()).hexdigest()
-        or review.get("plan_sha256") != receipt["plan_sha256"]
-        or review.get("arm") != receipt["arm"]
-        or receipt["arm"] not in {"base", "adapter"}
+        or review.get("run_metrics_sha256") != terminal["run_metrics_sha256"]
+        or review.get("plan_sha256") != terminal["plan_sha256"]
+        or review.get("arm") != terminal["arm"]
+        or terminal["arm"] not in {"base", "adapter"}
     ):
         raise ValueError(
             "routing review is not bound to this plan, arm, and metric bundle"
         )
+    identity = {
+        key: terminal[key] for key in ("plan_sha256", "arm", "job_uid", "worker_uid")
+    }
+    loaded, _ = _read_bound_receipt(output, review["model_load_receipt"])
+    adapter_sha = (
+        terminal.get("adapter_sha256") if terminal["arm"] == "adapter" else None
+    )
+    if (
+        loaded.get("schema_version") != "sceneexpert.native_model_load.v1"
+        or any(loaded.get(key) != value for key, value in identity.items())
+        or loaded.get("loaded") is not True
+        or not is_sha256(loaded.get("base_model_sha256"))
+        or loaded["base_model_sha256"] != terminal.get("base_model_sha256")
+        or loaded.get("adapter_sha256") != adapter_sha
+        or terminal["arm"] == "adapter"
+        and not is_sha256(adapter_sha)
+    ):
+        raise ValueError("Loaded model receipt differs from the native allocation")
     entries = review["cases"]
     by_case = {row["case_id"]: row for row in entries}
     if len(entries) != len(by_case) or by_case.keys() != {
@@ -88,31 +134,41 @@ def attach_routing_review(
         raise ValueError("routing review must cover all assignments exactly once")
     routes = {}
     for case_id, evidence in by_case.items():
-        ref = evidence["wire_index"]
-        path = (output / ref["path"]).resolve()
-        if not path.is_relative_to(output):
-            raise ValueError("routing index must remain inside its arm output")
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
+        index, digest = _read_bound_receipt(output, evidence["wire_index"])
+        transport, _ = _read_bound_receipt(output, evidence["transport_receipt"])
+        counts = count_wire_routes(index, case_id)
+        forwarded = transport.get("forwarded")
         if (
-            digest != ref["sha256"]
-            or evidence.get("base_model_sha256") != receipt.get("base_model_sha256")
-            or receipt["arm"] == "adapter"
-            and evidence.get("adapter_sha256") != receipt.get("adapter_sha256")
+            transport.get("schema_version")
+            != "sceneexpert.native_forwarded_inventory.v1"
+            or any(transport.get(key) != value for key, value in identity.items())
+            or transport.get("case_id") != case_id
+            or transport.get("complete") is not True
+            or not isinstance(forwarded, list)
+            or type(transport.get("forwarded_count")) is not int
+            or len(forwarded) != transport["forwarded_count"]
+            or len(forwarded) != len(index["requests"])
         ):
-            raise ValueError(
-                "routing review differs from the bound index or model identity"
-            )
-        counts = count_wire_routes(json.loads(data), case_id)
+            raise ValueError(f"{case_id}: original forwarding inventory is incomplete")
+
+        if (
+            any(row.get("sent") is not True for row in forwarded)
+            or {_wire_identity(row, "forwarded_wire_sha256") for row in forwarded}
+            != {_wire_identity(row, "request_sha256") for row in index["requests"]}
+            or terminal["arm"] == "base"
+            and any(row["adapter_scale"] != 0 for row in forwarded)
+        ):
+            raise ValueError(f"{case_id}: wire index disagrees with forwarded requests")
         routes[case_id] = {
-            **evidence,
             **counts,
+            "base_model_sha256": loaded["base_model_sha256"],
+            "adapter_sha256": adapter_sha,
             "wire_inventory_complete": True,
             "wire_index_sha256": digest,
         }
     for row in run["scenes"]:
         row["model_routing"] = routes[row["case_id"]]
-    run["routing_plan_sha256"] = receipt["plan_sha256"]
+    run["routing_plan_sha256"] = terminal["plan_sha256"]
 
 
 def assess_routing(
