@@ -249,6 +249,8 @@ def test_pilot_preflight_preserves_context_and_completion_contract(tmp_path):
         for side, score, failures in (("a", 1.0, 0), ("b", 0.5, 3)):
             row = record(f"{index}_{side}", score=score, failures=failures)
             row.task_id = task
+            row.prompt = f"Place a bed for fixture layout {index}."
+            row.context_hash = f"pilot-context-{index}"
             rows.append(row.model_dump_json())
     source.write_text("\n".join(rows), encoding="utf-8")
     output = tmp_path / "dataset"

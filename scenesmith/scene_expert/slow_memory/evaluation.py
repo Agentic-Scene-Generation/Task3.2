@@ -299,8 +299,15 @@ def evaluate_scene_level_promotion(
         score_delta = _metric_delta(
             after_score, before_score, f"{case_id}: critic delta", failures
         )
-        before_complete = str(before.get("status") or "") in _COMPLETE
-        after_complete = str(after.get("status") or "") in _COMPLETE
+        outcomes = primary.get("case_outcomes", {}).get(case_id, {})
+        before_native = outcomes.get("base", {})
+        after_native = outcomes.get("adapter", {})
+        if _inspected is None:
+            before_complete = str(before.get("status") or "") in _COMPLETE
+            after_complete = str(after.get("status") or "") in _COMPLETE
+        else:
+            before_complete = before_native.get("native_complete") is True
+            after_complete = after_native.get("native_complete") is True
         before_hard = _pass_flag(
             before.get("hard_constraint_pass", before.get("critic_zero_fail", False)),
             f"base {case_id}: hard_constraint_pass/critic_zero_fail",
@@ -330,9 +337,8 @@ def evaluate_scene_level_promotion(
                 )
         native_before = before_complete and before_hard and before_scene_pass
         native_after = after_complete and after_hard and after_scene_pass
-        outcomes = primary.get("case_outcomes", {}).get(case_id, {})
-        before_scene_pass = outcomes.get("base", {}).get("passed")
-        after_scene_pass = outcomes.get("adapter", {}).get("passed")
+        before_scene_pass = before_native.get("passed")
+        after_scene_pass = after_native.get("passed")
         before_relation = _metric_number(
             before.get("relation_satisfaction"),
             f"base {case_id}: relation_satisfaction",

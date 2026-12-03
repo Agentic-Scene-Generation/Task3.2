@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,60 +14,63 @@ from scenesmith.scene_expert.hooks import SceneExpertHookRunner
 from scenesmith.scene_expert.schemas import (
     MemoryPack,
     SceneTaskSpec,
-    StageExecutionEvidence,
 )
 
 
-def _runner(tmp_path) -> SceneExpertHookRunner:
-    runner = object.__new__(SceneExpertHookRunner)
-    runner._component_flags = {
-        "trace": True,
-        "memory_writer": True,
-        "verifier": True,
-        "stage_working_memory": True,
-    }
-    runner._trace_logger = Mock()
-    runner._trace_logger.build_trace_summary.return_value = "failed trace"
-    runner._trace_logger.build_memory_writer_evidence.return_value = {
+def _runner(
+    tmp_path, *, stage="furniture", stop_stage="manipuland"
+) -> SceneExpertHookRunner:
+    trace = Mock()
+    trace.build_trace_summary.return_value = "failed trace"
+    trace.build_memory_writer_evidence.return_value = {
         "trace_id": "trace_000000",
         "stages": [],
     }
-    runner._trace_logger.finalize.return_value = {"status": "completed"}
-    runner._memory_writer = Mock()
-    runner._memory_writer.write.return_value = []
-    runner._memory_writer.last_trace = {
+    trace.finalize.return_value = {"status": "completed"}
+    writer = Mock()
+    writer.write.return_value = []
+    writer.last_trace = {
         "write_status": "no_valid_candidates",
         "fallback_written": False,
     }
-    runner._memory_store = Mock()
-    runner._memory_store.revision = 2
-    runner._memory_store.apply_updates.return_value = {
+    store = Mock(read_only=False, revision=2)
+    store.apply_updates.return_value = {
         "added": 0,
         "merged": 0,
         "revision": 3,
     }
-    runner._retriever = None
-    runner._prompt = "A classroom with six desks and paired chairs."
-    runner._scene_id = 0
-    runner._output_dir = tmp_path
-    runner._scene_debug_dir = tmp_path / "scene_000" / "scene_expert"
-    runner._mode = "harness_memory"
-    runner._qwen_model = "qwen-test"
-    runner._experiment_name = "ablation_4c"
-    runner._config_hash = "config-hash"
-    runner._task_spec = SceneTaskSpec(room_type="classroom")
-    runner._current_stage = "furniture"
+    runner = SceneExpertHookRunner(
+        prompt="A classroom with six desks and paired chairs.",
+        scene_id=0,
+        output_dir=tmp_path,
+        mode="harness_memory",
+        component_flags={
+            "trace": True,
+            "memory_writer": True,
+            "verifier": True,
+            "stage_working_memory": True,
+        },
+        task_spec=SceneTaskSpec(room_type="classroom", style=""),
+        harness=Mock(),
+        global_planner=Mock(),
+        relation_projector=Mock(),
+        retriever=None,
+        stage_verifier=Mock(),
+        full_verifier=Mock(),
+        repair_controller=Mock(),
+        trace_logger=trace,
+        memory_writer=writer,
+        memory_store=store,
+        qwen_model="qwen-test",
+        experiment_name="ablation_4c",
+        config_hash="config-hash",
+        start_stage=stage,
+        configured_stop_stage=stop_stage,
+    )
+    runner._current_stage = stage
     runner._current_memory_pack = MemoryPack(memory_bank_id="bank-1")
-    runner._current_relation_context = None
     runner._current_planner_trace = {"status": "ok"}
-    runner._current_stage_brief = None
-    runner._current_execution_evidence = StageExecutionEvidence()
     runner._latest_scene = SimpleNamespace(metadata={})
-    runner._completed_stages = ["floor_plan"]
-    runner._configured_stop_stage = "manipuland"
-    runner._allow_long_term_memory_updates = True
-    runner._stage_reports = []
-    runner._qwen_calls = 1
     runner._stage_start_time = time.time()
     return runner
 
@@ -130,9 +132,7 @@ def test_arbitrary_runtime_failure_remains_trace_only(tmp_path) -> None:
 
 
 def test_shared_base_hard_failure_does_not_write_long_term_memory(tmp_path) -> None:
-    runner = _runner(tmp_path)
-    runner._configured_stop_stage = "floor_plan"
-    runner._allow_long_term_memory_updates = False
+    runner = _runner(tmp_path, stage="floor_plan", stop_stage="floor_plan")
     runner._flush_skill_outcomes = Mock()
 
     runner.finalize_failure(

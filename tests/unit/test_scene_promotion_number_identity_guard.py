@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
-
 from pathlib import Path
 
 import pytest
 
+from scenesmith.scene_expert.policy_pair import InspectedPair
 from scenesmith.scene_expert.slow_memory.evaluation import (
     evaluate_scene_level_paths,
     evaluate_scene_level_promotion,
@@ -91,6 +91,35 @@ def test_inline_routes_and_valid_control_provide_diagnostics_only() -> None:
     assert result["summary"]["candidate_scene_pass_rate"] is None
 
 
+def test_native_partial_completion_cannot_fill_bilateral_quality_quota() -> None:
+    base, adapter = _metrics("base", 0.7), _metrics("adapter", 0.72)
+    outcomes = {
+        f"synthetic-{index}": {
+            "base": {"native_complete": True, "passed": False},
+            "adapter": {"native_complete": index > 0, "passed": index > 0},
+        }
+        for index in range(20)
+    }
+    inspected = InspectedPair(
+        "C-D",
+        {"base": base, "adapter": adapter},
+        {
+            "reviewed_primary": {"inference_ready": True, "case_outcomes": outcomes},
+            "route_errors": {},
+        },
+    )
+    result = evaluate_scene_level_promotion(
+        base, adapter, thresholds=_thresholds(), _inspected=inspected
+    )
+    assert result["summary"]["candidate_completion_rate"] == 0.95
+    assert (
+        result["summary"]["valid_critic_pairs"]
+        == result["summary"]["valid_relation_pairs"]
+        == 19
+    )
+    assert result["promotable"] is False
+
+
 @pytest.mark.parametrize("field", ["critic_score", "relation_satisfaction"])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
 def test_invalid_numeric_evidence_is_rejected(field: str, value: object) -> None:
@@ -117,12 +146,16 @@ def test_standard_json_number_overflow_is_rejected_at_the_file_entry(
         baseline=left, candidate=right, thresholds=_thresholds()
     )
     assert result["promotable"] is False
-    assert any("critic_score" in item and "finite" in item for item in result["failures"])
+    assert any(
+        "critic_score" in item and "finite" in item for item in result["failures"]
+    )
 
 
 @pytest.mark.parametrize("side", ["baseline", "candidate"])
 @pytest.mark.parametrize("last", [True, False])
-def test_duplicate_case_is_rejected_regardless_of_row_order(side: str, last: bool) -> None:
+def test_duplicate_case_is_rejected_regardless_of_row_order(
+    side: str, last: bool
+) -> None:
     before, after = _metrics("base", 0.7), _metrics("adapter", 0.72)
     target = before if side == "baseline" else after
     row = copy.deepcopy(target["scenes"][0])
@@ -202,10 +235,12 @@ def test_invalid_scene_collection_is_not_treated_as_missing(rows: object) -> Non
 
 def test_integer_overflow_is_rejected_without_raising() -> None:
     before, after = _metrics("base", 0.7), _metrics("adapter", 0.72)
-    after["scenes"][0]["critic_score"] = 10 ** 400
+    after["scenes"][0]["critic_score"] = 10**400
     result = _gate(before, after)
     assert result["promotable"] is False
-    assert any("critic_score" in item and "finite" in item for item in result["failures"])
+    assert any(
+        "critic_score" in item and "finite" in item for item in result["failures"]
+    )
     json.dumps(result, allow_nan=False)
 
 
