@@ -1842,6 +1842,7 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
         {
             "dataset_namespace": "sceneeval500",
             "cases": cases,
+            "source_roster": _ref(tmp_path, cohort),
             "cohort_manifest": _ref(tmp_path, cohort),
         },
     )
@@ -1879,6 +1880,7 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
             )
         }
         frozen.update(
+            source_roster=_ref(tmp_path, cohort),
             memory_sha256={},
             budget={},
             random_seed=42,

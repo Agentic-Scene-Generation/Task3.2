@@ -12,6 +12,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from scenesmith.scene_expert.memory.native_placement import passing_native_checks
+from scenesmith.scene_expert.memory.placement_checkpoint import seal_checkpoint
 from scenesmith.scene_expert.memory.placement import (
     collect_placement_episodes,
     valid_state,
@@ -188,7 +190,9 @@ class MemoryActivityLogger:
         try:
             stage_entry.pop("placement_native_report", None)
             stage_entry.pop("placement_native_report_error", None)
+            stage_entry.pop("placement_checkpoint", None)
             native_ref = None
+            native_passes = None
             if (
                 capture_placement
                 and stage == "furniture"
@@ -202,7 +206,22 @@ class MemoryActivityLogger:
                     native_ref = self._save_placement_report(
                         current_scene_state, native_placement_report
                     )
-                except (OSError, ValueError, TypeError) as error:
+                    checkpoint = seal_checkpoint(
+                        self._output_dir.parent,
+                        stage_entry,
+                        native_ref,
+                        self._payload["run_id"],
+                    )
+                    stage_entry["placement_checkpoint"] = checkpoint
+                    native_passes = passing_native_checks(native_placement_report)
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    ImportError,
+                    RuntimeError,
+                ) as error:
                     stage_entry["placement_native_report_error"] = type(error).__name__
             if native_ref is not None:
                 stage_entry["placement_native_report"] = native_ref
@@ -211,7 +230,7 @@ class MemoryActivityLogger:
                     self._output_dir.parent,
                     stage,
                     stage_entry,
-                    capture_execution=native_ref is not None,
+                    native_passes=native_passes,
                 )
                 if capture_placement
                 else {"episodes": [], "warnings": [], "disabled": True}

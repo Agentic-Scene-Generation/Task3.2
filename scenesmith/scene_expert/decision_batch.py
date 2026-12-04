@@ -72,6 +72,13 @@ def replay_development_batch(
         bound_file(root, checkpoint, "decision-time checkpoint")
         replay_file = bound_file(root, row["replay"], "frozen decision")
         frozen = json.loads(replay_file.read_bytes())
+        if (
+            not plan.get("source_roster")
+            or frozen.get("source_roster") != plan["source_roster"]
+        ):
+            raise ValueError(
+                "decision source roster differs from the frozen cohort plan"
+            )
         target = {
             "namespace": "sceneeval500",
             "split": "development",

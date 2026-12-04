@@ -215,7 +215,11 @@ def _designer_audits(
 
 
 def collect_placement_episodes(
-    scene_dir: Path, stage: str, entry: dict, *, capture_execution: bool = True
+    scene_dir: Path,
+    stage: str,
+    entry: dict,
+    *,
+    native_passes: set[tuple[str, str]] | None = None,
 ) -> dict:
     """Collect bounded layout evidence and exact source tool witnesses."""
     from scenesmith.scene_expert.memory.usage import related_mutations
@@ -231,6 +235,7 @@ def collect_placement_episodes(
         warnings.append("designer_tool_trace_unavailable; native_pair_evidence_only")
     before_by_payload = {}
     mutations = defaultdict(list)
+    capture_execution = bool(native_passes)
     complete = (
         capture_execution
         and stage == "furniture"
@@ -324,11 +329,19 @@ def collect_placement_episodes(
         for _, _, _, anchor, measured, checks in sorted(
             candidates, key=lambda row: row[:3]
         )[:2]:
+            positive_checks = [
+                row["check"] for row in checks if row["status"] == "verified_pass"
+            ]
             witness = (
                 unique_pair_execution(
                     subject, anchor, post["fingerprint"], mutations, before_by_payload
                 )
-                if complete and any(row["status"] == "verified_pass" for row in checks)
+                if complete
+                and positive_checks
+                and all(
+                    (check["constraint_hash"], check["result_hash"]) in native_passes
+                    for check in positive_checks
+                )
                 else None
             )
             previous = (

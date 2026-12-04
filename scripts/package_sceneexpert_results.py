@@ -27,6 +27,11 @@ def main() -> int:
     parser.add_argument("--max-total-mib", type=int, default=512)
     parser.add_argument("--require-final-views", action="store_true")
     parser.add_argument("--verify", type=Path)
+    parser.add_argument(
+        "--plan",
+        type=Path,
+        help="Frozen single-arm policy plan for assigned visual delivery",
+    )
     args = parser.parse_args()
     # This standalone helper also runs outside the project's managed environment.
     if sys.version_info < (3, 11):  # noqa: UP036
@@ -35,7 +40,7 @@ def main() -> int:
         parser.error("packaging requires --run-id and --output")
     try:
         result = (
-            verify_package(args.verify)
+            verify_package(args.verify, plan=args.plan, project_root=args.project_root)
             if args.verify
             else package_results(
                 project_root=args.project_root,
@@ -46,6 +51,7 @@ def main() -> int:
                 max_file_bytes=args.max_file_mib * MIB,
                 max_total_bytes=args.max_total_mib * MIB,
                 require_final_views=args.require_final_views,
+                plan=args.plan,
             )
         )
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:

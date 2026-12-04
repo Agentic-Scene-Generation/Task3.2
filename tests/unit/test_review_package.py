@@ -532,3 +532,84 @@ def test_final_control_audit_survives_competing_logs_and_raw_payloads(tmp_path):
     assert verify_package(Path(summary["archive"]))["integrity_verified"] is True
     omitted = {row["path"]: row["reason"] for row in manifest["omitted"]}
     assert omitted[payload] == omitted[service_log] == "total_size_limit"
+
+
+@pytest.mark.parametrize(
+    "condition,required,state",
+    [
+        ("assigned", True, "complete"),
+        ("missing", True, "incomplete"),
+        ("failed", True, "incomplete"),
+        ("missing_sibling_complete", True, "incomplete"),
+        ("failed_sibling_complete", True, "incomplete"),
+        ("failed_sibling_complete", False, "unassessed"),
+    ],
+)
+def test_delivery_is_bound_to_the_planned_case(tmp_path, condition, required, state):
+    from scenesmith.scene_expert.policy_pair import AssignedCase
+
+    raw = {
+        "ID": "370",
+        "Description": "Arrange a furnished office",
+        "SceneScope": "single_room",
+        "Difficulty": "hard",
+    }
+    csv_path = _write(
+        tmp_path,
+        "registry.csv",
+        (",".join(raw) + "\n" + ",".join(raw.values()) + "\n").encode(),
+    )
+    ref = {
+        "path": csv_path.name,
+        "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+    }
+    plan = {
+        "schema_version": "sceneexpert.policy_pair.v1",
+        "pair_id": "fixture",
+        "contrast": "B-C",
+        "arm_order": ["priority", "exact"],
+        "start_mode": "text",
+        "dataset_namespace": "synthetic",
+        "original_csv": ref,
+        "registry_csv": ref,
+        "cases": [
+            {
+                "id": raw["ID"],
+                "family": "office",
+                "raw_row_sha256": hashlib.sha256(
+                    json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest(),
+            }
+        ],
+    }
+    plan_path = _write(tmp_path, "plan.json", json.dumps(plan).encode())
+    output = tmp_path / "outputs/critic_probe/fixture_exact"
+    scene = AssignedCase(0, raw["Description"]).artifacts(output)["status"].parent
+    scene.mkdir(parents=True)
+    if condition == "assigned":
+        _final_view_fixture(scene, 1536)
+    if "failed" in condition:
+        (scene / "scene_status.json").write_text('{"status":"failed"}')
+    if "sibling" in condition:
+        _final_view_fixture(scene.with_name("scene_001"), 1536)
+    archive = tmp_path / "review.tar.gz"
+    result = package_results(
+        project_root=tmp_path,
+        run_id="fixture_exact",
+        plan=plan_path,
+        collection_root=output,
+        output=archive,
+        require_final_views=required,
+    )
+    verified = verify_package(archive, plan=plan_path, project_root=tmp_path)
+    assert result["visual_delivery"] == verified["visual_delivery"]
+    assert verified["visual_delivery"]["state"] == state
+    [assigned] = verified["visual_delivery"]["scenes"]
+    assert assigned["scene"] == scene.relative_to(tmp_path).as_posix()
+    if not required:
+        assert assigned["state"] == "failure_record_present"
+    if condition == "assigned":
+        plan["arm_order"].reverse()
+        plan_path.write_text(json.dumps(plan))
+        with pytest.raises(ValueError, match="differs from frozen plan"):
+            verify_package(archive, plan=plan_path, project_root=tmp_path)

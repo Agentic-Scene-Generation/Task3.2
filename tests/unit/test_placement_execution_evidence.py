@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -97,7 +98,30 @@ def _entry(check: dict, post: dict) -> dict:
     }
 
 
-def _record(scene, bank, operation):
+def _native_snapshot(rows, room_path):
+    pytest.importorskip("pydrake")
+    import numpy as np
+    from pydrake.math import RigidTransform
+    from scenesmith.agent_utils.room import RoomScene, SceneObject, ObjectType
+    from scenesmith.scene_expert.memory.state import build_memory_scene_state
+
+    room = RoomScene(room_geometry=None, scene_dir=room_path, room_id=room_path.name)
+    room.text_description = PROMPT
+    for item in rows["objects"]:
+        identifier = item["object_id"]
+        room.objects[identifier] = SceneObject(
+            object_id=identifier,
+            name=item["name"],
+            description=item["name"],
+            object_type=ObjectType.FURNITURE,
+            transform=RigidTransform(item["translation"]),
+            bbox_min=np.array([-0.25, -0.25, 0]),
+            bbox_max=np.array([0.25, 0.25, 1]),
+        )
+    return build_memory_scene_state(room), room.to_state_dict()
+
+
+def _record(scene, bank, operation, *, save_native=False):
     table = object_row("table_1", "table", 0)
     before = state(object_row("chair_1", "chair", 3), table)
     after = state(object_row("chair_1", "chair", 1), table)
@@ -128,6 +152,11 @@ def _record(scene, bank, operation):
     elif operation == "wrong_return":
         reply["object_id"] = "table_1"
 
+    room = scene / "room_fixture"
+    if save_native:
+        before, _ = _native_snapshot(before, room)
+        after, raw_state = _native_snapshot(after, room)
+        write(room / "scene_states/scene_after_furniture/scene_state.json", raw_state)
     did = {
         "stage": "furniture",
         "agent_role": "designer",
@@ -162,8 +191,11 @@ def _record(scene, bank, operation):
         },
     )
     entry = _entry(_check(), after)
+    if save_native:
+        entry["scene_state_path"] = str(room)
+    native_passes = {(evidence_hash(RELATION), evidence_hash(_check()))}
     entry["placement_episodes"] = catalog = collect_placement_episodes(
-        scene, "furniture", entry
+        scene, "furniture", entry, native_passes=native_passes
     )
     episode = next(row for row in catalog["episodes"] if row["native_checks"])
     evidence = _evidence(prompt=PROMPT)
@@ -302,10 +334,12 @@ def _save(root, name, value):
     return _ref(root, path)
 
 
-def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_path):
+def _prepare_execution_replay(tmp_path, operation="translate"):
     scene = tmp_path / "scene_000"
     bank = FastMemoryStore(str(tmp_path / "bank"))
-    record, _, entry, evidence, audit = _record(scene, bank, "translate")
+    record, _, entry, evidence, audit = _record(
+        scene, bank, operation, save_native=True
+    )
     [episode] = record.placement_experience.episodes
     assert episode == PlacementEpisode.model_validate(episode.model_dump())
     annotation = {
@@ -320,7 +354,11 @@ def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_pa
         encoding="utf-8",
     )
     native = {
-        "case_pack": {"stage": "furniture_post_stage", "task_instruction": PROMPT},
+        "case_pack": {
+            "stage": "furniture_post_stage",
+            "task_instruction": PROMPT,
+            "intent_contract": {"constraints": [RELATION]},
+        },
         "results": [_check()],
     }
     logger = MemoryActivityLogger(
@@ -405,6 +443,32 @@ def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_pa
         "recall": MemoryPack(success_case_ids=[record.case_id]).model_dump(),
         "source_authorization": sources,
     }
+    if operation == "create":
+        inputs["observation"]["objects"].pop(0)
+        inputs["task_spec"]["required_large_objects"] = ["chair"]
+        inputs["relation_context"]["hard_constraints"].append(
+            {
+                "constraint_id": "one-chair",
+                "relation": "required_count",
+                "source": "explicit_prompt",
+                "subjects": {"category": "chair", "count": 1, "quantifier": "exactly"},
+            }
+        )
+    inputs["source_roster"] = {
+        "task_source": {
+            "namespace": source["namespace"],
+            "original_csv": _ref(tmp_path, annotation_path),
+        },
+        "tasks": [
+            {
+                "dataset_task_id": annotation["ID"],
+                "raw_row_sha256": evidence_hash(annotation),
+                "task_family": source["family"],
+                "split": "train",
+                "prompt": PROMPT,
+            }
+        ],
+    }
     frozen = {
         "schema_version": "sceneexpert.frozen_decision_replay.v1",
         "review_family": "new-family",
@@ -426,6 +490,13 @@ def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_pa
         **{key: _save(tmp_path, f"{key}.json", value) for key, value in inputs.items()},
     }
     _save(tmp_path, "replay.json", frozen)
+    return frozen, sources, source, entry, episode, audit, inputs, report
+
+
+def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_path):
+    frozen, sources, source, entry, episode, audit, inputs, report = (
+        _prepare_execution_replay(tmp_path)
+    )
     result = replay_decision(tmp_path, tmp_path / "replay.json")
     [selected] = result["arms"]["coverage_exact"]["records"]
     assert selected["covers"] == ["target"]
@@ -510,3 +581,90 @@ def test_source_scan_counts_the_native_capture_container_and_exact_canonical_che
     assert [pair["anchor_id"] for pair in report["selected_passing_pairs"]] == [
         "table_1"
     ]
+
+
+@pytest.mark.parametrize("operation", ["create", "translate"])
+def test_complete_native_execution_survives_checkpoint_restore(tmp_path, operation):
+    frozen, sources, source, entry, *_ = _prepare_execution_replay(tmp_path, operation)
+    checkpoint = (
+        Path(entry["scene_state_path"])
+        / "scene_states/scene_after_furniture/scene_state.json"
+    )
+    original = checkpoint.read_bytes()
+    replay = tmp_path / "replay.json"
+    arm = replay_decision(tmp_path, replay)["arms"]["coverage_exact"]
+    assert arm["objective"] == 1
+    assert arm["records"][0]["certificates"][0]["action"] == operation
+    changed = json.loads(original)
+    changed["objects"]["chair_1"]["transform"]["translation"][0] += 1
+    write(checkpoint, changed)
+    with pytest.raises(ValueError, match="on-disk furniture checkpoint"):
+        replay_decision(tmp_path, replay)
+    checkpoint.unlink()
+    with pytest.raises(ValueError, match="on-disk furniture checkpoint"):
+        replay_decision(tmp_path, replay)
+    checkpoint.write_bytes(original)
+    assert replay_decision(tmp_path, replay)["arms"]["coverage_exact"] == arm
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["missing", "inferred", "faces", "conflict", "validation", "family", "no_roster"],
+)
+def test_replay_rejects_single_changed_native_input(tmp_path, damage):
+    frozen, sources, source, entry, _, _, inputs, report = _prepare_execution_replay(
+        tmp_path
+    )
+    path = tmp_path / "replay.json"
+    assert replay_decision(tmp_path, path)["arms"]["coverage_exact"]["objective"] == 1
+    reason = "recomputed execution original"
+    if damage in {"validation", "family"}:
+        roster = inputs["source_roster"]
+        field, value = (
+            ("split", "validation")
+            if damage == "validation"
+            else ("task_family", "new-family")
+        )
+        roster["tasks"][0][field] = value
+        frozen["source_roster"] = _save(tmp_path, "source_roster.json", roster)
+        reason = "independent frozen TRAIN roster"
+    elif damage == "no_roster":
+        del frozen["source_roster"]
+        reason = "independent frozen source roster"
+    else:
+        source_row = sources["sources"][0]
+        native = json.loads((tmp_path / report["path"]).read_bytes())
+        canonical = native["case_pack"]["intent_contract"]["constraints"]
+        if damage == "missing":
+            canonical.clear()
+        elif damage == "inferred":
+            canonical[0]["source"] = "model_inferred"
+        elif damage == "faces":
+            canonical[0]["relation"] = "faces"
+        else:
+            fail = _check() | {
+                "label": "fail",
+                "contract_state": "failed",
+                "check_id": "other-core-fail",
+            }
+            fail["diagnostics"]["target_evaluations"][0]["label"] = "fail"
+            native["results"].append(fail)
+        activity_ref = source_row["memory_activity"]
+        activity = json.loads((tmp_path / activity_ref["path"]).read_bytes())
+        attempt = activity["stages"]["furniture"]
+        old = attempt["placement_native_report"]
+        scene = (tmp_path / activity_ref["path"]).parent.parent
+        logger = object.__new__(MemoryActivityLogger)
+        logger._output_dir = scene / "scene_expert"
+        new = logger._save_placement_report(entry["post_scene_state"], native)
+        assert old != new
+        attempt["placement_native_report"] = new
+        attempt["placement_checkpoint"]["report_sha256"] = new["sha256"]
+        source_row["native_relation_reports"] = [_ref(tmp_path, scene / new["path"])]
+        source_row["memory_activity"] = _save(tmp_path, activity_ref["path"], activity)
+        frozen["source_authorization"] = _save(
+            tmp_path, "source_authorization.json", sources
+        )
+    _save(tmp_path, "replay.json", frozen)
+    with pytest.raises(ValueError, match=reason):
+        replay_decision(tmp_path, path)

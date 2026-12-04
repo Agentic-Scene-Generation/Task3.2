@@ -95,7 +95,8 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
     family = control["review_family"]
     if target is not None and (family != target["family"] or stage != target["stage"]):
         raise ValueError("decision replay family or stage differs from frozen target")
-    provenance = TrainSources(root, authorization, family, target)
+    roster = load_input("source_roster") if "source_roster" in control else None
+    provenance = TrainSources(root, authorization, family, target, roster=roster)
     if target is not None and not provenance.modern:
         raise ValueError(
             "development batch requires joint, source-backed TRAIN authorization"
@@ -310,9 +311,12 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         "memory_snapshot": store.snapshot_identity(),
         "review_family": family,
         "target": target,
-        "scope": "frozen_development_target"
-        if target is not None
-        else "standalone_diagnostic",
+        "scope": (
+            "frozen_development_target"
+            if target is not None
+            else "standalone_diagnostic"
+        ),
+        "source_roster_sha256": (control.get("source_roster") or {}).get("sha256"),
         "source_authorization_sha256": control["source_authorization"]["sha256"],
         "obligation_count": len(obligations) + len(omissions),
         "coverage": audit,

@@ -8,10 +8,8 @@ import io
 import json
 from pathlib import Path
 
-from scenesmith.scene_expert.memory.evidence import (
-    constraint_observation,
-    evidence_hash,
-)
+from scenesmith.scene_expert.memory.native_placement import passing_native_checks
+from scenesmith.scene_expert.memory.placement_checkpoint import verify_checkpoint
 from scenesmith.scene_expert.memory.placement import collect_placement_episodes
 from scenesmith.scene_expert.memory.placement_execution import execution_identity
 from scenesmith.scene_expert.memory.placement_outcomes import (
@@ -92,7 +90,7 @@ def _executed_witnesses(
             )
         reports[path.relative_to(scene).as_posix()] = (
             ref["sha256"],
-            {evidence_hash(result): result for result in report["results"]},
+            passing_native_checks(report),
         )
     originals = {
         item.episode_id: item
@@ -100,7 +98,13 @@ def _executed_witnesses(
         if item.source_execution is not None
     }
     verified = set()
-    for stage, entry in _activity_entries(activity):
+    entries = _activity_entries(activity)
+    latest_by_room = {
+        entry.get("scene_state_path"): entry
+        for stage, entry in entries
+        if stage == "furniture"
+    }
+    for stage, entry in entries:
         episodes = (entry.get("placement_episodes") or {}).get("episodes", [])
         if not any(item["episode_id"] in originals for item in episodes):
             continue
@@ -113,21 +117,25 @@ def _executed_witnesses(
             != (entry.get("post_scene_state") or {}).get("fingerprint")
         ):
             continue
-        fresh = collect_placement_episodes(scene, stage, entry)
+        if stage != "furniture":
+            continue
+        verify_checkpoint(
+            scene,
+            entry,
+            report_ref,
+            activity["run_id"],
+            latest=latest_by_room[entry["scene_state_path"]] is entry,
+        )
+        fresh = collect_placement_episodes(scene, stage, entry, native_passes=results)
         for episode in episode_catalog({"placement_experience_catalog": fresh}):
             if episode != originals.get(episode.episode_id):
                 continue
             execution = execution_identity(episode)
             for check in local_passes(episode):
                 stored = check["check"]
-                native = results.get(stored["result_hash"])
                 if (
                     execution
-                    and native
-                    and constraint_observation(
-                        native, check["constraint"], episode.stage
-                    )
-                    == {**stored, "scene_state_path": ""}
+                    and (stored["constraint_hash"], stored["result_hash"]) in results
                 ):
                     verified.add((episode.episode_id, state_hash(check), execution))
     return verified
@@ -238,11 +246,45 @@ def _source_witnesses(
     )
 
 
+def _roster_tasks(root: Path, roster: dict) -> dict:
+    source = roster["task_source"]
+    namespace = source["namespace"]
+    csv_ref = source["original_csv"]
+    bound_file(root, csv_ref, "frozen TRAIN roster annotation")
+    if not namespace or roster.get("dataset_namespace", namespace) != namespace:
+        raise ValueError("conflicting TRAIN roster namespace")
+    indexed = {}
+    family_splits = {}
+    for task in roster["tasks"]:
+        key = (namespace, str(task["dataset_task_id"]))
+        family, split = task["task_family"], task["split"]
+        if (
+            key in indexed
+            or not family
+            or family_splits.setdefault(family, split) != split
+        ):
+            raise ValueError("duplicate roster case or family spanning frozen splits")
+        indexed[key] = (
+            task["raw_row_sha256"],
+            split,
+            family,
+            csv_ref["sha256"],
+            task["prompt"],
+        )
+    return indexed
+
+
 class TrainSources:
     """Resolve joint approvals and actual episode/check witnesses, including merges."""
 
     def __init__(
-        self, root: Path, authorization: dict, family: str, target: dict | None
+        self,
+        root: Path,
+        authorization: dict,
+        family: str,
+        target: dict | None,
+        *,
+        roster: dict | None = None,
     ):
         self.modern = authorization.get("schema_version") == SOURCE_SCHEMA
         if (
@@ -260,6 +302,16 @@ class TrainSources:
         self.witnesses = {}
         self.executions = {}
         self.records = {}
+        strict = target is not None or any(
+            "source_execution_sha256" in witness
+            for record in authorization.get("records", [])
+            for witness in record.get("witnesses", [])
+        )
+        if strict and roster is None:
+            raise ValueError(
+                "strict execution requires an independent frozen source roster"
+            )
+        tasks = _roster_tasks(root, roster) if roster is not None else None
         registered_rows = {}
         for row in authorization["sources"]:
             if (
@@ -279,6 +331,26 @@ class TrainSources:
                 raise ValueError(
                     "frozen memory crosses the training or review family boundary"
                 )
+            if tasks is not None:
+                case = row["namespace"], str(row["case_id"])
+                expected = tasks.get(case)
+                key = (
+                    row["raw_row_sha256"],
+                    "train",
+                    row["family"],
+                    row["annotation_csv"]["sha256"],
+                )
+                if (
+                    not expected
+                    or expected[:4] != key
+                    or row["task_id"]
+                    != ("task_" + hashlib.sha256(expected[4].encode()).hexdigest()[:16])
+                    or target is not None
+                    and case == (target.get("namespace"), str(target.get("case_id")))
+                ):
+                    raise ValueError(
+                        "source disagrees with the independent frozen TRAIN roster"
+                    )
             pair = row["task_id"], row["run_id"]
             if pair in self.sources:
                 raise ValueError(

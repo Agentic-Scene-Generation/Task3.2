@@ -11,14 +11,9 @@ from collections import Counter
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.coverage import _plain_selector
-from scenesmith.scene_expert.memory.evidence import (
-    constraint_observation,
-    evidence_hash,
-)
-from scenesmith.scene_expert.memory.placement import _pair_check_index
+from scenesmith.scene_expert.memory.native_placement import native_projection
 from scenesmith.scene_expert.replay_provenance import bound_file, inside
 
-_RELATIONS = {"near", "next_to", "on_top_of"}
 _STAGES = ("floor_plan", "furniture", "wall_mounted", "ceiling_mounted", "manipuland")
 
 
@@ -75,39 +70,7 @@ def capture_inventory(activity: dict) -> list[dict]:
 def report_relations(report: dict) -> dict:
     """Join results to canonical explicit furniture rows before projecting instances."""
     case = report.get("case_pack") or {}
-    constraints = (case.get("intent_contract") or {}).get("constraints") or []
-    counts = Counter(row.get("constraint_id") for row in constraints)
-    eligible = {
-        row["constraint_id"]: row
-        for row in constraints
-        if row.get("constraint_id")
-        and counts[row["constraint_id"]] == 1
-        and row.get("source") == "explicit_prompt"
-        and row.get("stage") == "furniture"
-        and row.get("strength", "hard") == "hard"
-        and row.get("relation") in _RELATIONS
-    }
-    checks = []
-    verdicts = Counter()
-    for result in report.get("results") or []:
-        declared = (result.get("evidence") or {}).get("intent_constraint") or {}
-        constraint = eligible.get(declared.get("constraint_id"))
-        if (
-            constraint is None
-            or str(result.get("check_id") or "").startswith("intent_execution__")
-            or result.get("scoring_tier") != "core"
-        ):
-            continue
-        verdicts[result.get("label", "unknown")] += 1
-        if result.get("primary_object") and result.get("related_objects"):
-            checks.append(constraint_observation(result, constraint, "furniture"))
-    projection = _pair_check_index(
-        {
-            "stage": "furniture",
-            "relation_context": {"hard_constraints": list(eligible.values())},
-            "verify_report": {"hard_check_report": {"constraint_evidence": checks}},
-        }
-    )
+    eligible, verdicts, checks, projection = native_projection(report)
     return {
         "report_stage": case.get("stage") or report.get("stage"),
         "eligible_constraint_ids": sorted(eligible),

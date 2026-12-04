@@ -18,7 +18,8 @@ from scenesmith.scene_expert.native_completion import (
 )
 
 MIB = 1024**2
-PACKAGE_SCHEMA = "sceneexpert.review_package.v2"
+PREVIOUS_PACKAGE_SCHEMA = "sceneexpert.review_package.v2"
+PACKAGE_SCHEMA = "sceneexpert.review_package.v3"
 _FINAL_VIEW_FILES = ("render_manifest.json", *FINAL_VIEW_NAMES.values())
 TEXT_SUFFIXES = {
     ".json",
@@ -224,6 +225,7 @@ def _pack_final_views(
     scenes: set[Path],
     *,
     required: bool,
+    assigned: bool,
     max_file_bytes: int,
     max_total_bytes: int,
 ) -> tuple[dict, list[dict], list[dict]]:
@@ -234,20 +236,20 @@ def _pack_final_views(
         row: dict[str, Any] = {"scene": scene.relative_to(project).as_posix()}
         house = scene / "combined_house/house.blend"
         view_dir = scene / "critic_final_views"
+        status_path = scene / "scene_status.json"
+        try:
+            with status_path.open(encoding="utf-8") as stream:
+                state = json.load(stream).get("status")
+        except (OSError, ValueError, AttributeError):
+            state = None
+        if state == "failed":
+            row.update(
+                state="failure_record_present",
+                status_ref=status_path.relative_to(project).as_posix(),
+            )
+            rows.append(row)
+            continue
         if not (view_dir.exists() or house.exists()):
-            status_path = scene / "scene_status.json"
-            try:
-                with status_path.open(encoding="utf-8") as stream:
-                    state = json.load(stream).get("status")
-            except (OSError, ValueError, AttributeError):
-                state = None
-            if state == "failed":
-                row.update(
-                    state="failure_record_present",
-                    status_ref=status_path.relative_to(project).as_posix(),
-                )
-                rows.append(row)
-                continue
             if state != "completed" or not (
                 required or (result_root / "policy_exit.json").is_file()
             ):
@@ -264,7 +266,7 @@ def _pack_final_views(
                 house,
                 output=scene,
                 project_root=project,
-                side="production_default_corner" if required else None,
+                side="production_default_corner" if required or assigned else None,
             )
             expected = {
                 "render_manifest.json": checked["manifest_sha256"],
@@ -323,9 +325,7 @@ def _pack_final_views(
         rows.append(row)
     completed = sum(row["state"] == "complete" for row in rows)
     incomplete = any(row["state"] == "incomplete" for row in rows)
-    if required and (
-        not completed or any(row["state"] == "unassessed" for row in rows)
-    ):
+    if required and (not completed or any(row["state"] != "complete" for row in rows)):
         incomplete = True
     return (
         {
@@ -342,6 +342,33 @@ def _pack_final_views(
     )
 
 
+def _assigned_visual(
+    plan_path: Path, root: Path, run_id: str, result_root: Path
+) -> dict:
+    from scenesmith.scene_expert.policy_pair import _assigned_cases, _pair_arms
+
+    data = plan_path.read_bytes()
+    plan = json.loads(data)
+    _pair_arms(plan)
+    arms = [arm for arm in plan["arm_order"] if f"{plan['pair_id']}_{arm}" == run_id]
+    if len(arms) != 1 or result_root != root / "outputs/critic_probe" / run_id:
+        raise ValueError("visual delivery differs from the assigned arm or output root")
+    _, cases = _assigned_cases(plan, root)
+    if len(cases) != 1:
+        raise ValueError(
+            "single-arm visual delivery requires exactly one assigned case"
+        )
+    case_id, case = next(iter(cases.items()))
+    scene = case.artifacts(result_root)["status"].parent.relative_to(root)
+    return dict(
+        plan_sha256=hashlib.sha256(data).hexdigest(),
+        arm=arms[0],
+        case_id=case_id,
+        scene=scene.as_posix(),
+        run_id=run_id,
+    )
+
+
 def package_results(
     *,
     project_root: Path,
@@ -352,6 +379,7 @@ def package_results(
     max_file_bytes: int = 32 * MIB,
     max_total_bytes: int = 512 * MIB,
     require_final_views: bool = False,
+    plan: Path | None = None,
 ) -> dict[str, Any]:
     """Copy selected result bytes without changing files or experiment verdicts."""
     if not run_id or any(
@@ -401,7 +429,11 @@ def package_results(
         "warnings": [],
     }
     candidates: list[tuple[int, str, Path, str]] = []
-    visual_scenes: set[Path] = set()
+    assignment = (
+        _assigned_visual(plan, project_root, run_id, roots[0]) if plan else None
+    )
+    manifest["visual_assignment"] = assignment
+    visual_scenes = {project_root / assignment["scene"]} if assignment else set()
     seen: set[str] = set()
     for root in roots:
         if not root.is_dir():
@@ -412,7 +444,8 @@ def package_results(
         for parent, dirs, files in os.walk(root, followlinks=False):
             directory = Path(parent)
             if (
-                root == roots[0]
+                not assignment
+                and root == roots[0]
                 and directory.name.startswith("scene_")
                 and (
                     {"combined_house", "critic_final_views"} & set(dirs)
@@ -494,6 +527,7 @@ def package_results(
                 roots[0],
                 visual_scenes,
                 required=require_final_views,
+                assigned=assignment is not None,
                 max_file_bytes=max_file_bytes,
                 max_total_bytes=max(0, max_total_bytes - core_bytes),
             )
@@ -502,6 +536,20 @@ def package_results(
             manifest["included"].extend(view_records)
             included_originals.update({row["path"]: row for row in view_records})
             total += sum(row["size_bytes"] for row in view_records)
+            if (
+                assignment
+                and visual["state"] == "unassessed"
+                and not all(
+                    row["state"] == "failure_record_present" for row in visual["scenes"]
+                )
+            ):
+                visual["state"] = "incomplete"
+            if (
+                not assignment
+                and require_final_views
+                and roots[0].is_relative_to(project_root / "outputs/critic_probe")
+            ):
+                visual["state"] = "incomplete"
             if visual["state"] == "incomplete":
                 manifest["warnings"].append("visual_delivery_incomplete")
             for priority, key, path, kind in sorted(candidates):
@@ -591,6 +639,21 @@ def package_results(
                     )
                 else:
                     included_originals[key] = record
+            retained = {
+                row["path"]
+                for row in manifest["included"]
+                if row["kind"] != "log_excerpt"
+            }
+            for row in visual["scenes"]:
+                if (
+                    row["state"] == "failure_record_present"
+                    and row["status_ref"] not in retained
+                ):
+                    row.update(
+                        state="incomplete",
+                        reason="failure status omitted by package limit",
+                    )
+                    visual["state"] = "incomplete"
             if not manifest["included"] and visual["state"] != "incomplete":
                 raise ValueError("size limits excluded all review files")
             manifest["selected_bytes"] = total
@@ -653,7 +716,7 @@ def package_results(
 def _verify_visual_delivery(
     archive, prefix: str, manifest: dict, expected: dict
 ) -> dict:
-    if manifest["schema_version"] != PACKAGE_SCHEMA:
+    if manifest["schema_version"] not in {PACKAGE_SCHEMA, PREVIOUS_PACKAGE_SCHEMA}:
         return {"state": "unassessed", "required": False, "scenes": []}
     visual = manifest["visual_delivery"]
     if type(visual["required"]) is not bool or not isinstance(visual["scenes"], list):
@@ -673,8 +736,26 @@ def _verify_visual_delivery(
             raise ValueError("invalid or duplicate scene in visual delivery")
         scenes.add(scene)
         incomplete |= state == "incomplete" or (
-            visual["required"] and state == "unassessed"
+            visual["required"]
+            and (
+                state == "unassessed"
+                or manifest["schema_version"] == PACKAGE_SCHEMA
+                and state != "complete"
+            )
         )
+        if (
+            state == "failure_record_present"
+            and manifest["schema_version"] == PACKAGE_SCHEMA
+        ):
+            ref = f"{scene}/scene_status.json"
+            key = f"{prefix}/{ref}"
+            if row.get("status_ref") != ref or key not in expected:
+                raise ValueError("assigned failure has no archived status")
+            with archive.extractfile(key) as stream:
+                if json.load(stream).get("status") != "failed":
+                    raise ValueError(
+                        "assigned failure status differs from archived record"
+                    )
         if state != "complete":
             continue
         paths = [f"{scene}/critic_final_views/{name}" for name in _FINAL_VIEW_FILES]
@@ -703,7 +784,7 @@ def _verify_visual_delivery(
             or render.get("layout") != "top_plus_sides"
             or render.get("side")
             not in {"production_default_corner", "north", "east", "south", "west"}
-            or visual["required"]
+            or (visual["required"] or manifest.get("visual_assignment"))
             and render["side"] != "production_default_corner"
             or original_path(render["input"]) != house
             or render.get("input_sha256") != row["house_sha256"]
@@ -729,6 +810,16 @@ def _verify_visual_delivery(
         if row["kind"] in {"final_view", "final_view_manifest"}
     }:
         raise ValueError("unbound final-view member in archive")
+    if manifest.get("visual_assignment"):
+        incomplete |= any(row["state"] == "unassessed" for row in visual["scenes"])
+    elif (
+        manifest["schema_version"] == PACKAGE_SCHEMA
+        and visual["required"]
+        and PurePosixPath(manifest["source_roots"][0]).is_relative_to(
+            "outputs/critic_probe"
+        )
+    ):
+        incomplete = True
     incomplete |= visual["required"] and not complete
     if visual["state"] != (
         "incomplete" if incomplete else "complete" if complete else "unassessed"
@@ -737,7 +828,9 @@ def _verify_visual_delivery(
     return visual
 
 
-def verify_package(path: Path) -> dict[str, Any]:
+def verify_package(
+    path: Path, *, plan: Path | None = None, project_root: Path | None = None
+) -> dict[str, Any]:
     """Check member hashes without extracting files or trusting experiment verdicts."""
     with tarfile.open(path, "r:gz") as archive:
         members = archive.getmembers()
@@ -761,6 +854,7 @@ def verify_package(path: Path) -> dict[str, Any]:
             manifest = json.load(stream)
         if manifest.get("schema_version") not in {
             "sceneexpert.review_package.v1",
+            PREVIOUS_PACKAGE_SCHEMA,
             PACKAGE_SCHEMA,
         }:
             raise ValueError("unsupported review package schema")
@@ -775,7 +869,25 @@ def verify_package(path: Path) -> dict[str, Any]:
             with archive.extractfile(name) as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
                     raise ValueError(f"package checksum mismatch: {name}")
+        assignment = manifest.get("visual_assignment")
+        if plan is not None:
+            root = (project_root or Path.cwd()).resolve()
+            independent = _assigned_visual(
+                plan, root, manifest["run_id"], root / manifest["source_roots"][0]
+            )
+            if assignment != independent:
+                raise ValueError("archived visual assignment differs from frozen plan")
+        if assignment and [
+            row["scene"] for row in manifest["visual_delivery"]["scenes"]
+        ] != [assignment["scene"]]:
+            raise ValueError("archived scene differs from the assigned scene")
         visual = _verify_visual_delivery(archive, prefix, manifest, expected)
+        if assignment and plan is None:
+            visual = dict(visual, state="incomplete", reason="frozen_plan_required")
+        elif not assignment and PurePosixPath(
+            manifest["source_roots"][0]
+        ).is_relative_to("outputs/critic_probe"):
+            visual = dict(visual, state="incomplete", reason="unbound_arm_delivery")
     return {
         "integrity_verified": True,
         "file_count": len(expected),
