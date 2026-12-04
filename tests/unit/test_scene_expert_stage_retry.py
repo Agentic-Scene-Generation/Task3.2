@@ -7,7 +7,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 import pytest
@@ -1272,7 +1272,7 @@ def test_planner_terminal_child_failure_skips_no_mutation_recovery(monkeypatch) 
     agent.planner = SimpleNamespace(instructions="planner")
     agent.planner_session = SimpleNamespace(session_id="planner-test")
     agent._reasoning_persistence_context_for_session = lambda _: nullcontext()
-    agent._create_run_config = lambda: None
+    agent._create_run_config = Mock(return_value=None)
     agent._record_module_timing = lambda *args, **kwargs: None
     agent._record_llm_call_debug = lambda **kwargs: None
     run = AsyncMock(return_value=SimpleNamespace(final_output="stopped"))
@@ -1291,6 +1291,9 @@ def test_planner_terminal_child_failure_skips_no_mutation_recovery(monkeypatch) 
     assert error.value.root_error_type == "APITimeoutError"
     assert error.value.retryable is True
     assert run.await_count == 1
+    agent._create_run_config.assert_called_once_with(
+        role="planner", event="coordinate_stage"
+    )
     diagnostics = agent.scene.metadata["scenesmith_planner_failure"]
     assert diagnostics["finish_reason"] == "child_delegation_failure"
     assert diagnostics["successful_designer_mutations"] == 0
@@ -1335,7 +1338,7 @@ def test_planner_no_mutation_recovery_reports_called_workflow(monkeypatch) -> No
     agent.planner = SimpleNamespace(instructions="planner")
     agent.planner_session = SimpleNamespace(session_id="planner-test")
     agent._reasoning_persistence_context_for_session = lambda _: nullcontext()
-    agent._create_run_config = lambda: None
+    agent._create_run_config = Mock(return_value=None)
     agent._record_module_timing = lambda *args, **kwargs: None
     agent._record_llm_call_debug = lambda **kwargs: None
     run = AsyncMock(return_value=SimpleNamespace(final_output="stopped"))
@@ -1353,6 +1356,10 @@ def test_planner_no_mutation_recovery_reports_called_workflow(monkeypatch) -> No
     assert error.value.reason == "no_mutation"
     assert error.value.stage_execution_attempt == 1
     assert run.await_count == 2
+    assert agent._create_run_config.call_args_list == [
+        call(role="planner", event="coordinate_stage"),
+        call(role="planner", event="coordinate_stage_recovery"),
+    ]
     recovery_input = run.await_args_list[1].kwargs["input"]
     assert "produced no committed scene mutation" in recovery_input
     assert "returned without calling a workflow tool" not in recovery_input
