@@ -2,21 +2,48 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Any, Literal
 
 from scenesmith.scene_expert.memory.adaptation import required_roles
-from scenesmith.scene_expert.memory.placement import valid_episode
+from scenesmith.scene_expert.memory.placement import check_object_ids, valid_episode
+from scenesmith.scene_expert.memory.placement_methods import methods_valid
+from scenesmith.scene_expert.memory.placement_outcomes import (
+    local_passes,
+    success_scope,
+)
+from scenesmith.scene_expert.memory.placement_scope import (
+    aliases,
+    mentions,
+    pair_scope_matches,
+)
 from scenesmith.scene_expert.memory.schemas import FailureCase, Skill, SuccessCase
 from scenesmith.scene_expert.memory.skill_policy import _object_role
+from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.schemas import SceneTaskSpec, StageRelationContext
 
 CoverageMode = Literal["coverage_greedy", "coverage_exact"]
+COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v2"
 MAX_CANDIDATES = 8
 MAX_RECORDS = 3
 _PREDICATES = frozenset({"on_top_of", "near", "next_to"})
+_PLACEMENT = re.compile(
+    r"^(?:place|move|put|set|slide|shift|translate|reposition)\s+", re.I
+)
+_RELATION_WORDS = {
+    "near": re.compile(r"\b(?:near|next to|beside|close to|adjacent to)\b", re.I),
+    "next_to": re.compile(r"\b(?:next to|beside|adjacent to)\b", re.I),
+    "on_top_of": re.compile(r"\b(?:onto|on(?: top of)?)\b", re.I),
+}
+_POSITION_METRICS = {
+    "pair_observation",
+    "aabb_separation_m",
+    "bbox_center_distance_m",
+    "anchor_local_offset_m",
+}
 
 
 @dataclass(frozen=True)
@@ -27,6 +54,23 @@ class Obligation:
     target: str
     subject_binding: str
     target_binding: str
+    target_support_verified: bool = False
+
+
+@dataclass(frozen=True)
+class CoverageCertificate:
+    obligation_id: str
+    predicate: str
+    step_index: int
+    step_sha256: str
+    episode_id: str
+    native_check_sha256: str
+    source_subject_id: str
+    source_anchor_id: str
+    current_subject_id: str
+    current_anchor_id: str
+    metric: str
+    action: str
 
 
 @dataclass(frozen=True)
@@ -142,15 +186,15 @@ def decision_obligations(
             continue
         bound_semantics.add(semantics)
         obligations.append(
-            Obligation(key, relation, subject, target, subject_id, target_id)
+            Obligation(key, relation, subject, target, subject_id, target_id, support)
         )
     return sorted(obligations, key=lambda item: item.constraint_id), omitted
 
 
-def record_coverage(
+def legacy_record_coverage(
     record: SuccessCase | FailureCase | Skill, obligations: list[Obligation]
 ) -> frozenset[str]:
-    """Use exact source evidence with actionable guidance for the same directed pair."""
+    """Reproduce the historical score for comparison on the same recall pool."""
     if isinstance(record, FailureCase):
         # A witnessed failure does not itself establish an applicable remedy.
         return frozenset()
@@ -198,6 +242,144 @@ def record_coverage(
             item.relation in {"near", "next_to"}
             and (item.relation, item.target, item.subject) in verified
         )
+    )
+
+
+def _placement_direction(instruction: str, relation: str, episode: Any) -> bool | None:
+    """Return whether the instruction moves the episode's subject or its anchor."""
+    text = instruction.strip().lower().removesuffix(".")
+    action = _PLACEMENT.match(text)
+    boundaries = list(_RELATION_WORDS[relation].finditer(text))
+    if (
+        action is None
+        or len(boundaries) != 1
+        or re.search(r"[;.!?\n]|\b(?:not|never|avoid|without|then|or|but)\b", text)
+        or not pair_scope_matches(text, episode)
+    ):
+        return None
+    match = boundaries[0]
+    moved = text[action.end() : match.start()]
+    anchor = text[match.end() :]
+    left, right = aliases(episode.subject), aliases(episode.anchor)
+    if (
+        mentions(moved, left)
+        and mentions(anchor, right)
+        and not mentions(moved, right)
+        and not mentions(anchor, left)
+    ):
+        return True
+    if (
+        relation != "on_top_of"
+        and mentions(moved, right)
+        and mentions(anchor, left)
+        and not mentions(moved, left)
+        and not mentions(anchor, right)
+    ):
+        return False
+    return None
+
+
+def coverage_certificates(
+    record: SuccessCase | FailureCase | Skill, obligations: list[Obligation]
+) -> list[CoverageCertificate]:
+    """Bind an applicable placement step to one verified pair check and current pair."""
+    if isinstance(record, FailureCase) or not obligations:
+        return []
+    experience = record.placement_experience
+    if experience is None or not methods_valid(experience):
+        return []
+    episodes = {episode.episode_id: episode for episode in experience.episodes}
+    certificates = set()
+    for index, step in enumerate(experience.method_steps):
+        if step.binding != "explicit" or step.relation_binding_version != 1:
+            continue
+        for binding in step.relation_bindings:
+            if binding.metric not in _POSITION_METRICS:
+                continue
+            episode = episodes[binding.episode_id]
+            if success_scope(episode, experience.episodes) is None:
+                continue
+            subject, target = _category(episode.subject), _category(episode.anchor)
+            if subject == target:
+                continue
+            for row in local_passes(episode):
+                constraint = row["constraint"]
+                relation = constraint["relation"]
+                if (
+                    relation not in _PREDICATES
+                    or constraint.get("source") != "explicit_prompt"
+                    or _plain_selector(constraint.get("subjects")) != subject
+                    or _plain_selector(constraint.get("targets")) != target
+                ):
+                    continue
+                primary, _ = check_object_ids(row["check"].get("observations") or {})
+                if primary != binding.subject_id:
+                    continue
+                moves_subject = _placement_direction(
+                    step.instruction, relation, episode
+                )
+                if moves_subject is None:
+                    continue
+                for item in obligations:
+                    if item.relation != relation:
+                        continue
+                    same_order = (item.subject, item.target) == (subject, target)
+                    if relation == "on_top_of":
+                        if (
+                            not same_order
+                            or not item.target_support_verified
+                            or item.target_binding.startswith("create:")
+                        ):
+                            continue
+                    elif not same_order and (item.target, item.subject) != (
+                        subject,
+                        target,
+                    ):
+                        continue
+                    moved, anchor = item.subject_binding, item.target_binding
+                    if same_order != moves_subject:
+                        moved, anchor = anchor, moved
+                    if anchor.startswith("create:"):
+                        continue
+                    source_moved, source_anchor = binding.subject_id, binding.anchor_id
+                    if not moves_subject:
+                        source_moved, source_anchor = source_anchor, source_moved
+                    certificates.add(
+                        CoverageCertificate(
+                            item.constraint_id,
+                            relation,
+                            index,
+                            state_hash(step.instruction),
+                            episode.episode_id,
+                            state_hash(row),
+                            source_moved,
+                            source_anchor,
+                            moved,
+                            anchor,
+                            binding.metric,
+                            "directed_support_placement"
+                            if relation == "on_top_of"
+                            else "relative_translation",
+                        )
+                    )
+    return sorted(
+        certificates,
+        key=lambda cert: (
+            cert.obligation_id,
+            cert.step_index,
+            cert.episode_id,
+            cert.native_check_sha256,
+            cert.metric,
+        ),
+    )
+
+
+def record_coverage(
+    record: SuccessCase | FailureCase | Skill, obligations: list[Obligation]
+) -> frozenset[str]:
+    """Count each obligation with at least one applicable placement certificate."""
+    return frozenset(
+        cert.obligation_id for cert in coverage_certificates(record, obligations)
     )
 
 

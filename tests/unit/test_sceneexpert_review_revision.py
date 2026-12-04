@@ -15,9 +15,24 @@ import pytest
 from scenesmith.scene_expert import policy_pair
 from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.experiment_identity import stable_control_signature
-from scenesmith.scene_expert.memory.coverage import CoverCandidate, choose_cover
+from scenesmith.scene_expert.memory.coverage import (
+    CoverCandidate,
+    Obligation,
+    choose_cover,
+    legacy_record_coverage,
+    record_coverage,
+)
+from scenesmith.scene_expert.memory.placement import pair_measurements
+from scenesmith.scene_expert.memory.placement_scope import (
+    intended_metric,
+    source_metric,
+)
 from scenesmith.scene_expert.memory.schemas import (
     MemoryCheckEvidence,
+    PlacementEpisode,
+    PlacementExperience,
+    PlacementMethodStep,
+    PlacementRelationEvidence,
     SpatialRelationMemory,
     SuccessCase,
 )
@@ -49,6 +64,7 @@ from scenesmith.utils.tool_response_integrity import (
     validate_tool_response,
 )
 from tests.unit.test_native_completion import _final_view_fixture
+from tests.unit.test_placement_experience import object_row
 from tests.unit.test_sceneexpert_memory_selection_policy import _Delegate, _selection
 from tests.unit.test_sceneexpert_paired_metrics import _run
 
@@ -123,6 +139,235 @@ def _verified_relation(
     return item.model_copy(update={"claim_hash": item.current_claim_hash()})
 
 
+def _action_experience(relation, subject, target, stage, instruction):
+    left = object_row(f"{subject}_1", subject, 0)
+    right = object_row(f"{target}_1", target, 0.6)
+    constraint = {
+        "constraint_id": "source-constraint",
+        "source": "explicit_prompt",
+        "relation": relation,
+        "subjects": {"category": subject},
+        "targets": {"category": target},
+    }
+    episode = PlacementEpisode(
+        episode_id="",
+        stage=stage,
+        state_fingerprint="observed-original",
+        subject=left,
+        anchor=right,
+        measurements=pair_measurements(left, right),
+        evidence_refs=["original/check.json"],
+        native_checks=[
+            {
+                "constraint": constraint,
+                "status": "verified_pass",
+                "check": {
+                    "check_id": "actual",
+                    "label": "pass",
+                    "scoring_tier": "core",
+                    "stage": stage,
+                    "observations": {
+                        "primary_object": left["object_id"],
+                        "related_objects": [right["object_id"]],
+                    },
+                },
+            }
+        ],
+    )
+    episode.episode_id = episode.content_hash()
+    metric = intended_metric(instruction)
+    step = PlacementMethodStep(
+        instruction=instruction,
+        episode_ids=[episode.episode_id],
+        evidence_kinds=["source_observation"],
+        relation_binding_version=1,
+        relation_bindings=[
+            PlacementRelationEvidence(
+                episode_id=episode.episode_id,
+                subject_id=left["object_id"],
+                anchor_id=right["object_id"],
+                metric=metric,
+                value=source_metric(episode, metric),
+            )
+        ],
+    )
+    return PlacementExperience(
+        procedure=[instruction], episodes=[episode], method_steps=[step]
+    )
+
+
+def test_native_cover_requires_the_matching_action_and_observed_anchor():
+    def score(relation, instruction, obligations):
+        experience = _action_experience(
+            relation, "bed", "nightstand", "furniture", instruction
+        )
+        record = SuccessCase(
+            case_id="memo",
+            room_type="bedroom",
+            stage="furniture",
+            placement_experience=experience,
+        )
+        return legacy_record_coverage(record, obligations), record_coverage(
+            record, obligations
+        )
+
+    near = [
+        Obligation(
+            "near", "near", "nightstand", "bed", "current-nightstand", "current-bed"
+        )
+    ]
+    assert score("near", "Move the bed near the nightstand", near) == (
+        {"near"},
+        {"near"},
+    )
+    assert score("near", "Rotate the bed to match the nightstand yaw", near) == (
+        {"near"},
+        set(),
+    )
+    assert score("near", "Move the bed on top of the nightstand", near) == (
+        {"near"},
+        set(),
+    )
+    support = Obligation(
+        "support",
+        "on_top_of",
+        "bed",
+        "nightstand",
+        "current-bed",
+        "current-nightstand",
+        True,
+    )
+    assert score("on_top_of", "Place the bed onto the nightstand", [support]) == (
+        {"support"},
+        {"support"},
+    )
+    assert score("on_top_of", "Place the nightstand onto the bed", [support]) == (
+        {"support"},
+        set(),
+    )
+    assert score(
+        "on_top_of",
+        "Place the bed onto the nightstand",
+        [
+            Obligation(
+                "support",
+                "on_top_of",
+                "bed",
+                "nightstand",
+                "current-bed",
+                "create:nightstand",
+            ),
+        ],
+    ) == ({"support"}, set())
+
+
+def test_joint_train_sources_require_primary_pair_and_verify_merged_witness(tmp_path):
+    from scenesmith.scene_expert.memory.contracts import selection_from_record
+    from scenesmith.scene_expert.memory.state import state_hash
+    from scenesmith.scene_expert.replay_provenance import TrainSources
+
+    experience = _action_experience(
+        "near", "bed", "nightstand", "furniture", "Move the bed near the nightstand"
+    )
+    episode = experience.episodes[0]
+    scopes = []
+    identities = []
+    for case, prompt in (
+        ("1", "Bedroom with a bed"),
+        ("2", "Guest bedroom with a bed"),
+    ):
+        annotation = {"ID": case, "Description": prompt}
+        csv_path = tmp_path / f"annotation-{case}.csv"
+        csv_path.write_text(f"ID,Description\n{case},{prompt}\n", encoding="utf-8")
+        evidence = {
+            "schema_version": "sceneexpert.memory_writer_evidence.v1",
+            "prompt": prompt,
+            "run_id": f"output-{case}",
+            "trace_id": "trace-0",
+            "config_hash": "frozen-config",
+            "placement_experience_catalog": {
+                "episodes": [episode.model_dump()] if case == "2" else []
+            },
+        }
+        run = "|".join(
+            evidence[k] for k in ("run_id", "trace_id", "prompt", "config_hash")
+        )
+        identity = {
+            "task_id": "task_" + hashlib.sha256(prompt.encode()).hexdigest()[:16],
+            "run_id": "run_" + hashlib.sha256(run.encode()).hexdigest()[:20],
+            "namespace": "fixture-train",
+            "family": f"train-{case}",
+            "raw_row_sha256": hashlib.sha256(
+                json.dumps(annotation, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+        }
+        scopes.append(
+            {
+                **identity,
+                "split": "train",
+                "case_id": case,
+                "trace_id": "trace-0",
+                "annotation_csv": _ref(tmp_path, csv_path),
+                "writer_original": _ref(
+                    tmp_path, _save_json(tmp_path / f"evidence-{case}.json", evidence)
+                ),
+            }
+        )
+        identities.append(identity)
+    key = ("success", "merged")
+    record = SuccessCase(
+        case_id=key[1],
+        room_type="bedroom",
+        stage="furniture",
+        source_task_ids=[row["task_id"] for row in identities],
+        source_run_ids=[row["run_id"] for row in identities],
+        provenance={field: identities[0][field] for field in ("task_id", "run_id")},
+        placement_experience=experience,
+    )
+    selection = selection_from_record(record, rank=1, memory_dir=tmp_path)
+    mixed = [
+        dict(scopes[0], run_id=identities[1]["run_id"]),
+        dict(scopes[1], run_id=identities[0]["run_id"]),
+    ]
+    with pytest.raises(ValueError, match="unapproved provenance"):
+        TrainSources(
+            tmp_path,
+            {
+                "schema_version": "sceneexpert.replay_train_sources.v1",
+                "reviewer": "pi",
+                "sources": mixed,
+            },
+            "development",
+            None,
+        ).check_record(key, record, selection)
+    witness = {
+        "episode_id": episode.episode_id,
+        "native_check_sha256": state_hash(episode.native_checks[0]),
+        "source": identities[1],
+    }
+    authorization = {
+        "schema_version": "sceneexpert.replay_train_sources.v2",
+        "reviewer": "pi",
+        "sources": scopes,
+        "records": [
+            {
+                "key": list(key),
+                "content_hash": selection.content_hash,
+                "sources": identities,
+                "witnesses": [witness],
+            }
+        ],
+    }
+    assert TrainSources(tmp_path, authorization, "development", None).check_record(
+        key, record, selection
+    )["witnesses"]
+    witness["source"] = identities[0]
+    with pytest.raises(ValueError, match="witness lacks a joint TRAIN original"):
+        TrainSources(tmp_path, authorization, "development", None).check_record(
+            key, record, selection
+        )
+
+
 def test_selector_reads_current_bindings_and_replays_only_frozen_pool(
     tmp_path: Path,
 ) -> None:
@@ -132,9 +377,14 @@ def test_selector_reads_current_bindings_and_replays_only_frozen_pool(
             case_id="memo",
             room_type="kitchen",
             stage="manipuland",
-            positive_guidance=[
-                "Align the kettle base with the table support before lowering."
-            ],
+            positive_guidance=["Place the kettle on top of the table."],
+            placement_experience=_action_experience(
+                "on_top_of",
+                "kettle",
+                "table",
+                "manipuland",
+                "Place the kettle on top of the table.",
+            ),
             spatial_relations=[
                 _verified_relation("on_top_of", "kettle", "table", "source")
             ],
@@ -199,7 +449,14 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
             case_id="ordinary",
             room_type="kitchen",
             stage="manipuland",
-            positive_guidance=["Keep the walkway open while placing items."],
+            positive_guidance=["Rotate the kettle to match the table yaw."],
+            placement_experience=_action_experience(
+                "near",
+                "kettle",
+                "table",
+                "manipuland",
+                "Rotate the kettle to match the table yaw.",
+            ),
             source_task_ids=["train-task"],
             source_run_ids=["train-run"],
         )
@@ -209,7 +466,14 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
             case_id="memo",
             room_type="kitchen",
             stage="manipuland",
-            positive_guidance=["Place the kettle within reach of the table."],
+            positive_guidance=["Place the kettle near the table."],
+            placement_experience=_action_experience(
+                "near",
+                "kettle",
+                "table",
+                "manipuland",
+                "Place the kettle near the table.",
+            ),
             spatial_relations=[
                 _verified_relation("near", "kettle", "table", "verified")
             ],
@@ -725,6 +989,8 @@ def run_policy_pair(frozen_pair, tmp_path, monkeypatch):
                     "status": row["status"],
                 },
             )
+            if arm in {"base", "adapter"} and row["status"] != "failed":
+                _record_application_fixture(output)
             if row["status"] != "failed":
                 _save_json(
                     artifacts["trace"],
@@ -852,6 +1118,50 @@ def test_blinded_scene_review_binds_case_house_and_both_views(
     assert "review evidence is from another case" in capsys.readouterr().err
 
 
+def test_native_endpoint_refuses_derived_failure_and_keeps_certified_failure(tmp_path):
+    case = policy_pair.AssignedCase(0, "Fixture prompt")
+    artifacts = case.artifacts(tmp_path)
+    row = {"status": "completed", "generation_status": "partial"}
+    status = {"scene_id": 0, "prompt": case.prompt, "status": "completed"}
+    trace = {
+        "scene_id": case.scene_id,
+        "prompt": case.prompt,
+        "status": "completed",
+        "final_report": {"generation_status": "complete"},
+        "stages": [
+            {
+                "stage": stage,
+                "execution_evidence": {
+                    "stage_agent_invoked": True,
+                    "stage_outcome": "passed",
+                },
+            }
+            for stage in policy_pair._NATIVE_STAGES
+        ],
+    }
+    for key, content in [("status", status), ("trace", trace)]:
+        _save_json(artifacts[key], content)
+    digests = {
+        key: _ref(tmp_path, artifacts[key])["sha256"] for key in ("status", "trace")
+    }
+    conflict = policy_pair._native_case(case, row, tmp_path, digests)
+    assert (
+        conflict.conflict and conflict.complete is None and len(conflict.evidence) == 2
+    )
+    missing = policy_pair._native_case(case, {"status": "failed"}, tmp_path, {})
+    assert missing.complete is None and not missing.conflict
+    _save_json(artifacts["status"], {**status, "status": "failed"})
+    failure = policy_pair._native_case(
+        case,
+        {"status": "failed"},
+        tmp_path,
+        {
+            "status": _ref(tmp_path, artifacts["status"])["sha256"],
+        },
+    )
+    assert failure.complete is False and not failure.conflict
+
+
 def test_review_keeps_early_terminal_failures_in_assigned_denominator(
     run_policy_pair, frozen_pair, tmp_path, capsys
 ):
@@ -859,6 +1169,7 @@ def test_review_keeps_early_terminal_failures_in_assigned_denominator(
         metrics["evaluation_contract"] = {}
         row = metrics["scenes"][0]
         row["status"] = "failed"
+        row["generation_status"] = "failed"
         for key in (
             "evaluation_pair_id",
             "evaluation_dimension",
@@ -985,29 +1296,55 @@ def _blind_review(root, plan, outcomes):
     )
 
 
-def _write_routes(output, *, unexpected_scale=False):
+def _record_application_fixture(output):
+    from httpx import Request, Response
+
+    from scenesmith.scene_expert.routing_dispatch import _begin, _respond
+
+    start = json.loads((output / "policy_run_receipt.json").read_bytes())
+    for role, event in (
+        ("designer", "request_initial_design"),
+        ("critic", "request_critique"),
+    ):
+        request = Request(
+            "POST", "http://example.invalid/v1/chat/completions", json={"event": event}
+        )
+        _begin(
+            output,
+            start,
+            request,
+            {
+                "case_id": "370",
+                "decision_id": "decision-" + role,
+                "stage": "furniture",
+                "role": role,
+                "event": event,
+            },
+        )
+        _respond(output, Response(200, request=request))
+
+
+def _write_routes(output, *, unexpected_scale=False, erase_witnesses=False):
     terminal = json.loads((output / "policy_exit.json").read_bytes())
     identity = {
         key: terminal[key] for key in ("plan_sha256", "arm", "job_uid", "worker_uid")
     }
     adapter = terminal["arm"] == "adapter"
+    app = [
+        json.loads(path.read_bytes())
+        for path in sorted(
+            (output / "application_dispatch/370").glob("*.dispatch.json")
+        )
+    ]
     original = [
         {
-            "request_id": "req-1",
-            "stage": "furniture",
-            "role": "designer",
-            "event": "request_initial_design",
-            "request_sha256": "1" * 64,
-            "adapter_scale": int(adapter),
-        },
-        {
-            "request_id": "req-2",
-            "stage": "furniture",
-            "role": "critic",
-            "event": "request_critique",
-            "request_sha256": "2" * 64,
-            "adapter_scale": int(unexpected_scale),
-        },
+            **row,
+            "adapter_scale": int(
+                adapter if row["role"] == "designer" else unexpected_scale
+            ),
+        }
+        for row in app
+        if not erase_witnesses
     ]
     model = _save_json(
         output / "model_load.json",
@@ -1029,24 +1366,31 @@ def _write_routes(output, *, unexpected_scale=False):
         },
     )
     forwarded = [
-        {**row, "sent": True, "forwarded_wire_sha256": row["request_sha256"]}
+        {
+            **row,
+            "sent": True,
+            "forwarded_wire_sha256": row["request_sha256"],
+            "received_request_sha256": row["request_sha256"],
+        }
         for row in original
     ]
     transport = _save_json(
         output / "forwarded.json",
         {
-            "schema_version": "sceneexpert.native_forwarded_inventory.v1",
+            "schema_version": "sceneexpert.native_forwarded_inventory.v2",
             **identity,
             "case_id": "370",
             "complete": True,
             "forwarded_count": len(forwarded),
             "forwarded": forwarded,
+            "received": forwarded,
+            "terminal_phase": "pre_dispatch_failure" if not app else "native_execution",
         },
     )
     return _save_json(
         output / "model_routing_review.json",
         {
-            "schema_version": "sceneexpert.routing_review.v2",
+            "schema_version": "sceneexpert.routing_review.v3",
             **identity,
             "run_metrics_sha256": terminal["run_metrics_sha256"],
             "model_load_receipt": _ref(output, model),
@@ -1107,6 +1451,16 @@ def test_shared_route_and_blind_review_gate_at_promotion_cli(
         json.loads(report.read_bytes())["summary"]["verified_adapter_initial_requests"]
         == 1
     )
+    capsys.readouterr()
+    base = tmp_path / "outputs/critic_probe/synthetic_base"
+    _write_routes(base, erase_witnesses=True)
+    assert policy_pair.main([*inspect, "--blinded-review", str(review)]) == 3
+    erased = json.loads(capsys.readouterr().out)
+    assert erased["application_dispatch"]["base"]["370"]["model_responses"] == 2
+    assert erased["application_dispatch"]["base"]["370"]["forwarded"] == 0
+    assert evaluate(cli) == 3
+    assert json.loads(report.read_bytes())["promotable"] is False
+    _write_routes(base)
 
     adapter = tmp_path / "outputs/critic_probe/synthetic_adapter"
     for missing in (
@@ -1160,6 +1514,228 @@ def test_missing_native_arm_preserves_each_assigned_outcome(
         == primary["by_arm"]["exact"]["unknown"]
         == 1
     )
+
+
+def test_batch_accounting_keeps_four_families_and_rejects_reused_worker(
+    tmp_path, monkeypatch
+):
+    from scenesmith.scene_expert.policy_batch import inspect_policy_batch
+
+    cases = [
+        {"id": str(i), "family": f"family-{i}", "raw_row_sha256": str(i) * 64}
+        for i in range(1, 5)
+    ]
+    cohort = _ref(
+        tmp_path,
+        _save_json(tmp_path / "cohort.json", {"phase": "development", "cases": cases}),
+    )
+    assignments = []
+    controls = [(True, True), (False, True), (True, False), (None, True)]
+    for case in cases:
+        case_id = case["id"]
+        plan = {
+            "pair_id": case_id,
+            "cases": [case],
+            "cohort_manifest": cohort,
+            "contrast": "Bprime-C",
+        }
+        assignments.append(
+            {
+                "family": case["family"],
+                "plan": _ref(
+                    tmp_path, _save_json(tmp_path / f"p-{case_id}.json", plan)
+                ),
+                "blinded_review": _ref(
+                    tmp_path, _save_json(tmp_path / f"b-{case_id}.json", {})
+                ),
+                "allocations": {
+                    arm: {
+                        "job_uid": f"j-{case_id}-{arm}",
+                        "worker_uid": f"w-{case_id}-{arm}",
+                    }
+                    for arm in ("greedy", "exact")
+                },
+            }
+        )
+    batch = _save_json(
+        tmp_path / "batch.json",
+        {
+            "schema_version": "sceneexpert.policy_pair_batch.v1",
+            "contrast": "Bprime-C",
+            "cohort_manifest": cohort,
+            "pairs": assignments,
+        },
+    )
+    monkeypatch.setattr(
+        policy_pair, "_pair_arms", lambda _: ("fixture", "greedy", "exact")
+    )
+    reuse = False
+
+    def inspect(root, plan, review):
+        case_id = json.loads(plan.read_bytes())["pair_id"]
+        index = int(case_id) - 1
+        allocations = {
+            arm: dict(receipt)
+            for arm, receipt in assignments[index]["allocations"].items()
+        }
+        if reuse and index == 1:
+            allocations["greedy"] = assignments[0]["allocations"]["greedy"]
+        left, right = controls[index]
+        if left is None:
+            allocations.pop("greedy")
+        return SimpleNamespace(
+            report={
+                "native_arm_receipts": allocations,
+                "reviewed_primary": {
+                    "case_outcomes": {
+                        case_id: {
+                            "greedy": {"passed": left},
+                            "exact": {"passed": right},
+                        }
+                    },
+                    "conflicts": [],
+                    "inference_ready": left is not None,
+                },
+            }
+        )
+
+    monkeypatch.setattr(policy_pair, "inspect_policy_pair", inspect)
+    report = inspect_policy_batch(tmp_path, batch)
+    assert (
+        report["assigned_families"],
+        report["both_pass"],
+        report["rescues"],
+        report["regressions"],
+        report["unknown_pairs"],
+    ) == (4, 1, 1, 1, 1)
+    assert report["exact_mcnemar_two_sided_p"] is None
+    reuse = True
+    with pytest.raises(ValueError, match="reused or mismatched"):
+        inspect_policy_batch(tmp_path, batch)
+
+
+def test_development_batch_distinguishes_independent_empty_observations_from_aliases(
+    tmp_path, monkeypatch
+):
+    from scenesmith.scene_expert import decision_batch
+
+    cases = [
+        {
+            "id": str(i),
+            "family": f"family-{i}",
+            "raw_row_sha256": str(i) * 64,
+            "exposures": [],
+        }
+        for i in range(1, 5)
+    ]
+    cohort = _save_json(
+        tmp_path / "cohort.json", {"phase": "development", "cases": cases}
+    )
+    plan = _save_json(
+        tmp_path / "cohort-plan.json",
+        {
+            "dataset_namespace": "sceneeval500",
+            "cases": cases,
+            "cohort_manifest": _ref(tmp_path, cohort),
+        },
+    )
+    monkeypatch.setattr(
+        policy_pair,
+        "_assigned_cases",
+        lambda *args: (
+            cohort,
+            {
+                case["id"]: policy_pair.AssignedCase(
+                    int(case["id"]), f"Distinct prompt {case['id']}"
+                )
+                for case in cases
+            },
+        ),
+    )
+    rows = []
+    empty = _ref(tmp_path, _save_json(tmp_path / "observation.json", {}))
+    for case in cases:
+        identifier = case["id"]
+        checkpoint = _ref(
+            tmp_path,
+            _save_json(
+                tmp_path / f"checkpoint-{identifier}.json", {"scene": identifier}
+            ),
+        )
+        frozen = {
+            key: empty
+            for key in (
+                "task_spec",
+                "observation",
+                "relation_context",
+                "recall",
+                "source_authorization",
+            )
+        }
+        frozen.update(
+            memory_sha256={},
+            budget={},
+            random_seed=42,
+            random_draws=4,
+            match_tolerance_chars=32,
+        )
+        original = {
+            "schema_version": "sceneexpert.decision_time_inputs.v1",
+            "namespace": "sceneeval500",
+            "split": "development",
+            "case_id": identifier,
+            "raw_row_sha256": case["raw_row_sha256"],
+            "family": case["family"],
+            "stage": "furniture",
+            "prompt": f"Distinct prompt {identifier}",
+            "checkpoint_sha256": checkpoint["sha256"],
+            "run_uid": f"run-{identifier}",
+            "decision_id": f"decision-{identifier}",
+            "inputs": {
+                key: empty["sha256"]
+                for key in ("task_spec", "observation", "relation_context", "recall")
+            },
+        }
+        rows.append(
+            {
+                "case_id": identifier,
+                "checkpoint": checkpoint,
+                "replay": _ref(
+                    tmp_path,
+                    _save_json(tmp_path / f"decision-{identifier}.json", frozen),
+                ),
+                "decision_original": _ref(
+                    tmp_path,
+                    _save_json(tmp_path / f"native-{identifier}.json", original),
+                ),
+            }
+        )
+    monkeypatch.setattr(
+        decision_batch,
+        "replay_decision",
+        lambda root, path, **kwargs: {
+            "manifest_sha256": _ref(root, path)["sha256"],
+            "arms": {
+                arm: {"records": [], "objective": 0, "covered": []}
+                for arm in ("priority", "coverage_exact", "coverage_greedy")
+            },
+            "coverage": {"pool_exceeds_bound": False},
+        },
+    )
+    batch = {
+        "schema_version": "sceneexpert.development_decision_batch.v1",
+        "cohort_plan": _ref(tmp_path, plan),
+        "targets": rows,
+    }
+    manifest = _save_json(tmp_path / "dev.json", batch)
+    report = decision_batch.replay_development_batch(tmp_path, manifest)
+    assert (
+        len(report["cases"]) == 4
+        and not report["comparisons"]["C>B"]["opportunity_gate_met"]
+    )
+    rows[1]["decision_original"] = rows[0]["decision_original"]
+    with pytest.raises(ValueError, match="conflicts with assigned target"):
+        decision_batch.replay_development_batch(tmp_path, _save_json(manifest, batch))
 
 
 def test_wire_audit_counts_an_adapter_call_outside_furniture_initial() -> None:

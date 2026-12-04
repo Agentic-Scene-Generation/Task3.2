@@ -57,6 +57,7 @@ def _metrics(model: str, score: float) -> dict:
                 "memory_snapshot_unchanged": True,
                 "model_routing": {
                     "wire_inventory_complete": True,
+                    "application_inventory_complete": True,
                     "wire_index_sha256": "b" * 64,
                     "base_model_sha256": "c" * 64,
                     "adapter_sha256": "d" * 64 if model == "adapter" else None,

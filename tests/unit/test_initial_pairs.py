@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -18,8 +19,8 @@ from scenesmith.scene_expert.slow_memory.paired import (
     reserve_group,
     tree_hashes,
     validate_pair_inputs,
-    write_json,
     validate_tool_execution,
+    write_json,
 )
 from scenesmith.scene_expert.slow_memory.paired_runtime import shadow_environment
 from scenesmith.scene_expert.slow_memory.paired_scoring import (
@@ -29,8 +30,8 @@ from scenesmith.scene_expert.slow_memory.paired_scoring import (
 from scenesmith.scene_expert.slow_memory.paired_wire import client_options
 from scenesmith.scene_expert.slow_memory.schemas import (
     PreferenceEvidence,
-    TrajectoryRecord,
     TrajectoryOutcome,
+    TrajectoryRecord,
 )
 
 
@@ -174,6 +175,119 @@ def test_independent_candidate_pair_exports_without_changing_canonical(
     assert result["candidate_verdict_counts"] == {"accepted": 1, "rejected": 1}
     assert result["canonical_candidate"] == "A"
     assert (group / "A/raw_state.json").read_bytes() == original
+
+
+def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path):
+    from scenesmith.scene_expert.slow_memory.dpo import (
+        export_dpo_dataset,
+        validate_dataset_dir,
+    )
+    from scenesmith.scenebenchmark_critic.intent_contract import (
+        apply_contract_execution_states,
+    )
+
+    group = _group(tmp_path / "originals")
+    constraint = {
+        "constraint_id": "count",
+        "source": "explicit_prompt",
+        "stage": "furniture",
+        "relation": "required_count",
+        "subjects": {"category": "bed", "count": 2, "quantifier": "exactly"},
+    }
+    for name, count in (("A", 2), ("B", 1)):
+        directory = group / name
+        report = read_json(directory / "report.json")
+        report["stage"] = report["case_pack"]["stage"] = "furniture"
+        report["case_pack"]["intent_contract"] = {"constraints": [constraint]}
+        report["results"] = [
+            {
+                "check_id": "count-check",
+                "scoring_tier": "core",
+                "label": "pass" if count == 2 else "fail",
+                "evidence": {"intent_constraint": constraint},
+                "diagnostics": {
+                    "required_count": 2,
+                    "observed_count": count,
+                    "observed_ids": [f"bed-{i}" for i in range(count)],
+                },
+            }
+        ]
+        apply_contract_execution_states(report["case_pack"], report["results"])
+        write_json(directory / "report.json", report)
+        proof = read_json(directory / "evaluation_proof.json")
+        write_json(
+            directory / "evaluation_proof.json",
+            {**proof, "report_sha256": digest(report)},
+        )
+        trajectory = directory / "slow_memory/trajectories.jsonl"
+        original = TrajectoryRecord.model_validate_json(trajectory.read_bytes())
+        original.completion_messages = [
+            {
+                "role": "assistant",
+                "content": name,
+                "tool_calls": [
+                    {
+                        "id": name,
+                        "type": "function",
+                        "function": {
+                            "name": "move_furniture",
+                            "arguments": '{"fixture":"' + name + '"}',
+                        },
+                    }
+                ],
+            }
+        ]
+        trajectory.write_bytes((original.model_dump_json() + "\n").encode())
+        receipt = read_json(directory / "result.json")
+        write_json(
+            directory / "result.json",
+            {
+                **receipt,
+                "trajectory_sha256": hashlib.sha256(
+                    trajectory.read_bytes()
+                ).hexdigest(),
+            },
+        )
+
+    output = tmp_path / "signed"
+    options = dict(
+        trajectory_sources=list(group.glob("*/slow_memory/trajectories.jsonl")),
+        preference_policy="native_pareto_v1",
+        completion_view="first_turn",
+        split_assignments={"bedroom": "train"},
+    )
+    manifest = export_dpo_dataset(**options, output_dir=output)
+    validation = validate_dataset_dir(output)
+    assert validation["valid"], (
+        validation,
+        manifest,
+        (output / "rejected_pair_diagnostics.jsonl").read_text(),
+    )
+    assert validation["split_counts"]["train"] == 1
+    training = output / "train.jsonl"
+    row = read_json(training)
+    (
+        row["provenance"]["native_originals"]["chosen"],
+        row["provenance"]["native_originals"]["rejected"],
+    ) = (
+        row["provenance"]["native_originals"]["rejected"],
+        row["provenance"]["native_originals"]["chosen"],
+    )
+    # Maintain a single JSONL row for the copied/tampered dataset.
+    training.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert not validate_dataset_dir(output)["valid"]
+
+    path = group / "B/report.json"
+    report = read_json(path)
+    report["case_pack"]["intent_contract"]["execution"][0]["state"] = "passed"
+    write_json(path, report)
+    rejected = tmp_path / "abstained"
+    export_dpo_dataset(**options, output_dir=rejected)
+    assert validate_dataset_dir(rejected)["split_counts"]["train"] == 0
+    assert (
+        "pareto_native_execution_conflicts"
+        in (rejected / "rejected_pair_diagnostics.jsonl").read_text()
+    )
 
 
 @pytest.mark.parametrize("broken", [False, True])

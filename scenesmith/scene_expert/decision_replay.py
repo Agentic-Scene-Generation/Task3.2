@@ -6,15 +6,18 @@ import hashlib
 import json
 import random
 from collections import Counter
+from dataclasses import asdict, replace
 from itertools import combinations
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.contracts import selection_from_record
 from scenesmith.scene_expert.memory.coverage import (
     CoverCandidate,
+    choose_cover,
+    coverage_certificates,
     decision_obligations,
     feasible_cover,
-    record_coverage,
+    legacy_record_coverage,
 )
 from scenesmith.scene_expert.memory.selection_policy import (
     BudgetedMemoryRetriever,
@@ -22,8 +25,8 @@ from scenesmith.scene_expert.memory.selection_policy import (
 )
 from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.memory.store import FastMemoryStore
-from scenesmith.scene_expert.model_routing import is_sha256
 from scenesmith.scene_expert.native_completion import artifact_sha256
+from scenesmith.scene_expert.replay_provenance import TrainSources, bound_json, inside
 from scenesmith.scene_expert.schemas import (
     MemoryPack,
     SceneTaskSpec,
@@ -31,27 +34,26 @@ from scenesmith.scene_expert.schemas import (
 )
 
 
-def replay_decision(root: Path, manifest: Path) -> dict:
+def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -> dict:
     """Reconstruct the decision matrix and evaluate five policies without requests."""
     data = manifest.read_bytes()
     control = json.loads(data)
-    if control.get("schema_version") != "sceneexpert.frozen_decision_replay.v1":
+    version = control.get("schema_version")
+    if version not in {
+        "sceneexpert.frozen_decision_replay.v1",
+        "sceneexpert.frozen_decision_replay.v2",
+    }:
         raise ValueError("unsupported decision replay manifest")
-
-    def inside(path: str) -> Path:
-        resolved = (root / path).resolve()
-        if resolved == root or not resolved.is_relative_to(root):
-            raise ValueError("decision replay inputs must stay within the project")
-        return resolved
+    if target is not None and (
+        version != "sceneexpert.frozen_decision_replay.v2"
+        or control.get("target") != target
+    ):
+        raise ValueError("decision replay target does not match the frozen assignment")
 
     def load_input(key: str):
-        ref = control[key]
-        content = inside(ref["path"]).read_bytes()
-        if hashlib.sha256(content).hexdigest() != ref["sha256"]:
-            raise ValueError(f"frozen decision input changed: {key}")
-        return json.loads(content)
+        return bound_json(root, control[key], key)
 
-    bank = inside(control["memory_dir"])
+    bank = inside(root, control["memory_dir"])
     names = {
         "manifest.json",
         "events.jsonl",
@@ -91,36 +93,13 @@ def replay_decision(root: Path, manifest: Path) -> dict:
     records = exact._record_index()
     authorization = load_input("source_authorization")
     family = control["review_family"]
-    if (
-        authorization.get("schema_version") != "sceneexpert.replay_train_sources.v1"
-        or not isinstance(authorization.get("reviewer"), str)
-        or not authorization["reviewer"].strip()
-        or not isinstance(family, str)
-        or not family.strip()
-    ):
+    if target is not None and (family != target["family"] or stage != target["stage"]):
+        raise ValueError("decision replay family or stage differs from frozen target")
+    provenance = TrainSources(root, authorization, family, target)
+    if target is not None and not provenance.modern:
         raise ValueError(
-            "source authorization must identify approved training provenance"
+            "development batch requires joint, source-backed TRAIN authorization"
         )
-    approved = set()
-    for row in authorization["sources"]:
-        if (
-            row.get("split") != "train"
-            or row.get("family") == family
-            or not all(
-                isinstance(row.get(key), str) and row[key].strip()
-                for key in ("family", "namespace", "task_id", "run_id")
-            )
-            or not is_sha256(row.get("raw_row_sha256"))
-        ):
-            raise ValueError(
-                "frozen memory crosses the training or review family boundary"
-            )
-        identity = row["task_id"], row["run_id"]
-        if identity in approved:
-            raise ValueError(
-                "source authorization contains duplicate task and run identities"
-            )
-        approved.add(identity)
     recall_keys = {
         (kind, identifier)
         for kind, ids in (
@@ -130,6 +109,7 @@ def replay_decision(root: Path, manifest: Path) -> dict:
         )
         for identifier in ids
     }
+    sources = {}
     for key in sorted(recall_keys):
         record = records.get(key)
         if record is None:
@@ -141,53 +121,58 @@ def replay_decision(root: Path, manifest: Path) -> dict:
             bank_id=store.bank_id,
             bank_revision=store.revision,
         )
-        if (
-            not selected.source_task_ids
-            or not selected.source_run_ids
-            or any(
-                not any(
-                    (task_id, run_id) in approved for run_id in selected.source_run_ids
-                )
-                for task_id in selected.source_task_ids
-            )
-            or any(
-                not any(
-                    (task_id, run_id) in approved
-                    for task_id in selected.source_task_ids
-                )
-                for run_id in selected.source_run_ids
-            )
-        ):
-            raise ValueError(f"recall record has unapproved provenance: {key}")
+        sources[key] = provenance.check_record(key, record, selected)
 
     obligations, omissions = decision_obligations(task, context, state)
+    certificates = {}
+    legacy_coverage = {}
+    for key in sorted(recall_keys):
+        source = sources[key]
+        certificates[key] = []
+        legacy_coverage[key] = legacy_record_coverage(records[key], obligations)
+        for cert in coverage_certificates(records[key], obligations):
+            witness = source["witnesses"].get(
+                (cert.episode_id, cert.native_check_sha256)
+            )
+            if provenance.modern and witness is None:
+                raise ValueError(
+                    f"coverage certificate lacks an approved TRAIN witness: {key}"
+                )
+            certificates[key].append({**asdict(cert), "source": witness})
 
     def summarize(rows) -> dict:
         items = []
         covered = set()
+        legacy = set()
         for row in rows:
             key = (row.memory_type, row.memory_id)
-            matches = record_coverage(records[key], obligations)
+            matches = {cert["obligation_id"] for cert in certificates[key]}
             covered.update(matches)
+            legacy.update(legacy_coverage[key])
             items.append(
                 {
                     "key": list(key),
                     "content_hash": row.content_hash,
-                    "sources": {
-                        "task_ids": row.source_task_ids,
-                        "run_ids": row.source_run_ids,
-                    },
+                    "sources": sources[key]["sources"],
                     "prepared_hint": row.injected_text,
                     "prepared_placement": row.placement_text,
                     "prepared_sha256": state_hash(
                         [row.injected_text, row.placement_text]
                     ),
                     "covers": sorted(matches),
+                    "certificates": certificates[key],
+                    "legacy_covers": sorted(legacy_coverage[key]),
                     "source_relations": row.spatial_relations,
                     "source_placement_experience": row.placement_experience,
                 }
             )
-        return {"objective": len(covered), "covered": sorted(covered), "records": items}
+        return {
+            "objective": len(covered),
+            "covered": sorted(covered),
+            "records": items,
+            "legacy_objective_for_same_selection": len(legacy),
+            "legacy_covered": sorted(legacy),
+        }
 
     outputs = {}
     for mode in ("priority", "coverage_greedy", "coverage_exact"):
@@ -246,6 +231,21 @@ def replay_decision(root: Path, manifest: Path) -> dict:
                 for item in pick
             ]
 
+        legacy_pool = [replace(item, covers=legacy_coverage[item.key]) for item in pool]
+        for mode in ("coverage_greedy", "coverage_exact"):
+            picks, objective = choose_cover(
+                legacy_pool,
+                audit["weights"],
+                mode=mode,
+                limits=limits,
+                max_records=policy.max_total_records,
+                max_chars=policy.max_total_chars,
+            )
+            arms[mode]["legacy_selection"] = {
+                "selected": [list(item.key) for item in picks],
+                "objective": objective,
+            }
+
         fixed = ()
         for item in pool:
             if feasible((*fixed, item)):
@@ -277,10 +277,11 @@ def replay_decision(root: Path, manifest: Path) -> dict:
             "reason": "recall_pool_exceeds_bound"
         }
     return {
-        "schema_version": "sceneexpert.decision_replay_report.v1",
+        "schema_version": "sceneexpert.decision_replay_report.v2",
         "manifest_sha256": hashlib.sha256(data).hexdigest(),
         "memory_snapshot": store.snapshot_identity(),
         "review_family": family,
+        "target": target,
         "source_authorization_sha256": control["source_authorization"]["sha256"],
         "obligation_count": len(obligations) + len(omissions),
         "coverage": audit,

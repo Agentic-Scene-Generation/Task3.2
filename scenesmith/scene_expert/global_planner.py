@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import time
-
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +26,11 @@ from scenesmith.agent_utils.thinking import (
 from scenesmith.scene_expert.context_bundle import build_llm_call_debug_record
 from scenesmith.scene_expert.memory.adaptation import effective_relation_grade
 from scenesmith.scene_expert.retrieval_capabilities import NativeAssetCapabilities
+from scenesmith.scene_expert.routing_dispatch import (
+    structured_decision,
+    structured_dispatch_identity,
+    sync_dispatch_options,
+)
 from scenesmith.scene_expert.schemas import (
     HarnessContext,
     MemoryPack,
@@ -1020,12 +1024,14 @@ class GlobalPlanner:
         max_tokens: int = 2048,
         temperature: float = 0.2,
         llm_client: Any | None = None,
+        dispatch_path: Path | None = None,
         native_retrieval_capabilities: dict[str, NativeAssetCapabilities] | None = None,
     ) -> None:
         self._model = model
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._structured_llm = llm_client
+        self._dispatch_path = dispatch_path
         self._native_retrieval_capabilities = native_retrieval_capabilities or {}
         self._client = None
         if self._structured_llm is None:
@@ -1035,6 +1041,7 @@ class GlobalPlanner:
                 base_url=api_base_url
                 or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
                 api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),
+                **sync_dispatch_options(),
             )
         self.last_trace: dict = {}
 
@@ -1173,6 +1180,7 @@ class GlobalPlanner:
         attempts: list[dict] = []
         previous_output = ""
         validation_error = ""
+        decision = structured_dispatch_identity(getattr(self, "_dispatch_path", None), stage=stage, role="global_planner", event="generate_stage_brief")
         for attempt in range(2):
             messages = [
                 {
@@ -1200,25 +1208,26 @@ class GlobalPlanner:
             response = None
             response_elapsed_sec: float | None = None
             try:
-                response = self._client.chat.completions.create(
-                    model=self._model,
-                    messages=messages,
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    response_format={
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "stage_brief",
-                            "strict": True,
-                            "schema": make_openai_strict_json_schema(
-                                StageBrief.model_json_schema()
-                            ),
+                with structured_decision(decision):
+                    response = self._client.chat.completions.create(
+                        model=self._model,
+                        messages=messages,
+                        temperature=self._temperature,
+                        max_tokens=self._max_tokens,
+                        response_format={
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "stage_brief",
+                                "strict": True,
+                                "schema": make_openai_strict_json_schema(
+                                    StageBrief.model_json_schema()
+                                ),
+                            },
                         },
-                    },
-                    extra_body=openrouter_extra_body(
-                        chat_template_kwargs_from_effort("none", model=self._model)
-                    ),
-                )
+                        extra_body=openrouter_extra_body(
+                            chat_template_kwargs_from_effort("none", model=self._model)
+                        ),
+                    )
                 response_elapsed_sec = round(time.perf_counter() - started_at, 6)
                 message = response.choices[0].message
                 raw = message.content

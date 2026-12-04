@@ -1,0 +1,175 @@
+"""Application request receipts for experimental C/D routing verification."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+CAPTURE_SCHEMA = "sceneexpert.app_dispatch.v1"
+_SCOPE: ContextVar[dict[str, str] | None] = ContextVar(
+    "routing_dispatch_scope", default=None
+)
+
+
+def frozen_dispatch_capture(assigned: dict) -> dict:
+    return {
+        "schema_version": CAPTURE_SCHEMA,
+        "cases_by_scene": {
+            case.scene_id: case_id for case_id, case in assigned.items()
+        },
+    }
+
+
+def _capture() -> tuple[Path, dict] | None:
+    value = os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT")
+    if not value:
+        return None
+    root = Path(value).resolve()
+    launch = json.loads((root / "policy_run_receipt.json").read_bytes())
+    if (launch.get("dispatch_capture") or {}).get("schema_version") != CAPTURE_SCHEMA:
+        raise ValueError("experimental request capture lacks a frozen launch")
+    return root, launch
+
+
+def _decision(launch: dict, path: Path, stage: str, role: str, event: str) -> dict:
+    scenes = launch["dispatch_capture"]["cases_by_scene"]
+    scene = next(
+        (part for part in reversed(path.resolve().parts) if part in scenes), None
+    )
+    if scene is None or any(
+        not re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in (stage, role, event)
+    ):
+        raise ValueError(
+            "model dispatch is missing its assigned scene, stage, role, or event"
+        )
+    return {
+        "case_id": scenes[scene],
+        "decision_id": uuid.uuid4().hex,
+        "stage": stage,
+        "role": role,
+        "event": event,
+    }
+
+
+def _write(root: Path, case_id: str, request_id: str, suffix: str, row: dict) -> None:
+    directory = root / "application_dispatch" / case_id
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"{request_id}.{suffix}.json").open(
+        "x", encoding="utf-8"
+    ) as file:
+        json.dump(row, file, sort_keys=True)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None:
+    if not request.url.path.endswith(("/chat/completions", "/responses")):
+        return
+    if context is None:
+        raise ValueError("model dispatch occurred outside an assigned decision")
+    request_id = uuid.uuid4().hex
+    row = {
+        "schema_version": CAPTURE_SCHEMA,
+        **{key: launch[key] for key in ("plan_sha256", "arm", "job_uid", "worker_uid")},
+        **context,
+        "request_id": request_id,
+        "request_sha256": hashlib.sha256(request.content).hexdigest(),
+    }
+    _write(root, row["case_id"], request_id, "dispatch", row)
+    # Correlation identifiers only. Never copy authorization headers or bodies.
+    for key in (*context, "request_id"):
+        request.headers[f"X-SceneExpert-{key.replace('_', '-')}"] = row[key]
+    request.extensions[CAPTURE_SCHEMA] = (row["case_id"], request_id)
+
+
+def _respond(root: Path, response: Any) -> None:
+    receipt = response.request.extensions.get(CAPTURE_SCHEMA)
+    if receipt is not None:
+        case_id, request_id = receipt
+        _write(
+            root,
+            case_id,
+            request_id,
+            "response",
+            {
+                "case_id": case_id,
+                "request_id": request_id,
+                "http_status": response.status_code,
+            },
+        )
+
+
+def async_dispatch_hooks(path: Path, *, stage: str, role: str, event: str) -> dict:
+    """Assign one model session decision, logging each real HTTP attempt."""
+    capture = _capture()
+    if capture is None:
+        return {}
+    root, launch = capture
+    context = _decision(launch, path, stage, role, event)
+
+    async def request(value: Any) -> None:
+        _begin(root, launch, value, context)
+
+    async def response(value: Any) -> None:
+        _respond(root, value)
+
+    return {"request": [request], "response": [response]}
+
+
+def sync_dispatch_options() -> dict:
+    """Observe direct structured requests in their task-local role context."""
+    capture = _capture()
+    if capture is None:
+        return {}
+    from openai import DefaultHttpxClient
+
+    root, launch = capture
+    return {
+        "http_client": DefaultHttpxClient(
+            event_hooks={
+                "request": [lambda req: _begin(root, launch, req, _SCOPE.get())],
+                "response": [lambda res: _respond(root, res)],
+            }
+        )
+    }
+
+
+def structured_dispatch_identity(
+    path: Path | None, *, stage: str, role: str, event: str
+) -> dict | None:
+    capture = _capture()
+    if capture is None:
+        return None
+    if path is None:
+        raise ValueError("structured model dispatch lacks a scene audit path")
+    return _decision(capture[1], path, stage or "scene", role, event)
+
+
+@contextmanager
+def structured_decision(identity: dict | None):
+    token = _SCOPE.set(identity)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+def capture_files(output: Path, case_id: str, scene: Path) -> dict[str, str]:
+    """Seal actual application files at native arm termination."""
+    paths = list((output / "application_dispatch" / case_id).glob("*.json"))
+    paths.extend((scene / "scene_expert/audit/llm_payloads").glob("*.json"))
+    digests = {}
+    for path in sorted(set(paths)):
+        if not path.resolve().is_relative_to(output):
+            raise ValueError("application evidence resolves outside its arm")
+        digests[path.relative_to(output).as_posix()] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    return digests

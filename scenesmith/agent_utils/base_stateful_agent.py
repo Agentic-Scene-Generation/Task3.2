@@ -2215,7 +2215,7 @@ class BaseStatefulAgent(ABC):
                         input=input_value,
                         session=self.planner_session,
                         max_turns=max_turns,
-                        run_config=self._create_run_config(),
+                        run_config=self._create_run_config(role="planner", event=event),
                     )
             except Exception as exc:
                 self._record_module_timing(
@@ -2436,7 +2436,7 @@ class BaseStatefulAgent(ABC):
             db_path=self._session_db_path_for(session),
         )
 
-    def _create_run_config(self) -> RunConfig:
+    def _create_run_config(self, *, role: str = "", event: str = "") -> RunConfig:
         """Create RunConfig with intra-turn image filter if enabled.
 
         The filter strips images from older observe_scene outputs within a turn,
@@ -2451,11 +2451,16 @@ class BaseStatefulAgent(ABC):
         # instead of being routed through MultiProvider's prefix registry.
         # use_responses=False forces /chat/completions instead of /responses,
         # because vLLM's --tool-call-parser hermes only works on /chat/completions.
+        from scenesmith.scene_expert.routing_dispatch import async_dispatch_hooks
+
+        routing = async_dispatch_hooks(
+            self.logger.output_dir, stage=self.agent_type.value, role=role, event=event,
+        ) if os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT") else {}
         openai_client = ReasoningPersistenceAsyncOpenAIClient(
             base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
             api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
             max_retries=self._provider_max_retries(),
-            **client_options(),
+            **client_options(dispatch_hooks=routing),
         )
         provider = OpenAIProvider(
             openai_client=openai_client,
@@ -3765,7 +3770,7 @@ class BaseStatefulAgent(ABC):
         )
         if context_block:
             critique_instruction += "\n\n" + context_block
-        run_config = self._create_run_config()
+        run_config = self._create_run_config(role="critic", event="request_critique")
 
         # Build three critic variants that differ only in model_settings.
         # Steps 1 and 2 use tool_use_behavior="stop_on_first_tool" so the runner
@@ -4126,7 +4131,7 @@ class BaseStatefulAgent(ABC):
                     input=full_instruction,
                     session=self.designer_session,
                     max_turns=self.cfg.agents.designer_agent.max_turns,
-                    run_config=self._create_run_config(),
+                    run_config=self._create_run_config(role="designer", event="request_design_change"),
                 )
         except Exception as exc:
             self._record_llm_call_debug(
@@ -4285,7 +4290,7 @@ class BaseStatefulAgent(ABC):
                         input=input_message,
                         session=self.designer_session,
                         max_turns=self.cfg.agents.designer_agent.max_turns,
-                        run_config=self._create_run_config(),
+                        run_config=self._create_run_config(role="designer", event="request_initial_design"),
                     )
         except Exception as exc:
             self._record_llm_call_debug(

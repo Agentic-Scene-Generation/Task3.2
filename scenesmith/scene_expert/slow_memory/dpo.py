@@ -19,9 +19,10 @@ from scenesmith.scene_expert.slow_memory.independence import (
     Identity,
     connected_indices,
 )
-from scenesmith.scene_expert.slow_memory.pareto import (
-    PARETO_POLICY,
-    native_pareto_reason,
+from scenesmith.scene_expert.slow_memory.pareto import PARETO_POLICY
+from scenesmith.scene_expert.slow_memory.pareto_evidence import (
+    NativeOriginals,
+    verified_native_order,
 )
 from scenesmith.scene_expert.slow_memory.schemas import (
     DPOPreferencePair,
@@ -103,6 +104,8 @@ def _append_diagnostic(
 
 def load_trajectories(
     paths: Iterable[Path],
+    *,
+    locations: dict[str, Path] | None = None,
 ) -> tuple[list[TrajectoryRecord], list[dict[str, Any]]]:
     """Load and deduplicate both legacy and v2 trajectory rows."""
 
@@ -166,6 +169,8 @@ def load_trajectories(
                 if previous_hash is not None:
                     if previous_hash != payload_hash:
                         trajectories.pop(record.trajectory_id, None)
+                        if locations is not None:
+                            locations.pop(record.trajectory_id, None)
                         _append_diagnostic(
                             diagnostics,
                             reason="trajectory_id_collision",
@@ -186,6 +191,8 @@ def load_trajectories(
                     update={"image_refs": resolved_refs}, deep=True
                 )
                 trajectories[record.trajectory_id] = record
+                if locations is not None:
+                    locations[record.trajectory_id] = path
     return list(trajectories.values()), diagnostics
 
 
@@ -197,6 +204,20 @@ def _completion_messages(record: TrajectoryRecord) -> list[dict[str, Any]]:
     return record.completion_messages or [
         {"role": "assistant", "content": record.response}
     ]
+
+
+def _first_turn(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            break
+        normalized = deepcopy(message)
+        for call in normalized.get("tool_calls") or []:
+            # Transport IDs do not change the sampled policy action.
+            call.pop("id", None)
+            call.pop("call_id", None)
+        result.append(normalized)
+    return result
 
 
 def _image_identity(record: TrajectoryRecord, cache: dict[Path, str]) -> list[str]:
@@ -315,12 +336,80 @@ def _preference_margin(
     }
 
 
+def _pick_native_pair(
+    accepted: list[TrajectoryRecord],
+    rejected: list[TrajectoryRecord],
+    originals: NativeOriginals,
+    locations: dict[str, Path],
+    media_hashes: dict[Path, str],
+    diagnostics: list[dict[str, Any]],
+    minimum_margin: float,
+):
+    from scenesmith.scene_expert.slow_memory.decision_scope import first_turn_has_design
+
+    for chosen in sorted(accepted, key=_candidate_rank, reverse=True):
+        for negative in sorted(rejected, key=_candidate_rank):
+            responses = [_completion_messages(row) for row in (chosen, negative)]
+            mismatch = _context_mismatch(chosen, negative, media_hashes)
+            if (
+                chosen.task_type != "designer_initial"
+                or chosen.stage != "furniture"
+                or chosen.scenario_family_id != negative.scenario_family_id
+                or not all(first_turn_has_design(side) for side in responses)
+            ):
+                reason, detail = (
+                    "pareto_not_verified_furniture_initial_mutation_pair",
+                    "native scope",
+                )
+            elif mismatch is not None:
+                reason, detail = mismatch
+            elif _canonical(_first_turn(responses[0])) == _canonical(
+                _first_turn(responses[1])
+            ):
+                reason, detail = (
+                    "identical_responses",
+                    "same first action under the exact context",
+                )
+            else:
+                left, left_reason = originals.candidate(
+                    locations.get(chosen.trajectory_id), chosen.trajectory_id, chosen
+                )
+                right, right_reason = originals.candidate(
+                    locations.get(negative.trajectory_id),
+                    negative.trajectory_id,
+                    negative,
+                )
+                reason = left_reason or right_reason
+                detail = _canonical({"chosen": left_reason, "rejected": right_reason})
+                if left is not None and right is not None:
+                    reason = verified_native_order(left, right)
+                    detail = "native order retained; pair excluded"
+                    margin, evidence = _preference_margin(
+                        left.record, right.record, min_quality_margin=minimum_margin
+                    )
+                    if not reason and margin is not None:
+                        return left, right
+                    if not reason:
+                        reason, detail = (
+                            str(evidence.get("reason") or "invalid_preference_margin"),
+                            _canonical(evidence),
+                        )
+            _append_diagnostic(
+                diagnostics,
+                reason=reason,
+                detail=detail,
+                trajectories=[chosen, negative],
+            )
+    return None
+
+
 def build_preference_pairs(
     trajectories: Iterable[TrajectoryRecord],
     *,
     min_quality_margin: float = 0.05,
     preference_policy: str = "strict",
     include_task_types: set[str] | frozenset[str] | None = None,
+    source_locations: dict[str, Path] | None = None,
 ) -> tuple[list[DPOPreferencePair], list[dict[str, Any]]]:
     """Build one observed best-vs-worst pair per exact decision context.
 
@@ -401,6 +490,8 @@ def build_preference_pairs(
 
     pairs: list[DPOPreferencePair] = []
     media_hashes: dict[Path, str] = {}
+    originals = NativeOriginals()
+    source_locations = source_locations or {}
     for key, records in groups.items():
         accepted = [
             record for record in records if record.evidence.verdict == "accepted"
@@ -408,70 +499,100 @@ def build_preference_pairs(
         rejected = [
             record for record in records if record.evidence.verdict == "rejected"
         ]
-        relative = (
-            select_relative(records, min_quality_margin)
-            if preference_policy == RELATIVE_POLICY and not (accepted and rejected)
-            else None
-        )
-        if not accepted and relative is None:
+        native_originals = {}
+        if preference_policy == PARETO_POLICY and accepted and rejected:
+            picked = _pick_native_pair(
+                accepted,
+                rejected,
+                originals,
+                source_locations,
+                media_hashes,
+                diagnostics,
+                min_quality_margin,
+            )
+            if picked is None:
+                continue
+            left, right = picked
+            chosen, negative = left.record, right.record
+            preference_basis = "accepted_vs_rejected_outcome"
+            relative = None
+            negative_evidence = None
+            native_originals = {
+                "native_originals": {"chosen": left.receipt, "rejected": right.receipt}
+            }
+        elif preference_policy == PARETO_POLICY:
             _append_diagnostic(
                 diagnostics,
-                reason=(
-                    "no_accepted_candidate"
-                    if len(records) > 1
-                    else "missing_exact_context_counterpart"
-                ),
-                detail="exact context has no authoritative accepted response",
+                reason="no_eligible_preference_contrast",
+                detail="native policy requires both an observed accepted and rejected candidate",
                 trajectories=records,
             )
             continue
-        chosen = relative[0] if relative else max(accepted, key=_candidate_rank)
-        preference_basis = "accepted_vs_rejected_outcome"
-        negative_evidence = None
-        if relative:
-            negative = relative[1]
-            preference_basis = RELATIVE_POLICY
-        elif rejected:
-            negative = min(rejected, key=_candidate_rank)
         else:
-            critic_ranked = [
-                record
-                for record in accepted
-                if record.evidence.kind in {"critic", "critic_and_deterministic"}
-                and record.evidence.quality_score is not None
-            ]
-            if len(critic_ranked) < 2:
+            relative = (
+                select_relative(records, min_quality_margin)
+                if preference_policy == RELATIVE_POLICY and not (accepted and rejected)
+                else None
+            )
+            if not accepted and relative is None:
                 _append_diagnostic(
                     diagnostics,
                     reason=(
-                        "no_eligible_preference_contrast"
+                        "no_accepted_candidate"
                         if len(records) > 1
                         else "missing_exact_context_counterpart"
                     ),
-                    detail=(
-                        "exact context has neither a rejected outcome nor two "
-                        "independently critic-scored observed responses"
-                    ),
+                    detail="exact context has no authoritative accepted response",
                     trajectories=records,
                 )
                 continue
-            chosen = max(critic_ranked, key=_candidate_rank)
-            negative = min(critic_ranked, key=_candidate_rank)
-            preference_basis = "relative_main_critic_ranking"
-            negative_evidence = negative.evidence.model_copy(
-                update={
-                    "verdict": "rejected",
-                    "source": negative.evidence.source + ":relative_preference",
-                    "details": {
-                        **negative.evidence.details,
-                        "observed_runtime_verdict": "accepted",
-                        "preference_derivation": (
-                            "lower hard-first outcome under the exact same context"
+            chosen = relative[0] if relative else max(accepted, key=_candidate_rank)
+            preference_basis = "accepted_vs_rejected_outcome"
+            negative_evidence = None
+            if relative:
+                negative = relative[1]
+                preference_basis = RELATIVE_POLICY
+            elif rejected:
+                negative = min(rejected, key=_candidate_rank)
+            else:
+                critic_ranked = [
+                    record
+                    for record in accepted
+                    if record.evidence.kind in {"critic", "critic_and_deterministic"}
+                    and record.evidence.quality_score is not None
+                ]
+                if len(critic_ranked) < 2:
+                    _append_diagnostic(
+                        diagnostics,
+                        reason=(
+                            "no_eligible_preference_contrast"
+                            if len(records) > 1
+                            else "missing_exact_context_counterpart"
                         ),
+                        detail=(
+                            "exact context has neither a rejected outcome nor two "
+                            "independently critic-scored observed responses"
+                        ),
+                        trajectories=records,
+                    )
+                    continue
+                chosen = max(critic_ranked, key=_candidate_rank)
+                negative = min(critic_ranked, key=_candidate_rank)
+                preference_basis = "relative_main_critic_ranking"
+                negative_evidence = negative.evidence.model_copy(
+                    update={
+                        "verdict": "rejected",
+                        "source": negative.evidence.source + ":relative_preference",
+                        "details": {
+                            **negative.evidence.details,
+                            "observed_runtime_verdict": "accepted",
+                            "preference_derivation": (
+                                "lower hard-first outcome under the exact same context"
+                            ),
+                        },
                     },
-                },
-                deep=True,
-            )
+                    deep=True,
+                )
         mismatch = _context_mismatch(chosen, negative, media_hashes)
         if mismatch is not None:
             _append_diagnostic(
@@ -520,34 +641,6 @@ def build_preference_pairs(
                 trajectories=[chosen, negative],
             )
             continue
-        if preference_policy == PARETO_POLICY:
-            from scenesmith.scene_expert.slow_memory.decision_scope import (
-                first_turn_has_design,
-            )
-
-            snapshot = chosen.spatial_context.get("initial_snapshot_sha256")
-            if (
-                chosen.task_type != "designer_initial"
-                or chosen.stage != "furniture"
-                or negative_evidence is not None
-                or not isinstance(snapshot, str)
-                or len(snapshot) != 64
-                or not all(
-                    first_turn_has_design(side)
-                    for side in (chosen_completion, rejected_completion)
-                )
-            ):
-                reason = "pareto_not_verified_furniture_initial_mutation_pair"
-            else:
-                reason = native_pareto_reason(chosen, negative)
-            if reason:
-                _append_diagnostic(
-                    diagnostics,
-                    reason=reason,
-                    detail="native order retained; pair excluded",
-                    trajectories=[chosen, negative],
-                )
-                continue
         pair_id = "dpo_" + _hash(
             "|".join([*key, chosen.trajectory_id, negative.trajectory_id]), 32
         )
@@ -574,6 +667,7 @@ def build_preference_pairs(
                 quality_margin=margin,
                 spatial_context=chosen.spatial_context,
                 provenance={
+                    **native_originals,
                     "chosen_run_id": chosen.run_id,
                     "rejected_run_id": negative.run_id,
                     "chosen_source_refs": chosen.source_refs,
@@ -640,7 +734,9 @@ def _split_groups(
         group: (
             "train"
             if index < train_count
-            else "validation" if index < train_count + validation_count else "test"
+            else "validation"
+            if index < train_count + validation_count
+            else "test"
         )
         for index, group in enumerate(groups)
     }
@@ -742,14 +838,98 @@ def _materialize_pair_media(
     )
 
 
-def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
+def _validate_native_export(
+    pair: DPOPreferencePair, originals: NativeOriginals, dataset_dir: Path
+) -> str:
+    from scenesmith.scene_expert.slow_memory.decision_scope import first_turn_has_design
+
+    if (
+        pair.task_type != "designer_initial"
+        or pair.stage != "furniture"
+        or pair.provenance.get("completion_view") != "first_turn"
+    ):
+        return "scope"
+    proof = pair.provenance.get("native_originals")
+    if not isinstance(proof, dict) or set(proof) != {"chosen", "rejected"}:
+        return "pareto_native_pair_originals_missing"
+    verified = []
+    reasons = {}
+    for side in ("chosen", "rejected"):
+        ref = proof[side]
+        location = ref.get("trajectory_path") if isinstance(ref, dict) else None
+        candidate, reason = originals.candidate(
+            Path(location) if isinstance(location, str) and location else None,
+            getattr(pair, f"{side}_trajectory_id"),
+        )
+        if candidate is None:
+            reasons[side] = reason
+        elif candidate.receipt != ref:
+            reasons[side] = "pareto_native_export_receipt_changed"
+        else:
+            verified.append(candidate)
+    if reasons:
+        return _canonical(reasons)
+    left, right = verified
+    reason = verified_native_order(left, right)
+    if reason:
+        return reason
+    if _context_mismatch(left.record, right.record, {}) is not None:
+        return "pareto_native_pair_context_mismatch"
+    native_images = _image_identity(left.record, {})
+    image_paths = [(dataset_dir / image).resolve() for image in pair.images]
+    if any(
+        not path.is_relative_to(dataset_dir.resolve()) for path in image_paths
+    ) or native_images != [_file_sha256(path) for path in image_paths]:
+        return "pareto_exported_images_conflict_with_original"
+    prompt = _prompt_messages(left.record)
+    if pair.images:
+        prompt = _vision_messages(prompt, image_count=len(pair.images))
+    if (
+        pair.prompt != prompt
+        or pair.tools != left.record.tools
+        or pair.task_id != left.record.task_id
+        or pair.context_hash != left.record.context_hash
+        or pair.spatial_context != left.record.spatial_context
+        or pair.leakage_group != (left.record.scenario_family_id or left.record.task_id)
+    ):
+        return "pareto_exported_context_conflicts_with_original"
+    for side, original in zip(("chosen", "rejected"), verified, strict=True):
+        record = original.record
+        response = _first_turn(_completion_messages(record))
+        if pair.images:
+            response = _vision_messages(response)
+        if (
+            getattr(pair, side) != response
+            or not first_turn_has_design(response)
+            or getattr(pair, f"{side}_evidence") != record.evidence
+            or getattr(pair, f"{side}_outcome") != record.outcome
+        ):
+            return f"pareto_exported_{side}_conflicts_with_original"
+    return ""
+
+
+def validate_dataset_dir(
+    dataset_dir: Path,
+    *,
+    expected_policy: str | None = None,
+    frozen_split: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Validate schemas, preference proofs, media, and split isolation."""
 
     dataset_dir = Path(dataset_dir)
     identities = DecisionIdentities(dataset_dir)
+    originals = NativeOriginals()
     split_names = ("train", "validation", "test")
     decision_rows: list[tuple[str, str, set[Identity]]] = []
     errors: list[str] = []
+    manifest_path = dataset_dir / "manifest.json"
+    if expected_policy is None and manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_bytes())
+            expected_policy = manifest.get("preference_policy")
+            frozen_split = manifest.get("split_assignments")
+        except (OSError, ValueError, AttributeError) as exc:
+            errors.append(f"invalid dataset manifest: {exc}")
     split_groups: dict[str, set[str]] = {}
     split_counts: dict[str, int] = {}
     pair_ids: set[str] = set()
@@ -795,37 +975,29 @@ def validate_dataset_dir(dataset_dir: Path) -> dict[str, Any]:
                 errors.append(
                     f"pair does not prove rejected response provenance: {pair.pair_id}"
                 )
-            if pair.provenance.get("preference_policy") == PARETO_POLICY:
-                from types import SimpleNamespace
-
-                from scenesmith.scene_expert.slow_memory.decision_scope import (
-                    first_turn_has_design,
-                )
-
-                reason = native_pareto_reason(
-                    SimpleNamespace(
-                        outcome=pair.chosen_outcome, evidence=pair.chosen_evidence
-                    ),
-                    SimpleNamespace(
-                        outcome=pair.rejected_outcome, evidence=pair.rejected_evidence
-                    ),
-                )
-                if (
-                    reason
-                    or pair.task_type != "designer_initial"
-                    or pair.stage != "furniture"
-                    or pair.provenance.get("completion_view") != "first_turn"
-                    or not all(
-                        first_turn_has_design(side)
-                        for side in (pair.chosen, pair.rejected)
-                    )
-                    or any(
-                        message.get("role") != "assistant"
-                        for message in [*pair.chosen, *pair.rejected]
-                    )
-                ):
+            actual_policy = pair.provenance.get("preference_policy")
+            if (
+                expected_policy == PARETO_POLICY
+                or actual_policy == PARETO_POLICY
+                or "native_originals" in pair.provenance
+            ):
+                try:
+                    if actual_policy != PARETO_POLICY:
+                        reason = (
+                            "native Pareto use requires the original row policy tag"
+                        )
+                    elif (
+                        not isinstance(frozen_split, dict)
+                        or frozen_split.get(pair.leakage_group) != split
+                    ):
+                        reason = "native Pareto use requires the frozen family split"
+                    else:
+                        reason = _validate_native_export(pair, originals, dataset_dir)
+                except (OSError, TypeError, ValueError) as error:
+                    reason = str(error)
+                if reason:
                     errors.append(
-                        f"invalid native Pareto pair {pair.pair_id}: {reason or 'scope'}"
+                        f"invalid native Pareto pair {pair.pair_id}: {reason}"
                     )
             if pair.agent_role == "critic" and not (
                 pair.chosen_outcome.causal_link_verified
@@ -903,14 +1075,24 @@ def export_dpo_dataset(
     trajectory_sources = [Path(path) for path in trajectory_sources]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    trajectories, load_diagnostics = load_trajectories(trajectory_sources)
+    locations: dict[str, Path] | None = (
+        {} if preference_policy == PARETO_POLICY else None
+    )
+    trajectories, load_diagnostics = load_trajectories(
+        trajectory_sources, locations=locations
+    )
     pairs, pair_diagnostics = build_preference_pairs(
         trajectories,
         min_quality_margin=min_quality_margin,
         preference_policy=preference_policy,
         include_task_types=include_task_types,
+        source_locations=locations,
     )
     diagnostics = load_diagnostics + pair_diagnostics
+    if preference_policy == PARETO_POLICY and pairs and split_assignments is None:
+        raise ValueError(
+            "native Pareto training data requires a frozen family partition"
+        )
     raw_preference_pair_count = len(pairs)
     if completion_view not in {"full", "first_turn"}:
         raise ValueError("completion_view must be full or first_turn")
@@ -931,22 +1113,7 @@ def export_dpo_dataset(
                 )
                 continue
         if completion_view == "first_turn":
-
-            def first_turn(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                result = []
-                for message in messages:
-                    if message.get("role") != "assistant":
-                        break
-                    normalized = deepcopy(message)
-                    for call in normalized.get("tool_calls") or []:
-                        # Transport IDs are not sampled policy actions. Different
-                        # UUIDs must never create a false preference contrast.
-                        call.pop("id", None)
-                        call.pop("call_id", None)
-                    result.append(normalized)
-                return result
-
-            chosen, rejected = first_turn(pair.chosen), first_turn(pair.rejected)
+            chosen, rejected = _first_turn(pair.chosen), _first_turn(pair.rejected)
             if not chosen or not rejected or _canonical(chosen) == _canonical(rejected):
                 diagnostics.append(
                     {
@@ -1086,7 +1253,9 @@ def export_dpo_dataset(
         encoding="utf-8",
         newline="\n",
     )
-    validation = validate_dataset_dir(output_dir)
+    validation = validate_dataset_dir(
+        output_dir, expected_policy=preference_policy, frozen_split=split_assignments
+    )
     (output_dir / "validation.json").write_text(
         json.dumps(validation, indent=2, ensure_ascii=False),
         encoding="utf-8",

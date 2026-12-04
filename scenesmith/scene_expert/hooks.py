@@ -3562,6 +3562,7 @@ def build_hook_runner(
                 api_base_url=api_base,
                 api_key=api_key,
                 llm_client=structured_llm_client,
+                dispatch_path=scene_debug_dir,
             )
             try:
                 current_task_spec = task_compiler.compile(prompt)
@@ -3704,6 +3705,7 @@ def build_hook_runner(
         api_base_url=api_base,
         api_key=api_key,
         llm_client=structured_llm_client,
+        dispatch_path=scene_debug_dir,
         native_retrieval_capabilities=native_capabilities_from_config(
             cfg_dict,
             enabled=component_flags["global_planner"] and _cfg_bool(

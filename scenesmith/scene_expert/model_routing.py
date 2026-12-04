@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from scenesmith.scene_expert.routing_dispatch import CAPTURE_SCHEMA, capture_files
+
 
 def is_sha256(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
@@ -90,14 +92,88 @@ def _wire_identity(row: dict, hash_key: str) -> tuple:
     )
 
 
+def _app_identity(row: dict, hash_key: str) -> tuple:
+    identity = tuple(
+        row[key]
+        for key in ("request_id", "decision_id", "stage", "role", "event", hash_key)
+    )
+    if any(
+        not isinstance(value, str) or not value for value in identity
+    ) or not is_sha256(identity[-1]):
+        raise ValueError("invalid application request identity")
+    return identity
+
+
+def _application_inventory(
+    output, scene, case_id, terminal, identity
+) -> tuple[dict, dict, set]:
+    files = capture_files(output, case_id, scene)
+    if files != terminal["application_artifact_sha256"][case_id]:
+        raise ValueError(
+            f"{case_id}: application receipts changed after arm termination"
+        )
+    requests = {}
+    responses = {}
+    completed_events = set()
+    for relative, sha in files.items():
+        row, _ = _read_bound_receipt(output, {"path": relative, "sha256": sha})
+        name = Path(relative).name
+        if relative.startswith("application_dispatch/"):
+            request_id = row["request_id"]
+            if row.get("case_id") != case_id:
+                raise ValueError(
+                    f"{case_id}: application receipt belongs to another case"
+                )
+            if name == f"{request_id}.dispatch.json":
+                if row.get("schema_version") != CAPTURE_SCHEMA or any(
+                    row.get(key) != value for key, value in identity.items()
+                ):
+                    raise ValueError(
+                        f"{case_id}: dispatch belongs to another native launch"
+                    )
+                requests[request_id] = _app_identity(row, "request_sha256")
+            elif name == f"{request_id}.response.json":
+                status = row.get("http_status")
+                if type(status) is not int or not 100 <= status <= 599:
+                    raise ValueError(f"{case_id}: invalid application HTTP status")
+                responses[request_id] = status
+            else:
+                raise ValueError(f"{case_id}: unexpected application receipt filename")
+        elif (
+            row.get("event_kind", "llm") == "llm"
+            and not row.get("error")
+            and (row.get("output") or row.get("raw_response") or row.get("tool_calls"))
+        ):
+            event = row.get("event")
+            if event == "get_current_scene_state_direct":
+                continue
+            role = row.get("agent_role")
+            if role == "critic" and event in {
+                "observe_scene",
+                "get_current_scene_state",
+                "score_scene",
+            }:
+                event = "request_critique"
+            completed_events.add((row.get("stage"), role, event))
+    if responses.keys() - requests.keys():
+        raise ValueError(f"{case_id}: application response without its dispatch")
+    return requests, responses, completed_events
+
+
 def attach_routing_review(
-    output: Path, metrics_path: Path, run: dict[str, Any], *, terminal: dict
+    output: Path,
+    metrics_path: Path,
+    run: dict[str, Any],
+    *,
+    terminal: dict,
+    scene_directories: dict[str, Path],
+    native_outcomes: dict[str, bool | None],
 ) -> None:
     """Bind the route evidence to the exact plan, arm and frozen run bytes."""
     output = output.resolve()
     review = json.loads((output / "model_routing_review.json").read_bytes())
     if (
-        review.get("schema_version") != "sceneexpert.routing_review.v2"
+        review.get("schema_version") != "sceneexpert.routing_review.v3"
         or review.get("run_metrics_sha256")
         != hashlib.sha256(metrics_path.read_bytes()).hexdigest()
         or review.get("run_metrics_sha256") != terminal["run_metrics_sha256"]
@@ -111,6 +187,11 @@ def attach_routing_review(
     identity = {
         key: terminal[key] for key in ("plan_sha256", "arm", "job_uid", "worker_uid")
     }
+    if (terminal.get("dispatch_capture") or {}).get("schema_version") != CAPTURE_SCHEMA:
+        raise ValueError(
+            "routing requires application dispatch capture bound at launch"
+        )
+    application = run["application_dispatch"] = {}
     loaded, _ = _read_bound_receipt(output, review["model_load_receipt"])
     adapter_sha = (
         terminal.get("adapter_sha256") if terminal["arm"] == "adapter" else None
@@ -134,13 +215,22 @@ def attach_routing_review(
         raise ValueError("routing review must cover all assignments exactly once")
     routes = {}
     for case_id, evidence in by_case.items():
+        requests, responses, app_events = _application_inventory(
+            output, scene_directories[case_id], case_id, terminal, identity
+        )
+        diagnostics = application[case_id] = {
+            "attempted": len(requests),
+            "http_responses": len(responses),
+            "model_responses": sum(200 <= code < 300 for code in responses.values()),
+            "without_client_response": sorted(requests.keys() - responses.keys()),
+        }
         index, digest = _read_bound_receipt(output, evidence["wire_index"])
         transport, _ = _read_bound_receipt(output, evidence["transport_receipt"])
         counts = count_wire_routes(index, case_id)
         forwarded = transport.get("forwarded")
         if (
             transport.get("schema_version")
-            != "sceneexpert.native_forwarded_inventory.v1"
+            != "sceneexpert.native_forwarded_inventory.v2"
             or any(transport.get(key) != value for key, value in identity.items())
             or transport.get("case_id") != case_id
             or transport.get("complete") is not True
@@ -150,6 +240,52 @@ def attach_routing_review(
             or len(forwarded) != len(index["requests"])
         ):
             raise ValueError(f"{case_id}: original forwarding inventory is incomplete")
+
+        incoming = transport["received"]
+        received = {
+            row["request_id"]: _app_identity(row, "received_request_sha256")
+            for row in incoming
+        }
+        forwarded_app = {
+            row["request_id"]: _app_identity(row, "received_request_sha256")
+            for row in forwarded
+        }
+        diagnostics.update(
+            received=len(received),
+            forwarded=len(forwarded_app),
+            missing_server_receipts=sorted(requests.keys() - received.keys()),
+        )
+        witnessed_events = {
+            requests[key][2:5] for key, code in responses.items() if 200 <= code < 300
+        }
+        if (
+            len(received) != len(incoming)
+            or received != requests
+            or len(forwarded_app) != len(forwarded)
+            or any(received.get(key) != app for key, app in forwarded_app.items())
+            or any(
+                200 <= code < 300 and key not in forwarded_app
+                for key, code in responses.items()
+            )
+            or app_events - witnessed_events
+        ):
+            raise ValueError(
+                f"{case_id}: application attempts and service ingress/forwarding do not reconcile"
+            )
+        if (
+            (
+                not requests
+                and (
+                    native_outcomes[case_id] is not False
+                    or transport.get("terminal_phase") != "pre_dispatch_failure"
+                )
+            )
+            or native_outcomes[case_id] is True
+            and counts["initial_requests"] == 0
+        ):
+            raise ValueError(
+                f"{case_id}: zero requests lack independent early-failure evidence"
+            )
 
         if (
             any(row.get("sent") is not True for row in forwarded)
@@ -164,6 +300,7 @@ def attach_routing_review(
             "base_model_sha256": loaded["base_model_sha256"],
             "adapter_sha256": adapter_sha,
             "wire_inventory_complete": True,
+            "application_inventory_complete": True,
             "wire_index_sha256": digest,
         }
     for row in run["scenes"]:
@@ -182,6 +319,7 @@ def assess_routing(
     for row in (base, adapter):
         if (
             row.get("wire_inventory_complete") is not True
+            or row.get("application_inventory_complete") is not True
             or not is_sha256(row.get("wire_index_sha256"))
             or not is_sha256(row.get("base_model_sha256"))
             or any(

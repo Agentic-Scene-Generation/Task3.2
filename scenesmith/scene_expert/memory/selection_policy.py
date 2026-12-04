@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-
 from dataclasses import asdict, dataclass, replace
 from itertools import combinations
 from typing import Any
@@ -14,12 +13,14 @@ from scenesmith.scene_expert.memory.adaptation import (
 )
 from scenesmith.scene_expert.memory.contracts import selection_from_record
 from scenesmith.scene_expert.memory.coverage import (
+    COVERAGE_SCHEMA,
     MAX_CANDIDATES,
     MAX_RECORDS,
     CoverCandidate,
     choose_cover,
+    coverage_certificates,
     decision_obligations,
-    record_coverage,
+    legacy_record_coverage,
 )
 from scenesmith.scene_expert.memory.placement import experience_priority, inventory_only
 from scenesmith.scene_expert.memory.schemas import FailureCase, Skill, SuccessCase
@@ -173,6 +174,7 @@ class BudgetedMemoryRetriever:
             else ([], {})
         )
         choices: list[CoverCandidate] = []
+        coverage_rows: dict[tuple[str, str], dict[str, Any]] = {}
         candidates: dict[tuple[str, str], RetrievedMemorySelection] = {}
         coverage_audit: dict[str, Any] = {}
 
@@ -248,12 +250,21 @@ class BudgetedMemoryRetriever:
                     assert record is not None
                     key = (memory_type, memory_id)
                     candidates[key] = canonical
+                    certificates = coverage_certificates(record, obligations)
+                    coverage_rows[key] = {
+                        "certificates": [asdict(cert) for cert in certificates],
+                        "legacy_covers": sorted(
+                            legacy_record_coverage(record, obligations)
+                        ),
+                    }
                     choices.append(
                         CoverCandidate(
                             key=key,
                             cost=extra_chars,
                             rank=canonical.rank,
-                            covers=record_coverage(record, obligations),
+                            covers=frozenset(
+                                cert.obligation_id for cert in certificates
+                            ),
                             payload_key=text_key,
                         )
                     )
@@ -337,7 +348,7 @@ class BudgetedMemoryRetriever:
             consumed_chars = sum(item.cost for item in chosen)
             consumed_records = len(chosen)
             coverage_audit = {
-                "schema_version": "sceneexpert.decision_coverage.v1",
+                "schema_version": COVERAGE_SCHEMA,
                 "stage": stage,
                 "state_fingerprint": state_hash(pack.current_scene_state),
                 "obligations": [asdict(obligation) for obligation in obligations],
@@ -352,6 +363,7 @@ class BudgetedMemoryRetriever:
                         "excludes": sorted(item.excludes),
                         "content_hash": candidates[item.key].content_hash,
                         "payload_sha256": state_hash(item.payload_key),
+                        **coverage_rows[item.key],
                     }
                     for item in sorted(choices, key=lambda item: (item.rank, item.key))
                 ],

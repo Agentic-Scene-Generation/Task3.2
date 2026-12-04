@@ -43,7 +43,10 @@ def wrap_pair_provider(provider: Any) -> Any:
     """Observe native model results only inside a direct-decision collection."""
     sampler = _sampler.get()
     if sampler is not None:
-        from scenesmith.scene_expert.slow_memory.scope_sampling import ScopeSamplingProvider
+        from scenesmith.scene_expert.slow_memory.scope_sampling import (
+            ScopeSamplingProvider,
+        )
+
         return ScopeSamplingProvider(provider, sampler)
     observer = _observer.get()
     if not callable(getattr(observer, "observe_response", None)):
@@ -53,10 +56,10 @@ def wrap_pair_provider(provider: Any) -> Any:
     return DecisionProvider(provider, observer)
 
 
-def client_options() -> dict[str, Any]:
+def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
     """Keep the normal SDK client unchanged when collection is disabled."""
     destination = _target.get()
-    if destination is None:
+    if destination is None and not dispatch_hooks:
         return {}
     from openai import DefaultAsyncHttpxClient
 
@@ -82,6 +85,7 @@ def client_options() -> dict[str, Any]:
             # Request body only; credentials in HTTP headers are never persisted.
             write_json(path, payload)
 
-    return {
-        "http_client": DefaultAsyncHttpxClient(event_hooks={"request": [on_request]})
-    }
+    hooks = dict(dispatch_hooks or {})
+    if destination is not None:
+        hooks["request"] = [on_request, *hooks.get("request", [])]
+    return {"http_client": DefaultAsyncHttpxClient(event_hooks=hooks)}

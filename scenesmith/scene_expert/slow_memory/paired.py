@@ -324,13 +324,18 @@ def validate_candidate_artifacts(
 
 
 def validate_pair_inputs(
-    root: Path, *, require_fresh_physics: bool = True
+    root: Path,
+    *,
+    require_fresh_physics: bool = True,
+    group_names: frozenset[str] | None = None,
 ) -> tuple[list[Path], list[dict[str, Any]], list[str]]:
     """Validate immutable execution artifacts; legacy mode is for rescoring only."""
     sources: list[Path] = []
     groups: list[dict[str, Any]] = []
     errors: list[str] = []
     for group in sorted(root.glob("group_*")):
+        if group_names is not None and group.name not in group_names:
+            continue
         reasons: list[str] = []
         try:
             snapshot = read_json(group / "snapshot.json")

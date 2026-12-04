@@ -12,7 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +21,19 @@ from scenesmith.scene_expert.experiment_identity import (
     SELECTION_ARMS,
     shared_base_scene_identity,
 )
-from scenesmith.scene_expert.memory.coverage import CoverCandidate, choose_cover
+from scenesmith.scene_expert.memory.coverage import (
+    COVERAGE_SCHEMA,
+    CoverCandidate,
+    choose_cover,
+)
 from scenesmith.scene_expert.model_routing import attach_routing_review, is_sha256
 from scenesmith.scene_expert.native_completion import inspect_final_views
 from scenesmith.scene_expert.paired_inference import summarize_binary
 from scenesmith.scene_expert.paired_metrics import compare_run_metrics
+from scenesmith.scene_expert.routing_dispatch import (
+    capture_files,
+    frozen_dispatch_capture,
+)
 
 SCHEMA = "sceneexpert.policy_pair.v1"
 H1_PROTOCOL = "sceneexpert.h1_sceneeval500.v1"
@@ -52,6 +60,13 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/experiment_identity.py",
     "scenesmith/scene_expert/native_completion.py",
     "scenesmith/scene_expert/model_routing.py",
+    "scenesmith/scene_expert/routing_dispatch.py",
+    "scenesmith/scene_expert/slow_memory/paired_wire.py",
+    "scenesmith/agent_utils/base_stateful_agent.py",
+    "scenesmith/floor_plan_agents/stateful_floor_plan_agent.py",
+    "scenesmith/scene_expert/structured_llm.py",
+    "scenesmith/scene_expert/task_compiler.py",
+    "scenesmith/scene_expert/global_planner.py",
     "scenesmith/scene_expert/paired_metrics.py",
     "scenesmith/scene_expert/paired_inference.py",
     "scenesmith/scene_expert/run_metrics.py",
@@ -423,6 +438,9 @@ def _command(
         "SCENEEXPERT_EVAL_PAIR_ID": pair_id,
         "SCENEEXPERT_EVAL_ARM": arm,
         "SCENEEXPERT_EVAL_DIMENSION": frozen["dimension"],
+        "SCENEEXPERT_ROUTING_CAPTURE_ROOT": str(output)
+        if arm in {"base", "adapter"}
+        else "",
         "SCENEEXPERT_EVAL_ARM_ORDER": "_".join(frozen["arm_order"]),
         "SCENEEXPERT_EVAL_START_MODE": frozen["start_mode"],
         "SCENEEXPERT_EVAL_REQUIRE_FROZEN_MEMORY": "true",
@@ -511,6 +529,13 @@ def _write_terminal(
     }
     if startup_error is not None:
         terminal["startup_error"] = startup_error
+    if start.get("dispatch_capture") is not None:
+        terminal["application_artifact_sha256"] = {
+            case_id: capture_files(
+                output, case_id, case.artifacts(output)["status"].parent
+            )
+            for case_id, case in assigned.items()
+        }
     # Publish after the child returns. A partial write cannot be used as
     # evidence of a finished arm or as permission to launch the second arm.
     temp = output / "policy_exit.json.tmp"
@@ -608,44 +633,80 @@ _NATIVE_STAGES = (
 _COMPLETE = {"completed", "completed_with_quality_issues"}
 
 
+@dataclass(frozen=True)
+class NativeCase:
+    complete: bool | None
+    reason: str
+    evidence: dict[str, str]
+    conflict: bool = False
+
+
 def _native_case(
     case: AssignedCase, row: dict, output: Path, digests: dict
-) -> tuple[bool | None, str]:
-    """Accept completion only from the case's terminal, byte-bound native output."""
+) -> NativeCase:
+    """Classify sealed native evidence before comparing the derived metric row."""
     artifacts = case.artifacts(output)
     evidence = {}
+    sources = {}
     for name in ("status", "trace"):
-        path = artifacts[name]
-        if name in digests:
+        if name not in digests:
+            continue
+        path = artifacts[name].resolve()
+        sources[artifacts[name].relative_to(output).as_posix()] = digests[name]
+        try:
+            if not path.is_relative_to(output):
+                raise ValueError("native evidence escapes its arm")
+            content = path.read_bytes()
+            if hashlib.sha256(content).hexdigest() != digests[name]:
+                raise ValueError("native evidence digest changed")
+            record = json.loads(content)
+            expected_id = case.scene_index if name == "status" else case.scene_id
             if (
-                not path.resolve().is_relative_to(output)
-                or not path.is_file()
-                or _sha(path) != digests[name]
+                not isinstance(record, dict)
+                or type(record.get("scene_id")) is not type(expected_id)
+                or record["scene_id"] != expected_id
+                or record.get("prompt") != case.prompt
             ):
-                return None, f"native_{name}_changed"
-            evidence[name] = _load(path)
-    status = evidence.get("status")
-    if status and (
-        status.get("scene_id") != case.scene_index
-        or status.get("prompt") != case.prompt
-        or status.get("status") != row.get("status")
-    ):
-        return None, "native_status_conflicts_with_metrics"
-    if row.get("status") == "failed" or row.get("generation_status") in {
-        "partial",
-        "failed",
-    }:
-        return False, "native_generation_failed"
+                return NativeCase(
+                    None, f"native_{name}_assignment_conflict", sources, True
+                )
+            evidence[name] = record
+        except (OSError, ValueError):
+            return NativeCase(None, f"native_{name}_changed_or_invalid", sources, True)
+
+    status = (evidence.get("status") or {}).get("status")
     trace = evidence.get("trace") or {}
-    stages = trace.get("stages") or []
+    trace_status = trace.get("status")
+    report = trace.get("final_report")
+    stages = trace.get("stages", [])
     if (
-        status
-        and row.get("status") in _COMPLETE
-        and row.get("generation_status") == "complete"
-        and trace.get("status") == "completed"
-        and trace.get("scene_id") == case.scene_id
-        and trace.get("prompt") == case.prompt
-        and (trace.get("final_report") or {}).get("generation_status") == "complete"
+        (report is not None and not isinstance(report, dict))
+        or not isinstance(stages, list)
+        or any(
+            not isinstance(item, dict)
+            or (
+                item.get("execution_evidence") is not None
+                and not isinstance(item["execution_evidence"], dict)
+            )
+            for item in stages
+        )
+    ):
+        return NativeCase(None, "malformed_native_trace", sources, True)
+    trace_generation = (report or {}).get("generation_status")
+    if any(
+        value is not None and not isinstance(value, str)
+        for value in (
+            status,
+            trace_status,
+            trace_generation,
+            row.get("generation_status"),
+            row.get("status"),
+        )
+    ):
+        return NativeCase(None, "malformed_native_or_metric_status", sources, True)
+    complete_trace = (
+        trace_status == "completed"
+        and trace_generation == "complete"
         and tuple(item.get("stage") for item in stages) == _NATIVE_STAGES
         and all(
             (item.get("execution_evidence") or {}).get("stage_agent_invoked") is True
@@ -653,9 +714,51 @@ def _native_case(
             in {"passed", "quality_issue"}
             for item in stages
         )
+    )
+    failed_trace = trace_status == "failed" or (
+        trace_status == "degraded_incomplete"
+        and trace_generation in {"partial", "failed"}
+    )
+    if (
+        status == "failed"
+        and trace_generation == "complete"
+        or status == "completed"
+        and failed_trace
+        or status in _COMPLETE
+        and trace_status == "failed"
+        or trace_status in {"failed", "degraded_incomplete"}
+        and trace_generation == "complete"
+        or complete_trace
+        and status not in _COMPLETE | {None}
     ):
-        return True, "native_five_stages_completed"
-    return None, "native_completion_unverified"
+        return NativeCase(None, "native_status_trace_conflict", sources, True)
+    if status and row.get("status") not in (None, "", status):
+        return NativeCase(None, "native_status_conflicts_with_metrics", sources, True)
+    if failed_trace and (
+        row.get("status") == "completed"
+        or trace_status == "failed"
+        and row.get("status") in _COMPLETE
+    ):
+        return NativeCase(None, "native_failure_conflicts_with_metrics", sources, True)
+    derived = row.get("generation_status")
+    if derived not in (None, "", "unknown") and (
+        trace_generation in {"complete", "partial", "failed"}
+        and derived != trace_generation
+        or status == "failed"
+        and derived == "complete"
+        or status == "completed"
+        and derived in {"partial", "failed"}
+        or failed_trace
+        and derived == "complete"
+    ):
+        return NativeCase(
+            None, "native_generation_conflicts_with_metrics", sources, True
+        )
+    if status == "failed" or failed_trace:
+        return NativeCase(False, "native_generation_failed", sources)
+    if status in _COMPLETE and complete_trace:
+        return NativeCase(True, "native_five_stages_completed", sources)
+    return NativeCase(None, "native_completion_unverified", sources)
 
 
 def _reviewed_primary(
@@ -665,7 +768,7 @@ def _reviewed_primary(
     plan: dict[str, Any],
     arms: tuple[str, str],
     assigned: dict[str, AssignedCase],
-    native: dict[tuple[str, str], tuple[bool | None, str]],
+    native: dict[tuple[str, str], NativeCase],
     terminals: dict[str, dict],
 ) -> dict:
     review = _load(manifest)
@@ -717,14 +820,19 @@ def _reviewed_primary(
                     "unblinded review differs from the signed anonymous record"
                 )
     pairs = {
-        key: False if value is False else None for key, (value, _) in native.items()
+        key: False if fact.complete is False else None for key, fact in native.items()
     }
     seen = set()
     conflicts = [
-        {"case_id": case_id, "arm": arm, "reason": reason}
-        for (case_id, arm), (_, reason) in native.items()
-        if reason.endswith("_changed")
-        or reason == "native_status_conflicts_with_metrics"
+        {
+            "case_id": case_id,
+            "arm": arm,
+            "reason": fact.reason,
+            "evidence": fact.evidence,
+            "run_metrics_sha256": terminals[arm].get("run_metrics_sha256"),
+        }
+        for (case_id, arm), fact in native.items()
+        if fact.conflict
     ]
     for item in review["cases"]:
         key = item["case_id"], item["arm"]
@@ -763,7 +871,7 @@ def _reviewed_primary(
                     f"{key[1]}/{key[0]}: review evidence is from another case"
                 )
             evidence[path] = ref["sha256"]
-        native_complete, _ = native[key]
+        native_complete = native[key].complete
         if native_complete is False:
             if checks["five_native_stages"] is True:
                 conflicts.append(
@@ -774,7 +882,7 @@ def _reviewed_primary(
                     }
                 )
             continue
-        if native_complete is None and native[key][1] != "native_completion_unverified":
+        if native[key].conflict:
             continue
         if native_complete is True and checks["five_native_stages"] is False:
             conflicts.append(
@@ -843,8 +951,9 @@ def _reviewed_primary(
             case_id: {
                 arm: {
                     "passed": pairs.get((case_id, arm)),
-                    "native_complete": native[case_id, arm][0],
-                    "native_reason": native[case_id, arm][1],
+                    "native_complete": native[case_id, arm].complete,
+                    "native_reason": native[case_id, arm].reason,
+                    "native_evidence": native[case_id, arm].evidence,
                 }
                 for arm in arms
             }
@@ -902,6 +1011,7 @@ def inspect_policy_pair(
             raise ValueError(
                 f"{arm}: native launch model identities differ from the frozen runtime"
             )
+        terminals[arm] = terminal
         metrics_path = output / "metrics" / "run_metrics.json"
         if (
             not is_sha256(terminal.get("run_metrics_sha256"))
@@ -910,8 +1020,14 @@ def inspect_policy_pair(
             if review is None:
                 raise ValueError(f"{arm}: native exit has no bound run metrics")
             evidence_gaps[arm] = "bound_run_metrics_missing"
+            for case_id, case in assigned.items():
+                native[case_id, arm] = _native_case(
+                    case,
+                    {},
+                    output,
+                    terminal.get("case_artifact_sha256", {}).get(case_id, {}),
+                )
             continue
-        terminals[arm] = terminal
         metrics_bytes = metrics_path.read_bytes()
         if terminal["run_metrics_sha256"] != hashlib.sha256(metrics_bytes).hexdigest():
             raise ValueError(f"{arm}: run metrics differ from the terminal receipt")
@@ -938,13 +1054,26 @@ def inspect_policy_pair(
             )
         if plan["contrast"] == "C-D":
             try:
-                attach_routing_review(output, metrics_path, run, terminal=terminal)
+                attach_routing_review(
+                    output,
+                    metrics_path,
+                    run,
+                    terminal=terminal,
+                    scene_directories={
+                        case_id: case.artifacts(output)["status"].parent
+                        for case_id, case in assigned.items()
+                    },
+                    native_outcomes={
+                        case_id: native[case_id, arm].complete for case_id in assigned
+                    },
+                )
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 route_errors[arm] = str(exc)
         runs[arm] = run
     for arm, reason in evidence_gaps.items():
         runs[arm] = {}
-        native.update({(case_id, arm): (None, reason) for case_id in assigned})
+        for case_id in assigned:
+            native.setdefault((case_id, arm), NativeCase(None, reason, {}))
     if len(terminals) == 2 and any(
         terminals[left][key] == terminals[right][key]
         for key in ("job_uid", "worker_uid")
@@ -957,7 +1086,21 @@ def inspect_policy_pair(
             _verified_file(root, plan["promotion_config"])
         )
     report["route_errors"] = route_errors
+    if plan["contrast"] == "C-D":
+        report["application_dispatch"] = {
+            arm: run.get("application_dispatch", {}) for arm, run in runs.items()
+        }
     report["native_evidence_gaps"] = evidence_gaps
+    report["native_conflicts"] = [
+        {
+            "case_id": case_id,
+            "arm": arm,
+            "reason": fact.reason,
+            "evidence": fact.evidence,
+        }
+        for (case_id, arm), fact in native.items()
+        if fact.conflict
+    ]
     report["native_arm_receipts"] = {
         arm: {
             key: terminal[key]
@@ -993,8 +1136,9 @@ def replay_coverage(path: Path) -> dict[str, Any]:
     """Recompute both policy choices from a recorded decision, without a model."""
     policy = _load(path)
     audit = policy["coverage"]
+    schema = audit["schema_version"]
     if (
-        audit["schema_version"] != "sceneexpert.decision_coverage.v1"
+        schema not in {"sceneexpert.decision_coverage.v1", COVERAGE_SCHEMA}
         or audit["pool_exceeds_bound"]
     ):
         raise ValueError(
@@ -1036,6 +1180,25 @@ def replay_coverage(path: Path) -> dict[str, Any]:
     recorded = {"selected": audit["selected"], "objective": audit["objective"]}
     if results.get(policy["mode"]) != recorded:
         raise ValueError("coverage replay differs from the original decision")
+    if schema == COVERAGE_SCHEMA:
+        legacy_candidates = [
+            replace(item, covers=frozenset(row["legacy_covers"]))
+            for item, row in zip(candidates, audit["pool"], strict=True)
+        ]
+        results["legacy_on_same_pool"] = {}
+        for mode in ("coverage_greedy", "coverage_exact"):
+            picks, objective = choose_cover(
+                legacy_candidates,
+                audit["weights"],
+                mode=mode,
+                limits=limits,
+                max_records=policy["max_total_records"],
+                max_chars=policy["max_total_chars"],
+            )
+            results["legacy_on_same_pool"][mode] = {
+                "selected": [list(item.key) for item in picks],
+                "objective": objective,
+            }
     return results
 
 
@@ -1045,12 +1208,17 @@ def main(argv: list[str] | None = None) -> int:
     actions.add_argument("--dry-run", action="store_true")
     actions.add_argument("--replay", type=Path, metavar="SELECTION_POLICY_JSON")
     actions.add_argument("--replay-decision", type=Path, metavar="FROZEN_DECISION_JSON")
+    actions.add_argument(
+        "--replay-development-batch", type=Path, metavar="FROZEN_BATCH_JSON"
+    )
     actions.add_argument("--run", action="store_true")
     actions.add_argument("--inspect", action="store_true")
+    actions.add_argument("--inspect-batch", type=Path, metavar="FROZEN_PAIR_BATCH_JSON")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--allocation-receipt", type=Path)
     parser.add_argument("--blinded-review", type=Path)
+    parser.add_argument("--action-review", type=Path)
     parser.add_argument("--arm")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[2]
@@ -1072,6 +1240,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.replay_development_batch:
+            from scenesmith.scene_expert.decision_batch import replay_development_batch
+
+            report = replay_development_batch(
+                root, args.replay_development_batch, args.action_review
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0 if report["comparisons"]["C>B"]["opportunity_gate_met"] else 3
+        if args.inspect_batch:
+            from scenesmith.scene_expert.policy_batch import inspect_policy_batch
+
+            report = inspect_policy_batch(root, args.inspect_batch)
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0 if report["inference_ready"] else 3
         if args.plan is None:
             raise ValueError("--plan is required")
         raw_plan = args.plan.read_bytes()
@@ -1084,6 +1266,9 @@ def main(argv: list[str] | None = None) -> int:
             report = inspected.report
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             ready = report["outcome_comparison_ready"]
+            ready = (
+                ready and not report["native_conflicts"] and not report["route_errors"]
+            )
             if args.blinded_review is not None:
                 ready = ready and report["reviewed_primary"]["inference_ready"]
             return 0 if ready else 3
@@ -1183,6 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
                 "adapter_sha256"
             ),
         }
+        if args.arm in {"base", "adapter"}:
+            receipt["dispatch_capture"] = frozen_dispatch_capture(frozen["assigned"])
         (output / "policy_run_receipt.json").write_text(
             json.dumps(receipt), encoding="utf-8"
         )

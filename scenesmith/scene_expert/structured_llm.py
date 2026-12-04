@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import time
-
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generic, Mapping, TypeVar
@@ -32,6 +31,11 @@ from scenesmith.scene_expert.context_bundle import (
     compact_text,
     stable_hash,
     utc_now,
+)
+from scenesmith.scene_expert.routing_dispatch import (
+    structured_decision,
+    structured_dispatch_identity,
+    sync_dispatch_options,
 )
 from scenesmith.scene_expert.service_diagnostics import connection_diagnostics
 from scenesmith.utils.openai_strict_schema import make_openai_strict_json_schema
@@ -177,6 +181,7 @@ class SceneExpertStructuredLLMClient:
                 base_url=api_base_url
                 or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
                 api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),
+                **sync_dispatch_options(),
             )
         self._client = client
         self.model = model
@@ -221,6 +226,7 @@ class SceneExpertStructuredLLMClient:
         response_adapter = TypeAdapter(response_model)
         response_schema = response_adapter.json_schema()
         response_name = getattr(response_model, "__name__", "StructuredResponse")
+        decision = structured_dispatch_identity(self._debug_path, stage=stage, role=role, event=event)
 
         for attempt_number in range(1, active_profile.max_attempts + 1):
             thinking_enabled = active_profile.thinking_enabled
@@ -279,15 +285,16 @@ class SceneExpertStructuredLLMClient:
             content = ""
             reasoning = ""
             try:
-                response = self._request(
-                    messages=request_messages,
-                    response_name=response_name,
-                    response_schema=response_schema,
-                    profile=active_profile,
-                    response_format=response_format,
-                    max_tokens=max_tokens,
-                    thinking_mode=thinking_mode,
-                )
+                with structured_decision(decision):
+                    response = self._request(
+                        messages=request_messages,
+                        response_name=response_name,
+                        response_schema=response_schema,
+                        profile=active_profile,
+                        response_format=response_format,
+                        max_tokens=max_tokens,
+                        thinking_mode=thinking_mode,
+                    )
                 content, reasoning = self._response_text(response)
                 last_reasoning = reasoning
                 finish_reason = self._finish_reason(response)

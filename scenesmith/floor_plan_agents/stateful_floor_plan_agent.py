@@ -8,7 +8,6 @@ import copy
 import json
 import logging
 import shutil
-
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +15,6 @@ import lxml.etree as ET
 import numpy as np
 import trimesh
 import yaml
-
 from agents import Agent, FunctionTool, ModelSettings, Runner, RunResult
 from omegaconf import DictConfig
 from pydrake.all import RigidTransform, RotationMatrix
@@ -80,6 +78,8 @@ from scenesmith.floor_plan_agents.tools.wall_geometry import (
     WallDimensions,
     WallOpening,
     WallSpec,
+)
+from scenesmith.floor_plan_agents.tools.wall_geometry import (
     create_wall_gltf as create_wall_gltf_with_openings,
 )
 from scenesmith.floor_plan_agents.tools.window_geometry import create_window_mesh
@@ -462,7 +462,7 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
                 input=score_input,
                 session=None,
                 max_turns=self.cfg.agents.critic_agent.max_turns,
-                run_config=self._create_run_config(),
+                run_config=self._create_run_config(role="critic", event="request_critique"),
             )
         log_agent_usage(result=result, agent_name="CRITIC (FLOOR PLAN)")
 
@@ -695,7 +695,7 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
                 input=instruction,
                 session=self.designer_session,
                 max_turns=self.cfg.agents.designer_agent.max_turns,
-                run_config=self._create_run_config(),
+                run_config=self._create_run_config(role="designer", event="request_initial_design"),
             )
         log_agent_usage(result=result, agent_name="DESIGNER (INITIAL FLOOR PLAN)")
 
@@ -732,7 +732,7 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
                 input=full_instruction,
                 session=self.designer_session,
                 max_turns=self.cfg.agents.designer_agent.max_turns,
-                run_config=self._create_run_config(),
+                run_config=self._create_run_config(role="designer", event="request_design_change"),
             )
         log_agent_usage(result=result, agent_name="DESIGNER (CHANGE FLOOR PLAN)")
 

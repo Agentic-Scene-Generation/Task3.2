@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import time
-
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +21,17 @@ from scenesmith.agent_utils.thinking import (
     thinking_directive_from_effort,
 )
 from scenesmith.scene_expert.context_bundle import build_llm_call_debug_record
+from scenesmith.scene_expert.routing_dispatch import (
+    structured_decision,
+    structured_dispatch_identity,
+    sync_dispatch_options,
+)
 from scenesmith.scene_expert.schemas import SceneTaskSpec
 from scenesmith.scenebenchmark_critic.object_taxonomy import (
     canonical_object_category,
     generation_owner,
-    is_structural_anchor,
     is_known_object_category,
+    is_structural_anchor,
 )
 from scenesmith.utils.llm_json import json_response_format, parse_llm_json_object
 
@@ -902,11 +906,13 @@ class TaskCompiler:
         max_tokens: int = 1536,
         temperature: float = 0.0,
         llm_client: Any | None = None,
+        dispatch_path: Path | None = None,
     ) -> None:
         self._model = model
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._structured_llm = llm_client
+        self._dispatch_path = dispatch_path
         self._client = None
         if self._structured_llm is None:
             from openai import OpenAI
@@ -915,6 +921,7 @@ class TaskCompiler:
                 base_url=api_base_url
                 or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
                 api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),
+                **sync_dispatch_options(),
             )
         self.last_trace: dict = {}
 
@@ -995,6 +1002,7 @@ class TaskCompiler:
         attempts: list[dict] = []
         previous_output = ""
         validation_error = ""
+        decision = structured_dispatch_identity(getattr(self, "_dispatch_path", None), stage="scene", role="task_compiler", event="compile")
         for attempt in range(2):
             messages = [
                 {
@@ -1022,22 +1030,23 @@ class TaskCompiler:
             response = None
             response_elapsed_sec: float | None = None
             try:
-                response = self._client.chat.completions.create(
-                    model=self._model,
-                    messages=messages,
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    response_format=json_response_format(
+                with structured_decision(decision):
+                    response = self._client.chat.completions.create(
                         model=self._model,
-                        name="scene_task_spec",
-                        schema=_task_compiler_wire_schema(),
-                    ),
-                    extra_body=openrouter_extra_body(
-                        chat_template_kwargs_from_effort(
-                            "none", model=self._model
-                        )
-                    ),
-                )
+                        messages=messages,
+                        temperature=self._temperature,
+                        max_tokens=self._max_tokens,
+                        response_format=json_response_format(
+                            model=self._model,
+                            name="scene_task_spec",
+                            schema=_task_compiler_wire_schema(),
+                        ),
+                        extra_body=openrouter_extra_body(
+                            chat_template_kwargs_from_effort(
+                                "none", model=self._model
+                            )
+                        ),
+                    )
                 response_elapsed_sec = round(time.perf_counter() - started_at, 6)
                 message = response.choices[0].message
                 raw = message.content
