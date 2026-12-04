@@ -252,12 +252,12 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
                 fixed = (*fixed, item)
         arms["fixed_order"] = summarize(selections(fixed))
         keys = {tuple(key) for key in audit["selected"]}
-        target = [item for item in pool if item.key in keys]
-        counts = Counter(item.key[0] for item in target)
-        cost = sum(item.cost for item in target)
+        exact_selection = [item for item in pool if item.key in keys]
+        counts = Counter(item.key[0] for item in exact_selection)
+        cost = sum(item.cost for item in exact_selection)
         matched = [
             pick
-            for pick in combinations(pool, len(target))
+            for pick in combinations(pool, len(exact_selection))
             if feasible(pick)
             and Counter(item.key[0] for item in pick) == counts
             and abs(sum(item.cost for item in pick) - cost) <= tolerance
@@ -282,6 +282,9 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         "memory_snapshot": store.snapshot_identity(),
         "review_family": family,
         "target": target,
+        "scope": "frozen_development_target"
+        if target is not None
+        else "standalone_diagnostic",
         "source_authorization_sha256": control["source_authorization"]["sha256"],
         "obligation_count": len(obligations) + len(omissions),
         "coverage": audit,

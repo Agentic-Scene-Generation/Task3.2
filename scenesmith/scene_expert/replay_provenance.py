@@ -62,10 +62,22 @@ def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
         != row["raw_row_sha256"]
     ):
         raise ValueError("TRAIN original annotation identity changed")
+    original = originals[0]
+    if (
+        (original.get("Difficulty") or "").strip().casefold() not in {"medium", "hard"}
+        or (original.get("is_house") or "").strip().casefold() in {"true", "yes", "1"}
+        or not (
+            original.get("SceneScope") == "single_room"
+            or not original.get("SceneScope")
+            and (original.get("is_house") or "").strip().casefold()
+            in {"false", "no", "0"}
+        )
+    ):
+        raise ValueError("TRAIN original must be a complex single-room annotation")
     prompt = (
-        originals[0].get("Description")
-        or originals[0].get("text_prompt")
-        or originals[0].get("prompt")
+        original.get("Description")
+        or original.get("text_prompt")
+        or original.get("prompt")
     )
     if "writer_original" in row:
         evidence = bound_json(root, row["writer_original"], "TRAIN writer original")
@@ -141,6 +153,7 @@ class TrainSources:
         self.sources = {}
         self.witnesses = {}
         self.records = {}
+        registered_rows = {}
         for row in authorization["sources"]:
             if (
                 row.get("split") != "train"
@@ -175,6 +188,12 @@ class TrainSources:
                 )
             }
             if self.modern:
+                case = row["namespace"], row["case_id"]
+                binding = row["raw_row_sha256"], row["family"], row["task_id"]
+                if registered_rows.setdefault(case, binding) != binding:
+                    raise ValueError(
+                        "TRAIN case has conflicting raw rows or families within its namespace"
+                    )
                 self.witnesses[pair] = _source_witnesses(root, row)
         if self.modern:
             for row in authorization["records"]:

@@ -276,9 +276,17 @@ def test_joint_train_sources_require_primary_pair_and_verify_merged_witness(tmp_
         ("1", "Bedroom with a bed"),
         ("2", "Guest bedroom with a bed"),
     ):
-        annotation = {"ID": case, "Description": prompt}
+        annotation = {
+            "ID": case,
+            "Description": prompt,
+            "Difficulty": "hard",
+            "SceneScope": "single_room",
+        }
         csv_path = tmp_path / f"annotation-{case}.csv"
-        csv_path.write_text(f"ID,Description\n{case},{prompt}\n", encoding="utf-8")
+        csv_path.write_text(
+            f"ID,Description,Difficulty,SceneScope\n{case},{prompt},hard,single_room\n",
+            encoding="utf-8",
+        )
         evidence = {
             "schema_version": "sceneexpert.memory_writer_evidence.v1",
             "prompt": prompt,
@@ -552,6 +560,7 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
     path = _save_json(tmp_path / "replay.json", frozen)
     first = replay_decision(tmp_path, path)
     assert first == replay_decision(tmp_path, path)
+    assert json.loads(json.dumps(first, allow_nan=False))["target"] is None
     assert first["actual_delivery_and_outcome"] == "unobserved"
     assert first["arms"]["priority"]["objective"] == 0
     assert (
@@ -1403,6 +1412,50 @@ def _write_routes(output, *, unexpected_scale=False, erase_witnesses=False):
             ],
         },
     )
+
+
+def test_c_d_accepts_sealed_zero_dispatch_for_verified_early_failure(tmp_path):
+    from scenesmith.scene_expert.model_routing import attach_routing_review
+    from scenesmith.scene_expert.routing_dispatch import CAPTURE_SCHEMA
+
+    metrics = _save_json(tmp_path / "metrics.json", {"fixture": True})
+    terminal = {
+        "plan_sha256": "a" * 64,
+        "arm": "base",
+        "job_uid": "job-fixture",
+        "worker_uid": "worker-fixture",
+        "base_model_sha256": "b" * 64,
+        "run_metrics_sha256": _ref(tmp_path, metrics)["sha256"],
+        "dispatch_capture": {
+            "schema_version": CAPTURE_SCHEMA,
+            "cases_by_scene": {"scene_001": "370"},
+        },
+        "application_artifact_sha256": {"370": {}},
+    }
+    _save_json(tmp_path / "policy_exit.json", terminal)
+    _write_routes(tmp_path)
+    run = {"scenes": [{"case_id": "370"}]}
+    attach_routing_review(
+        tmp_path,
+        metrics,
+        run,
+        terminal=terminal,
+        native_outcomes={"370": False},
+        scene_directories={"370": tmp_path / "scene_001"},
+    )
+    assert run["scenes"][0]["model_routing"]["initial_requests"] == 0
+    assert run["scenes"][0]["model_routing"]["application_inventory_complete"] is True
+    with pytest.raises(
+        ValueError, match="zero requests lack independent early-failure evidence"
+    ):
+        attach_routing_review(
+            tmp_path,
+            metrics,
+            {"scenes": [{"case_id": "370"}]},
+            terminal=terminal,
+            native_outcomes={"370": None},
+            scene_directories={"370": tmp_path / "scene_001"},
+        )
 
 
 def test_shared_route_and_blind_review_gate_at_promotion_cli(
