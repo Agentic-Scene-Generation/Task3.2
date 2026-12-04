@@ -87,6 +87,9 @@ class DecisionIdentities:
             ("trajectory", pair.chosen_trajectory_id),
             ("trajectory", pair.rejected_trajectory_id),
         }
+        fallback_family = pair.provenance.get("source_scenario_family_id")
+        if isinstance(fallback_family, str) and fallback_family:
+            keys.add(("source_family", fallback_family))
         for side in ("chosen", "rejected"):
             ancestor = pair.provenance.get(f"{side}_original_trajectory_id")
             if isinstance(ancestor, str) and ancestor:

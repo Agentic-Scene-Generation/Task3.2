@@ -27,6 +27,7 @@ from scenesmith.scene_expert.context_bundle import build_llm_call_debug_record
 from scenesmith.scene_expert.memory.adaptation import effective_relation_grade
 from scenesmith.scene_expert.retrieval_capabilities import NativeAssetCapabilities
 from scenesmith.scene_expert.routing_dispatch import (
+    finish_dispatch_decision,
     structured_decision,
     structured_dispatch_identity,
     sync_dispatch_options,
@@ -1304,6 +1305,7 @@ class GlobalPlanner:
                         "elapsed_sec": response_elapsed_sec,
                     }
                 )
+                finish_dispatch_decision(decision, completed=True)
                 return brief
             except Exception as exc:
                 validation_error = f"{type(exc).__name__}: {exc}"
@@ -1333,6 +1335,7 @@ class GlobalPlanner:
                     }
                 )
 
+        finish_dispatch_decision(decision, completed=False)
         attempts.append(
             {"attempt": 2, "status": "minimal_fallback", "elapsed_sec": 0.0}
         )

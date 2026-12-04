@@ -23,6 +23,7 @@ class NativeCandidate:
 
     record: TrajectoryRecord
     group: Path
+    original_prompt: str | None
     receipt: dict[str, Any]
 
 
@@ -43,6 +44,7 @@ class NativeOriginals:
             digest,
             validate_pair_inputs,
         )
+        from scenesmith.scene_expert.slow_memory.trajectory import verify_native_capture
 
         if source is None:
             return None, "pareto_native_pair_originals_missing"
@@ -84,10 +86,13 @@ class NativeOriginals:
             "physics": slot / "physics.json",
             "raw_state": slot / "raw_state.json",
             "first_request": slot / "first_request.json",
+            "candidate_payload": slot / "candidate_payload.json",
         }
         try:
             if any(not path.resolve().is_relative_to(group) for path in files.values()):
                 return None, "pareto_native_originals_escape_group"
+            if not files["candidate_payload"].is_file():
+                return None, "pareto_native_candidate_payload_missing"
             content = {name: path.read_bytes() for name, path in files.items()}
             rows, errors = load_trajectories([source])
             if (
@@ -108,6 +113,19 @@ class NativeOriginals:
                 return None, reason
             result = json.loads(content["candidate_result"])
             proof = json.loads(content["scoring_proof"])
+            payload_sha = hashlib.sha256(content["candidate_payload"]).hexdigest()
+            if (
+                "candidate_payload_sha256" in result
+                and result["candidate_payload_sha256"] != payload_sha
+            ):
+                return None, "pareto_native_candidate_payload_digest_changed"
+            reason = verify_native_capture(
+                json.loads(content["first_request"]),
+                json.loads(content["candidate_payload"]),
+                record,
+            )
+            if reason:
+                return None, reason
             if (
                 result.get("trajectory_sha256")
                 != hashlib.sha256(content["trajectory"]).hexdigest()
@@ -148,8 +166,16 @@ class NativeOriginals:
                     for name, data in content.items()
                 },
             }
+            snapshot = json.loads(content["snapshot"])
+            attributes = snapshot.get("scene_attributes") or {}
+            original_prompt = attributes.get("scene_expert_original_description") or (
+                snapshot.get("state") or {}
+            ).get("text_description")
             return NativeCandidate(
-                record.model_copy(update={"evidence": evidence}), group, receipt
+                record.model_copy(update={"evidence": evidence}),
+                group,
+                original_prompt,
+                receipt,
             ), ""
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
             return None, f"pareto_native_originals_unavailable: {error}"

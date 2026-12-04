@@ -35,13 +35,18 @@ from scenesmith.scene_expert.slow_memory.schemas import (
 )
 
 
-def _group(root: Path) -> Path:
-    group = reserve_group(root, "bedroom", 2)
+def _group(root: Path, *, prompt: str = "Place a bed", task_id: str = "bedroom") -> Path:
+    group = reserve_group(root, task_id, 2)
     assert group is not None
     input_scene = group / "input_scene"
     input_scene.mkdir()
     (input_scene / "geometry.sdf").write_text("immutable geometry")
-    snapshot = {"files": tree_hashes(input_scene), "model": EXPECTED_MODEL, "cfg": {}}
+    snapshot = {
+        "files": tree_hashes(input_scene),
+        "model": EXPECTED_MODEL,
+        "cfg": {},
+        "scene_attributes": {"scene_expert_original_description": prompt},
+    }
     write_json(group / "snapshot.json", snapshot)
     write_json(group / "status.json", {"status": "completed"})
     write_json(
@@ -57,7 +62,7 @@ def _group(root: Path) -> Path:
     )
     request = {
         "model": EXPECTED_MODEL,
-        "messages": [{"role": "user", "content": "Place a bed"}],
+        "messages": [{"role": "user", "content": prompt}],
         "tools": [],
     }
     for candidate, score, failures in (("A", 1.0, 0), ("B", 0.5, 1)):
@@ -118,18 +123,18 @@ def _group(root: Path) -> Path:
             },
         )
         record = TrajectoryRecord(
-            trajectory_id=candidate,
+            trajectory_id=candidate if task_id == "bedroom" else f"{task_id}_{candidate}",
             created_at="2026-09-14T00:00:00Z",
-            run_id=candidate,
+            run_id=candidate if task_id == "bedroom" else f"{task_id}_{candidate}",
             scene_id="bedroom",
-            task_id="bedroom",
+            task_id=task_id,
             context_hash=digest(snapshot),
             model_id=EXPECTED_MODEL,
             stage="furniture",
             agent_role="designer",
             event="request_initial_design",
             task_type="designer_initial",
-            prompt="Place a bed",
+            prompt=prompt,
             response="Placed bed " + candidate,
             response_hash=candidate,
             spatial_context={"initial_snapshot_sha256": digest(snapshot)},
@@ -177,16 +182,12 @@ def test_independent_candidate_pair_exports_without_changing_canonical(
     assert (group / "A/raw_state.json").read_bytes() == original
 
 
-def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path):
-    from scenesmith.scene_expert.slow_memory.dpo import (
-        export_dpo_dataset,
-        validate_dataset_dir,
-    )
+def _seal_native_fixture(group: Path) -> None:
+    from scenesmith.scene_expert.slow_memory.trajectory import _stable_hash
     from scenesmith.scenebenchmark_critic.intent_contract import (
         apply_contract_execution_states,
     )
 
-    group = _group(tmp_path / "originals")
     constraint = {
         "constraint_id": "count",
         "source": "explicit_prompt",
@@ -221,10 +222,41 @@ def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path
         )
         trajectory = directory / "slow_memory/trajectories.jsonl"
         original = TrajectoryRecord.model_validate_json(trajectory.read_bytes())
+        request = read_json(directory / "first_request.json")
+        tool = {"type": "function", "function": {"name": "move_furniture"}}
+        request["tools"] = [tool]
+        write_json(directory / "first_request.json", request)
+        original.messages = request["messages"]
+        original.tools = request["tools"]
+        action = {
+            "type": "function_call",
+            "name": "move_furniture",
+            "call_id": name,
+            "arguments": json.dumps({"fixture": name}),
+        }
+        output_items = [action]
+        responses = [{"output": output_items}]
+        original.metadata["raw_provider_responses_sha256"] = _stable_hash(responses, 64)
+        write_json(
+            directory / "candidate_payload.json",
+            {
+                "stage": original.stage,
+                "agent_role": original.agent_role,
+                "event": original.event,
+                "tools": original.tools,
+                "conversation_messages": original.messages,
+                "context_snapshot": original.spatial_context,
+                "agent_trace": {
+                    "raw_responses": responses,
+                    "run_input": [],
+                    "replay_items": output_items,
+                },
+            },
+        )
         original.completion_messages = [
             {
                 "role": "assistant",
-                "content": name,
+                "content": "",
                 "tool_calls": [
                     {
                         "id": name,
@@ -249,6 +281,15 @@ def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path
             },
         )
 
+
+def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path):
+    from scenesmith.scene_expert.slow_memory.dpo import (
+        export_dpo_dataset,
+        validate_dataset_dir,
+    )
+
+    group = _group(tmp_path / "originals")
+    _seal_native_fixture(group)
     output = tmp_path / "signed"
     options = dict(
         trajectory_sources=list(group.glob("*/slow_memory/trajectories.jsonl")),
@@ -266,6 +307,14 @@ def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path
     assert validation["split_counts"]["train"] == 1
     training = output / "train.jsonl"
     row = read_json(training)
+    original_rows = training.read_bytes()
+    row["chosen"][0]["tool_calls"][0]["function"]["arguments"] = {"fixture": "B"}
+    training.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert "pareto_exported_chosen_conflicts_with_original" in str(
+        validate_dataset_dir(output)["errors"]
+    )
+    training.write_bytes(original_rows)
+    row = read_json(training)
     (
         row["provenance"]["native_originals"]["chosen"],
         row["provenance"]["native_originals"]["rejected"],
@@ -276,6 +325,27 @@ def test_native_export_recomputes_both_sides_and_revalidates_saved_data(tmp_path
     # Maintain a single JSONL row for the copied/tampered dataset.
     training.write_text(json.dumps(row) + "\n", encoding="utf-8")
     assert not validate_dataset_dir(output)["valid"]
+
+    trajectory = group / "A/slow_memory/trajectories.jsonl"
+    result = group / "A/result.json"
+    original_trajectory, original_result = trajectory.read_bytes(), result.read_bytes()
+    substituted = json.loads(original_trajectory)
+    next(iter(substituted["completion_messages"][0]["tool_calls"]))["function"][
+        "arguments"
+    ] = {"fixture": "unobserved"}
+    trajectory.write_text(json.dumps(substituted) + "\n", encoding="utf-8")
+    write_json(result, {
+        **json.loads(original_result),
+        "trajectory_sha256": hashlib.sha256(trajectory.read_bytes()).hexdigest(),
+    })
+    tampered = tmp_path / "wrong_first_action"
+    export_dpo_dataset(**options, output_dir=tampered)
+    assert validate_dataset_dir(tampered)["split_counts"]["train"] == 0
+    assert "pareto_native_first_response_conflicts_with_trajectory" in (
+        tampered / "rejected_pair_diagnostics.jsonl"
+    ).read_text()
+    trajectory.write_bytes(original_trajectory)
+    result.write_bytes(original_result)
 
     path = group / "B/report.json"
     report = read_json(path)

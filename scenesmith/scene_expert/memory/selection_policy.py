@@ -253,6 +253,9 @@ class BudgetedMemoryRetriever:
                     certificates = coverage_certificates(record, obligations)
                     coverage_rows[key] = {
                         "certificates": [asdict(cert) for cert in certificates],
+                        "previous_covers": sorted({
+                            cert.obligation_id for cert in coverage_certificates(record, obligations, previous=True)
+                        }),
                         "legacy_covers": sorted(
                             legacy_record_coverage(record, obligations)
                         ),

@@ -1,5 +1,6 @@
 """Portable classification of direct furniture policy targets."""
 
+from copy import deepcopy
 from typing import Any
 
 DESIGN_TOOLS = frozenset(
@@ -15,6 +16,20 @@ DESIGN_TOOLS = frozenset(
         "rescale_furniture_tool",
     }
 )
+
+
+def first_turn_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the assistant prefix and remove opaque transport call identifiers."""
+    result = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            break
+        normalized = deepcopy(message)
+        for call in normalized.get("tool_calls") or []:
+            call.pop("id", None)
+            call.pop("call_id", None)
+        result.append(normalized)
+    return result
 
 
 def first_turn_has_design(messages: list[dict[str, Any]]) -> bool:

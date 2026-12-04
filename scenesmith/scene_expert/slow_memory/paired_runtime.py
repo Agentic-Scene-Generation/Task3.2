@@ -523,6 +523,9 @@ class InitialPair:
                 "trajectory_sha256": hashlib.sha256(
                     collector.trajectory_path.read_bytes()
                 ).hexdigest(),
+                "candidate_payload_sha256": hashlib.sha256(
+                    (directory / "candidate_payload.json").read_bytes()
+                ).hexdigest(),
             },
         )
 

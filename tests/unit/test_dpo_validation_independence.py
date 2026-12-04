@@ -109,12 +109,13 @@ def _validation_package(tmp_path: Path, validation_groups: int) -> tuple[Path, d
 @pytest.mark.parametrize(
     "validation_groups,expected_valid", [(1, False), (3, False), (4, True)]
 )
-def test_pilot_rejects_dependent_validation_pairs(
+def test_configured_group_floor_rejects_dependent_validation_pairs(
     tmp_path: Path,
     validation_groups: int,
     expected_valid: bool,
 ) -> None:
     dataset, config = _validation_package(tmp_path, validation_groups)
+    config.pop("training_profile")
     result = validate_training_request(config, dataset_dir=dataset)
 
     assert result["dataset_validation"]["valid"]
@@ -132,6 +133,7 @@ def test_small_dataset_override_cannot_bypass_validation_independence(
     tmp_path: Path,
 ) -> None:
     dataset, config = _validation_package(tmp_path, 1)
+    config.pop("training_profile")
     config["data"]["allow_unsafe_small_dataset"] = True
 
     result = validate_training_request(config, dataset_dir=dataset)
@@ -144,9 +146,18 @@ def test_validation_group_minimum_is_opt_in_for_existing_configs(
     tmp_path: Path,
 ) -> None:
     dataset, config = _validation_package(tmp_path, 1)
+    config.pop("training_profile")
     config["data"].pop("minimum_unique_validation_groups")
 
     assert validate_training_request(config, dataset_dir=dataset)["valid"]
+
+
+def test_research_pilot_rejects_unwitnessed_pairs_even_with_eight_plus_four(tmp_path):
+    dataset, config = _validation_package(tmp_path, 4)
+    result = validate_training_request(config, dataset_dir=dataset)
+    assert not result["valid"]
+    assert any("native_pareto_v1" in error for error in result["errors"])
+    assert any("pinned SHA256" in error for error in result["errors"])
 
 
 def test_copied_decision_is_detected_after_all_external_labels_are_replaced(tmp_path):

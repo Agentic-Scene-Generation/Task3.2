@@ -106,7 +106,7 @@ def _app_identity(row: dict, hash_key: str) -> tuple:
 
 def _application_inventory(
     output, scene, case_id, terminal, identity
-) -> tuple[dict, dict, set]:
+) -> tuple[dict, dict, dict]:
     files = capture_files(output, case_id, scene)
     if files != terminal["application_artifact_sha256"][case_id]:
         raise ValueError(
@@ -114,17 +114,41 @@ def _application_inventory(
         )
     requests = {}
     responses = {}
-    completed_events = set()
+    starts = {}
+    ends = {}
+    observations = {}
     for relative, sha in files.items():
         row, _ = _read_bound_receipt(output, {"path": relative, "sha256": sha})
         name = Path(relative).name
         if relative.startswith("application_dispatch/"):
-            request_id = row["request_id"]
             if row.get("case_id") != case_id:
                 raise ValueError(
                     f"{case_id}: application receipt belongs to another case"
                 )
-            if name == f"{request_id}.dispatch.json":
+            decision_id = row.get("decision_id")
+            request_id = row.get("request_id")
+            if name in {
+                f"{decision_id}.decision_start.json",
+                f"{decision_id}.decision_end.json",
+            }:
+                state = row.get("state")
+                keys = tuple(row.get(key) for key in ("stage", "role", "event"))
+                is_start = name.endswith(".decision_start.json")
+                if (
+                    row.get("schema_version") != CAPTURE_SCHEMA
+                    or any(row.get(key) != value for key, value in identity.items())
+                    or not isinstance(decision_id, str)
+                    or not decision_id
+                    or any(not isinstance(value, str) or not value for value in keys)
+                    or (
+                        state != "started"
+                        if is_start
+                        else state not in {"completed", "failed"}
+                    )
+                ):
+                    raise ValueError(f"{case_id}: invalid logical application receipt")
+                (starts if is_start else ends)[decision_id] = (keys, state)
+            elif name == f"{request_id}.dispatch.json":
                 if row.get("schema_version") != CAPTURE_SCHEMA or any(
                     row.get(key) != value for key, value in identity.items()
                 ):
@@ -132,7 +156,7 @@ def _application_inventory(
                         f"{case_id}: dispatch belongs to another native launch"
                     )
                 requests[request_id] = _app_identity(row, "request_sha256")
-            elif name == f"{request_id}.response.json":
+            elif isinstance(request_id, str) and name == f"{request_id}.response.json":
                 status = row.get("http_status")
                 if type(status) is not int or not 100 <= status <= 599:
                     raise ValueError(f"{case_id}: invalid application HTTP status")
@@ -144,20 +168,57 @@ def _application_inventory(
             and not row.get("error")
             and (row.get("output") or row.get("raw_response") or row.get("tool_calls"))
         ):
-            event = row.get("event")
-            if event == "get_current_scene_state_direct":
+            if row.get("event") == "get_current_scene_state_direct":
                 continue
-            role = row.get("agent_role")
-            if role == "critic" and event in {
-                "observe_scene",
-                "get_current_scene_state",
-                "score_scene",
-            }:
-                event = "request_critique"
-            completed_events.add((row.get("stage"), role, event))
+            decision_id = row.get("decision_id")
+            keys = (row.get("stage"), row.get("agent_role"), row.get("event"))
+            if not isinstance(decision_id, str) or not decision_id:
+                raise ValueError(
+                    f"{case_id}: successful application event lacks a logical decision"
+                )
+            observation = (
+                keys,
+                json.dumps(
+                    {
+                        key: row.get(key)
+                        for key in (
+                            "prompt",
+                            "output",
+                            "raw_response",
+                            "tool_calls",
+                            "agent_trace",
+                        )
+                    },
+                    sort_keys=True,
+                ),
+            )
+            if observations.setdefault(decision_id, observation) != observation:
+                raise ValueError(
+                    f"{case_id}: different application events reuse a decision"
+                )
     if responses.keys() - requests.keys():
         raise ValueError(f"{case_id}: application response without its dispatch")
-    return requests, responses, completed_events
+    if starts.keys() != ends.keys() or any(
+        keys != starts[decision_id][0] for decision_id, (keys, _) in ends.items()
+    ):
+        raise ValueError(
+            f"{case_id}: logical application decision lacks a matching closure"
+        )
+    if any(starts.get(row[1], (None,))[0] != row[2:5] for row in requests.values()):
+        raise ValueError(f"{case_id}: HTTP dispatch lacks its owning logical decision")
+    completed = {
+        decision_id: keys
+        for decision_id, (keys, state) in ends.items()
+        if state == "completed"
+    }
+    if any(
+        completed.get(decision_id) != row[0]
+        for decision_id, row in observations.items()
+    ):
+        raise ValueError(
+            f"{case_id}: successful application event lacks a completed decision"
+        )
+    return requests, responses, completed
 
 
 def attach_routing_review(
@@ -215,13 +276,14 @@ def attach_routing_review(
         raise ValueError("routing review must cover all assignments exactly once")
     routes = {}
     for case_id, evidence in by_case.items():
-        requests, responses, app_events = _application_inventory(
+        requests, responses, completed = _application_inventory(
             output, scene_directories[case_id], case_id, terminal, identity
         )
         diagnostics = application[case_id] = {
             "attempted": len(requests),
             "http_responses": len(responses),
             "model_responses": sum(200 <= code < 300 for code in responses.values()),
+            "completed_decisions": len(completed),
             "without_client_response": sorted(requests.keys() - responses.keys()),
         }
         index, digest = _read_bound_receipt(output, evidence["wire_index"])
@@ -255,8 +317,10 @@ def attach_routing_review(
             forwarded=len(forwarded_app),
             missing_server_receipts=sorted(requests.keys() - received.keys()),
         )
-        witnessed_events = {
-            requests[key][2:5] for key, code in responses.items() if 200 <= code < 300
+        witnessed_decisions = {
+            requests[key][1]: requests[key][2:5]
+            for key, code in responses.items()
+            if 200 <= code < 300 and key in forwarded_app
         }
         if (
             len(received) != len(incoming)
@@ -267,7 +331,10 @@ def attach_routing_review(
                 200 <= code < 300 and key not in forwarded_app
                 for key, code in responses.items()
             )
-            or app_events - witnessed_events
+            or any(
+                witnessed_decisions.get(key) != value
+                for key, value in completed.items()
+            )
         ):
             raise ValueError(
                 f"{case_id}: application attempts and service ingress/forwarding do not reconcile"

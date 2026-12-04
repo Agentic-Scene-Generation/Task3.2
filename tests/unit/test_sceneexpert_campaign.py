@@ -163,6 +163,9 @@ def test_bulk_group_slots_are_unique_under_parallel_reservation(tmp_path):
             pool.map(lambda i: reserve_group(tmp_path, str(i), 128), range(32))
         )
     assert len(set(groups)) == 32 and all(group.is_dir() for group in groups)
+    with ThreadPoolExecutor(8) as pool:
+        duplicates = list(pool.map(lambda _: reserve_group(tmp_path, "shared", 128), range(8)))
+    assert sum(group is not None for group in duplicates) == 1
     with pytest.raises(ValueError):
         reserve_group(tmp_path, "bad", 513)
 
@@ -263,7 +266,9 @@ def test_pilot_preflight_preserves_context_and_completion_contract(tmp_path):
         "lora": {"target_modules": ["q_proj"]},
         "training": {"output_dir": str(tmp_path / "training")},
     }, "furniture_initial_pilot")
-    assert validate_training_request(config, dataset_dir=output)["valid"]
+    strict = validate_training_request(config, dataset_dir=output)
+    assert not strict["valid"]
+    assert any("native_pareto_v1" in error for error in strict["errors"])
     config["data"]["minimum_validation_pairs"] = 5
     assert any("at least 5" in error for error in
                validate_training_request(config, dataset_dir=output)["errors"])

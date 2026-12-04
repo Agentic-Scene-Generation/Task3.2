@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 from collections import Counter
@@ -96,17 +97,29 @@ def reserve_group(root: Path, identity: str, limit: int) -> Path | None:
     if not 1 <= limit <= 512:
         raise ValueError("initial collection supports 1 to 512 decision groups")
     root.mkdir(parents=True, exist_ok=True)
-    for group in root.glob("group_*/identity.json"):
-        if read_json(group).get("identity") == identity:
-            return None
-    for index in range(limit):
-        group = root / f"group_{index:03d}"
-        try:
-            group.mkdir()
-        except FileExistsError:
-            continue
-        write_json(group / "identity.json", {"identity": identity})
-        return group
+    # Keep the duplicate scan and publication together across collectors.
+    # Closing the handle releases the lock on both supported systems.
+    with (root / ".reservation.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        for group in root.glob("group_*/identity.json"):
+            if read_json(group).get("identity") == identity:
+                return None
+        for index in range(limit):
+            group = root / f"group_{index:03d}"
+            try:
+                group.mkdir()
+            except FileExistsError:
+                continue
+            write_json(group / "identity.json", {"identity": identity})
+            return group
     return None
 
 

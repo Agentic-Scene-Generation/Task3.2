@@ -33,6 +33,7 @@ from scenesmith.scene_expert.context_bundle import (
     utc_now,
 )
 from scenesmith.scene_expert.routing_dispatch import (
+    finish_dispatch_decision,
     structured_decision,
     structured_dispatch_identity,
     sync_dispatch_options,
@@ -362,6 +363,7 @@ class SceneExpertStructuredLLMClient:
                     response=response,
                     attempt=attempt,
                 )
+                finish_dispatch_decision(decision, completed=True)
                 return StructuredLLMResult(
                     value=value,
                     content=content,
@@ -409,6 +411,7 @@ class SceneExpertStructuredLLMClient:
                 if attempt_number >= active_profile.max_attempts:
                     break
 
+        finish_dispatch_decision(decision, completed=False)
         return StructuredLLMResult(
             content=previous_content,
             reasoning_content=last_reasoning,

@@ -15,12 +15,13 @@ import lxml.etree as ET
 import numpy as np
 import trimesh
 import yaml
-from agents import Agent, FunctionTool, ModelSettings, Runner, RunResult
+from agents import Agent, FunctionTool, ModelSettings, RunResult
 from omegaconf import DictConfig
 from pydrake.all import RigidTransform, RotationMatrix
 
 from scenesmith.agent_utils.action_logger import log_scene_action
 from scenesmith.agent_utils.base_stateful_agent import (
+    _run_routed_agent,
     BaseStatefulAgent,
     log_agent_usage,
 )
@@ -457,12 +458,12 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
         ]
 
         async with self._reasoning_persistence_context_for_session(self.critic_session):
-            result = await Runner.run(
+            result, _ = await _run_routed_agent(
+                self, role="critic", event="request_critique",
                 starting_agent=critic_score,
                 input=score_input,
                 session=None,
                 max_turns=self.cfg.agents.critic_agent.max_turns,
-                run_config=self._create_run_config(role="critic", event="request_critique"),
             )
         log_agent_usage(result=result, agent_name="CRITIC (FLOOR PLAN)")
 
@@ -690,12 +691,12 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
         async with self._reasoning_persistence_context_for_session(
             self.designer_session
         ):
-            result = await Runner.run(
+            result, _ = await _run_routed_agent(
+                self, role="designer", event="request_initial_design",
                 starting_agent=self.designer,
                 input=instruction,
                 session=self.designer_session,
                 max_turns=self.cfg.agents.designer_agent.max_turns,
-                run_config=self._create_run_config(role="designer", event="request_initial_design"),
             )
         log_agent_usage(result=result, agent_name="DESIGNER (INITIAL FLOOR PLAN)")
 
@@ -727,12 +728,12 @@ class StatefulFloorPlanAgent(BaseStatefulAgent, BaseFloorPlanAgent):
         async with self._reasoning_persistence_context_for_session(
             self.designer_session
         ):
-            result = await Runner.run(
+            result, _ = await _run_routed_agent(
+                self, role="designer", event="request_design_change",
                 starting_agent=self.designer,
                 input=full_instruction,
                 session=self.designer_session,
                 max_turns=self.cfg.agents.designer_agent.max_turns,
-                run_config=self._create_run_config(role="designer", event="request_design_change"),
             )
         log_agent_usage(result=result, agent_name="DESIGNER (CHANGE FLOOR PLAN)")
 

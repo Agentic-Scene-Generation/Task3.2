@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-CAPTURE_SCHEMA = "sceneexpert.app_dispatch.v1"
+CAPTURE_SCHEMA = "sceneexpert.app_dispatch.v2"
 _SCOPE: ContextVar[dict[str, str] | None] = ContextVar(
     "routing_dispatch_scope", default=None
 )
@@ -106,16 +106,15 @@ def _respond(root: Path, response: Any) -> None:
         )
 
 
-def async_dispatch_hooks(path: Path, *, stage: str, role: str, event: str) -> dict:
-    """Assign one model session decision, logging each real HTTP attempt."""
+def async_dispatch_hooks() -> dict:
+    """Record HTTP attempts against the application invocation that owns them."""
     capture = _capture()
     if capture is None:
         return {}
     root, launch = capture
-    context = _decision(launch, path, stage, role, event)
 
     async def request(value: Any) -> None:
-        _begin(root, launch, value, context)
+        _begin(root, launch, value, _SCOPE.get())
 
     async def response(value: Any) -> None:
         _respond(root, value)
@@ -149,7 +148,37 @@ def structured_dispatch_identity(
         return None
     if path is None:
         raise ValueError("structured model dispatch lacks a scene audit path")
-    return _decision(capture[1], path, stage or "scene", role, event)
+    root, launch = capture
+    identity = _decision(launch, path, stage or "scene", role, event)
+    _decision_receipt(root, launch, identity, "started")
+    return identity
+
+
+def _decision_receipt(root: Path, launch: dict, identity: dict, state: str) -> None:
+    _write(
+        root,
+        identity["case_id"],
+        identity["decision_id"],
+        "decision_start" if state == "started" else "decision_end",
+        {
+            "schema_version": CAPTURE_SCHEMA,
+            **{
+                key: launch[key]
+                for key in ("plan_sha256", "arm", "job_uid", "worker_uid")
+            },
+            **identity,
+            "state": state,
+        },
+    )
+
+
+def finish_dispatch_decision(identity: dict | None, *, completed: bool) -> None:
+    """Seal the logical outcome independently of the HTTP client callbacks."""
+    if identity is not None:
+        root, launch = _capture()
+        _decision_receipt(
+            root, launch, identity, "completed" if completed else "failed"
+        )
 
 
 @contextmanager
@@ -159,6 +188,20 @@ def structured_decision(identity: dict | None):
         yield
     finally:
         _SCOPE.reset(token)
+
+
+@contextmanager
+def routed_invocation(path: Path | None, *, stage: str, role: str, event: str):
+    """Scope one SDK Runner invocation, including its retries and nested tools."""
+    identity = structured_dispatch_identity(path, stage=stage, role=role, event=event)
+    with structured_decision(identity):
+        try:
+            yield identity["decision_id"] if identity is not None else None
+        except BaseException:
+            finish_dispatch_decision(identity, completed=False)
+            raise
+        else:
+            finish_dispatch_decision(identity, completed=True)
 
 
 def capture_files(output: Path, case_id: str, scene: Path) -> dict[str, str]:

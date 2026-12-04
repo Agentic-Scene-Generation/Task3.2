@@ -13,11 +13,14 @@ from typing import Any
 import yaml
 
 from scenesmith.scene_expert.slow_memory.dpo import validate_dataset_dir
+from scenesmith.scene_expert.slow_memory.dpo_roster import read_research_roster
+from scenesmith.scene_expert.slow_memory.pareto import PARETO_POLICY
 from scenesmith.scene_expert.slow_memory.schemas import DPOPreferencePair
 
 PAIR_LOCAL_PILOT = "furniture_initial_pairlocal_pilot_v2"
 FEASIBILITY_PILOT = "furniture_initial_feasibility_4t3v_v1"
 PILOT_PROFILES = frozenset({"furniture_initial_pilot", PAIR_LOCAL_PILOT, FEASIBILITY_PILOT})
+RESEARCH_PROFILES = frozenset({"furniture_initial", "furniture_initial_pilot"})
 
 
 def apply_training_profile(config: dict[str, Any], profile: str) -> dict[str, Any]:
@@ -201,7 +204,53 @@ def validate_training_request(
         errors.append("text-only model.max_length must be at least 1024 tokens")
 
     dataset_dir = Path(dataset_dir)
-    validation = validate_dataset_dir(dataset_dir)
+    manifest_path = dataset_dir / "manifest.json"
+    manifest: dict[str, Any] = {}
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+        if not isinstance(manifest, dict):
+            raise ValueError("expected an object")
+    except (OSError, ValueError) as error:
+        errors.append(f"dataset manifest.json cannot be read: {error}")
+        manifest = {}
+    profile = config.get("training_profile")
+    research = (
+        profile in RESEARCH_PROFILES
+        or manifest.get("preference_policy") == PARETO_POLICY
+        or manifest.get("research_roster") is not None
+    )
+    roster = None
+    if research:
+        if profile not in RESEARCH_PROFILES:
+            errors.append("native Pareto training requires an explicit research profile")
+        if (
+            manifest.get("preference_policy") != PARETO_POLICY
+            or manifest.get("completion_view") != "first_turn"
+            or manifest.get("included_task_types") != ["designer_initial"]
+        ):
+            errors.append("research training requires native_pareto_v1 furniture first_turn data")
+        reference = data_cfg.get("research_roster")
+        if (
+            not isinstance(reference, dict)
+            or not isinstance(reference.get("path"), str)
+            or not isinstance(reference.get("sha256"), str)
+            or len(reference["sha256"]) != 64
+        ):
+            errors.append("research training requires data.research_roster path and pinned SHA256")
+        else:
+            try:
+                roster = read_research_roster(
+                    Path(reference["path"]), expected_sha256=reference["sha256"]
+                )
+                if (manifest.get("research_roster") or {}).get("sha256") != roster.sha256:
+                    errors.append("dataset was not exported with the configured research roster")
+            except (OSError, AttributeError, ValueError) as error:
+                errors.append(f"invalid research roster: {error}")
+    validation = validate_dataset_dir(
+        dataset_dir,
+        expected_policy=PARETO_POLICY if research else None,
+        frozen_roster=roster,
+    )
     if not validation["valid"]:
         errors.extend(f"dataset: {error}" for error in validation.get("errors", []))
     multimodal_pairs = int(validation.get("multimodal_pair_count", 0) or 0)
@@ -225,9 +274,15 @@ def validate_training_request(
     }
     for split, group_count in validation["split_independent_groups"].items():
         split_stats[split]["unique_leakage_groups"] = group_count
-    allow_small = bool(data_cfg.get("allow_unsafe_small_dataset", False))
+    allow_small = not research and bool(data_cfg.get("allow_unsafe_small_dataset", False))
     min_train_pairs = int(data_cfg.get("minimum_train_pairs", 16) or 0)
     min_groups = int(data_cfg.get("minimum_unique_train_groups", 8) or 0)
+    if research:
+        minimum_train = 8 if profile == "furniture_initial_pilot" else 16
+        min_train_pairs = max(min_train_pairs, minimum_train)
+        min_groups = max(min_groups, minimum_train)
+        if validation["split_counts"]["test"]:
+            errors.append("research training excludes held-out TEST pairs")
     if split_stats["train"]["pair_count"] < min_train_pairs:
         message = (
             f"training split has {split_stats['train']['pair_count']} pairs; "
@@ -285,6 +340,8 @@ def validate_training_request(
     if gate_cfg.get("require_test", True) and split_stats["test"]["pair_count"] == 0:
         errors.append("quality gate requires a non-empty held-out test split")
     minimum_validation = int(data_cfg.get("minimum_validation_pairs", 0) or 0)
+    if profile == "furniture_initial_pilot":
+        minimum_validation = max(minimum_validation, 4)
     if split_stats["validation"]["pair_count"] < minimum_validation:
         errors.append(
             f"validation split has {split_stats['validation']['pair_count']} pairs; "
@@ -293,6 +350,21 @@ def validate_training_request(
     minimum_validation_groups = int(
         data_cfg.get("minimum_unique_validation_groups", 0) or 0
     )
+    if research:
+        minimum_validation_groups = max(
+            minimum_validation_groups, 4 if profile == "furniture_initial_pilot" else 1
+        )
+    capacity = roster.capacity() if roster is not None else None
+    if capacity is not None:
+        for split, minimum in (("train", min_groups), ("validation", minimum_validation_groups)):
+            families = capacity[split]["families"]
+            if families < minimum:
+                errors.append(
+                    f"frozen {split} roster has at most {families} eligible semantic "
+                    f"families; at least {minimum} are required"
+                )
+            split_stats[split]["certified_tasks"] = validation["split_certified_tasks"][split]
+            split_stats[split]["certified_families"] = validation["split_certified_families"][split]
     if split_stats["validation"]["unique_leakage_groups"] < minimum_validation_groups:
         errors.append(
             "validation split has "
@@ -300,69 +372,60 @@ def validate_training_request(
             f"scenario groups; at least {minimum_validation_groups} are required"
         )
 
-    manifest_path = dataset_dir / "manifest.json"
-    manifest: dict[str, Any] = {}
-    if not manifest_path.exists():
-        errors.append("dataset manifest.json is missing")
-    else:
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            errors.append(f"dataset manifest.json is invalid: {exc}")
-        else:
-            if manifest.get("schema_version") != "sceneexpert.dpo_dataset_manifest.v2":
+    if manifest:
+        if manifest.get("schema_version") != "sceneexpert.dpo_dataset_manifest.v2":
+            errors.append(
+                "training requires a v2 DPO package; re-export legacy trajectories "
+                "so tool, media, spatial, and causal gates are enforced"
+            )
+        policy = manifest.get("pairing_policy") or {}
+        required_policy = {
+            "synthetic_rejected_responses_allowed": False,
+            "same_context_required": True,
+            "authoritative_evidence_required": True,
+            "same_tool_schema_required": True,
+            "same_visual_input_required": True,
+            "same_spatial_context_required": True,
+            "critic_causal_evidence_required": True,
+        }
+        for key, expected in required_policy.items():
+            if policy.get(key) is not expected:
+                errors.append(f"dataset pairing policy does not enforce {key}")
+        if config.get("training_profile") in {
+            "furniture_initial",
+            "furniture_initial_pilot",
+            PAIR_LOCAL_PILOT,
+            FEASIBILITY_PILOT,
+            "pipeline_smoke",
+        }:
+            if manifest.get("completion_view") != "first_turn":
                 errors.append(
-                    "training requires a v2 DPO package; re-export legacy trajectories "
-                    "so tool, media, spatial, and causal gates are enforced"
+                    "initial-policy training requires a first_turn export; tool results are not policy targets"
                 )
-            policy = manifest.get("pairing_policy") or {}
-            required_policy = {
-                "synthetic_rejected_responses_allowed": False,
-                "same_context_required": True,
-                "authoritative_evidence_required": True,
-                "same_tool_schema_required": True,
-                "same_visual_input_required": True,
-                "same_spatial_context_required": True,
-                "critic_causal_evidence_required": True,
-            }
-            for key, expected in required_policy.items():
-                if policy.get(key) is not expected:
-                    errors.append(f"dataset pairing policy does not enforce {key}")
-            if config.get("training_profile") in {
-                "furniture_initial",
-                "furniture_initial_pilot",
-                PAIR_LOCAL_PILOT,
-                FEASIBILITY_PILOT,
-                "pipeline_smoke",
-            }:
-                if manifest.get("completion_view") != "first_turn":
-                    errors.append(
-                        "initial-policy training requires a first_turn export; tool results are not policy targets"
-                    )
-                for split in ("train", "validation", "test"):
-                    path = dataset_dir / f"{split}.jsonl"
-                    if not path.exists():
+            for split in ("train", "validation", "test"):
+                path = dataset_dir / f"{split}.jsonl"
+                if not path.exists():
+                    continue
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
                         continue
-                    for line in path.read_text(encoding="utf-8").splitlines():
-                        if not line.strip():
-                            continue
-                        try:
-                            pair = json.loads(line)
-                        except json.JSONDecodeError:
-                            # The dataset validator already records malformed rows.
-                            continue
-                        if not isinstance(pair, dict):
-                            continue
-                        if any(
-                            not isinstance(message, dict)
-                            or message.get("role") != "assistant"
-                            for side in ("chosen", "rejected")
-                            for message in pair.get(side, [])
-                        ):
-                            errors.append(
-                                f"{split}: first_turn completions contain environment messages"
-                            )
-                            break
+                    try:
+                        pair = json.loads(line)
+                    except json.JSONDecodeError:
+                        # The dataset validator already records malformed rows.
+                        continue
+                    if not isinstance(pair, dict):
+                        continue
+                    if any(
+                        not isinstance(message, dict)
+                        or message.get("role") != "assistant"
+                        for side in ("chosen", "rejected")
+                        for message in pair.get(side, [])
+                    ):
+                        errors.append(
+                            f"{split}: first_turn completions contain environment messages"
+                        )
+                        break
 
     output_value = str(train_cfg.get("output_dir") or "").strip()
     output_dir = Path(output_value) if output_value else Path()
@@ -383,6 +446,7 @@ def validate_training_request(
     return {
         "valid": not errors,
         "errors": errors,
+        "research_roster_capacity": capacity,
         "warnings": warnings,
         "model_name_or_path": model_ref,
         "backend": backend,

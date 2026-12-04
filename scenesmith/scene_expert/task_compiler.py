@@ -22,6 +22,7 @@ from scenesmith.agent_utils.thinking import (
 )
 from scenesmith.scene_expert.context_bundle import build_llm_call_debug_record
 from scenesmith.scene_expert.routing_dispatch import (
+    finish_dispatch_decision,
     structured_decision,
     structured_dispatch_identity,
     sync_dispatch_options,
@@ -1111,6 +1112,7 @@ class TaskCompiler:
                     }
                 )
                 _append_llm_debug(record)
+                finish_dispatch_decision(decision, completed=True)
                 return task_spec
             except Exception as exc:
                 validation_error = f"{type(exc).__name__}: {exc}"
@@ -1148,6 +1150,7 @@ class TaskCompiler:
                 )
                 _append_llm_debug(record)
 
+        finish_dispatch_decision(decision, completed=False)
         attempts.append(
             {"attempt": 2, "status": "deterministic_fallback", "elapsed_sec": 0.0}
         )

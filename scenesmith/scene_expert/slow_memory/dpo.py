@@ -8,12 +8,19 @@ import math
 import shutil
 import time
 from collections import Counter, defaultdict
-from copy import deepcopy
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from pydantic import ValidationError
 
+from scenesmith.scene_expert.slow_memory.decision_scope import (
+    first_turn_messages as _first_turn,
+)
+from scenesmith.scene_expert.slow_memory.dpo_roster import (
+    ResearchRoster,
+    read_research_roster,
+)
 from scenesmith.scene_expert.slow_memory.independence import (
     DecisionIdentities,
     Identity,
@@ -206,20 +213,6 @@ def _completion_messages(record: TrajectoryRecord) -> list[dict[str, Any]]:
     ]
 
 
-def _first_turn(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result = []
-    for message in messages:
-        if message.get("role") != "assistant":
-            break
-        normalized = deepcopy(message)
-        for call in normalized.get("tool_calls") or []:
-            # Transport IDs do not change the sampled policy action.
-            call.pop("id", None)
-            call.pop("call_id", None)
-        result.append(normalized)
-    return result
-
-
 def _image_identity(record: TrajectoryRecord, cache: dict[Path, str]) -> list[str]:
     """Verify each side's source bytes before copying the chosen package view."""
     identities = []
@@ -344,6 +337,7 @@ def _pick_native_pair(
     media_hashes: dict[Path, str],
     diagnostics: list[dict[str, Any]],
     minimum_margin: float,
+    roster: ResearchRoster | None,
 ):
     from scenesmith.scene_expert.slow_memory.decision_scope import first_turn_has_design
 
@@ -388,7 +382,14 @@ def _pick_native_pair(
                         left.record, right.record, min_quality_margin=minimum_margin
                     )
                     if not reason and margin is not None:
-                        return left, right
+                        try:
+                            binding = roster.match(left) if roster is not None else None
+                            if roster is not None and binding != roster.match(right):
+                                raise ValueError("native candidates bind different roster tasks")
+                        except (OSError, ValueError) as error:
+                            reason, detail = "pareto_frozen_roster_mismatch", str(error)
+                        else:
+                            return left, right, binding
                     if not reason:
                         reason, detail = (
                             str(evidence.get("reason") or "invalid_preference_margin"),
@@ -410,6 +411,7 @@ def build_preference_pairs(
     preference_policy: str = "strict",
     include_task_types: set[str] | frozenset[str] | None = None,
     source_locations: dict[str, Path] | None = None,
+    frozen_roster: ResearchRoster | None = None,
 ) -> tuple[list[DPOPreferencePair], list[dict[str, Any]]]:
     """Build one observed best-vs-worst pair per exact decision context.
 
@@ -500,6 +502,7 @@ def build_preference_pairs(
             record for record in records if record.evidence.verdict == "rejected"
         ]
         native_originals = {}
+        binding = None
         if preference_policy == PARETO_POLICY and accepted and rejected:
             picked = _pick_native_pair(
                 accepted,
@@ -509,10 +512,11 @@ def build_preference_pairs(
                 media_hashes,
                 diagnostics,
                 min_quality_margin,
+                frozen_roster,
             )
             if picked is None:
                 continue
-            left, right = picked
+            left, right, binding = picked
             chosen, negative = left.record, right.record
             preference_basis = "accepted_vs_rejected_outcome"
             relative = None
@@ -520,6 +524,9 @@ def build_preference_pairs(
             native_originals = {
                 "native_originals": {"chosen": left.receipt, "rejected": right.receipt}
             }
+            if binding is not None:
+                native_originals["roster_binding"] = binding.binding()
+                native_originals["source_scenario_family_id"] = chosen.scenario_family_id
         elif preference_policy == PARETO_POLICY:
             _append_diagnostic(
                 diagnostics,
@@ -653,7 +660,10 @@ def build_preference_pairs(
                 tools=chosen.tools,
                 images=_image_paths(chosen),
                 context_hash=chosen.context_hash,
-                leakage_group=chosen.scenario_family_id or chosen.task_id,
+                leakage_group=(
+                    binding.family if binding is not None else
+                    chosen.scenario_family_id or chosen.task_id
+                ),
                 task_id=chosen.task_id,
                 stage=chosen.stage,
                 agent_role=chosen.agent_role,
@@ -839,7 +849,11 @@ def _materialize_pair_media(
 
 
 def _validate_native_export(
-    pair: DPOPreferencePair, originals: NativeOriginals, dataset_dir: Path
+    pair: DPOPreferencePair,
+    originals: NativeOriginals,
+    dataset_dir: Path,
+    split: str,
+    roster: ResearchRoster | None,
 ) -> str:
     from scenesmith.scene_expert.slow_memory.decision_scope import first_turn_has_design
 
@@ -870,6 +884,18 @@ def _validate_native_export(
     if reasons:
         return _canonical(reasons)
     left, right = verified
+    leakage_group = left.record.scenario_family_id or left.record.task_id
+    if roster is not None:
+        binding = roster.match(left)
+        if (
+            binding != roster.match(right)
+            or binding.split != split
+            or binding.binding() != pair.provenance.get("roster_binding")
+            or left.record.scenario_family_id
+            != pair.provenance.get("source_scenario_family_id")
+        ):
+            return "pareto_exported_roster_binding_conflicts_with_original"
+        leakage_group = binding.family
     reason = verified_native_order(left, right)
     if reason:
         return reason
@@ -890,7 +916,7 @@ def _validate_native_export(
         or pair.task_id != left.record.task_id
         or pair.context_hash != left.record.context_hash
         or pair.spatial_context != left.record.spatial_context
-        or pair.leakage_group != (left.record.scenario_family_id or left.record.task_id)
+        or pair.leakage_group != leakage_group
     ):
         return "pareto_exported_context_conflicts_with_original"
     for side, original in zip(("chosen", "rejected"), verified, strict=True):
@@ -913,6 +939,7 @@ def validate_dataset_dir(
     *,
     expected_policy: str | None = None,
     frozen_split: dict[str, str] | None = None,
+    frozen_roster: ResearchRoster | None = None,
 ) -> dict[str, Any]:
     """Validate schemas, preference proofs, media, and split isolation."""
 
@@ -927,11 +954,21 @@ def validate_dataset_dir(
         try:
             manifest = json.loads(manifest_path.read_bytes())
             expected_policy = manifest.get("preference_policy")
-            frozen_split = manifest.get("split_assignments")
-        except (OSError, ValueError, AttributeError) as exc:
+            if frozen_split is None:
+                frozen_split = manifest.get("split_assignments")
+            reference = manifest.get("research_roster")
+            if frozen_roster is None and reference is not None:
+                frozen_roster = read_research_roster(
+                    Path(reference["path"]), expected_sha256=reference["sha256"]
+                )
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             errors.append(f"invalid dataset manifest: {exc}")
+    if frozen_roster is not None and expected_policy != PARETO_POLICY:
+        errors.append("research roster requires native Pareto policy")
     split_groups: dict[str, set[str]] = {}
     split_counts: dict[str, int] = {}
+    certified_tasks: dict[str, set[str]] = {split: set() for split in split_names}
+    certified_families: dict[str, set[str]] = {split: set() for split in split_names}
     pair_ids: set[str] = set()
     role_counts: Counter[str] = Counter()
     task_type_counts: Counter[str] = Counter()
@@ -987,18 +1024,26 @@ def validate_dataset_dir(
                             "native Pareto use requires the original row policy tag"
                         )
                     elif (
-                        not isinstance(frozen_split, dict)
-                        or frozen_split.get(pair.leakage_group) != split
+                        frozen_roster is None
+                        and (
+                            not isinstance(frozen_split, dict)
+                            or frozen_split.get(pair.leakage_group) != split
+                        )
                     ):
                         reason = "native Pareto use requires the frozen family split"
                     else:
-                        reason = _validate_native_export(pair, originals, dataset_dir)
+                        reason = _validate_native_export(
+                            pair, originals, dataset_dir, split, frozen_roster
+                        )
                 except (OSError, TypeError, ValueError) as error:
                     reason = str(error)
                 if reason:
                     errors.append(
                         f"invalid native Pareto pair {pair.pair_id}: {reason}"
                     )
+                elif frozen_roster is not None:
+                    certified_tasks[split].add(pair.task_id)
+                    certified_families[split].add(pair.leakage_group)
             if pair.agent_role == "critic" and not (
                 pair.chosen_outcome.causal_link_verified
                 and pair.rejected_outcome.causal_link_verified
@@ -1045,6 +1090,12 @@ def validate_dataset_dir(
         "errors": errors,
         "split_counts": split_counts,
         "split_independent_groups": independent_groups,
+        "split_certified_tasks": {
+            split: len(tasks) for split, tasks in certified_tasks.items()
+        },
+        "split_certified_families": {
+            split: len(families) for split, families in certified_families.items()
+        },
         "split_leakage_groups": {
             split: sorted(groups) for split, groups in split_groups.items()
         },
@@ -1066,6 +1117,7 @@ def export_dpo_dataset(
     min_quality_margin: float = 0.05,
     preference_policy: str = "strict",
     split_assignments: dict[str, str] | None = None,
+    frozen_roster: ResearchRoster | None = None,
     completion_view: str = "full",
     require_direct_action: bool = False,
     include_task_types: set[str] | frozenset[str] | None = DEFAULT_TRAINING_TASK_TYPES,
@@ -1075,6 +1127,18 @@ def export_dpo_dataset(
     trajectory_sources = [Path(path) for path in trajectory_sources]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    roster_capacity = None
+    if frozen_roster is not None:
+        if preference_policy != PARETO_POLICY:
+            raise ValueError("research roster requires native Pareto policy")
+        if split_assignments is not None and split_assignments != {
+            task.task_id: task.split for task in frozen_roster.tasks.values()
+        }:
+            raise ValueError("split assignments disagree with the research roster")
+        split_assignments = {
+            task.family: task.split for task in frozen_roster.tasks.values()
+        }
+        roster_capacity = frozen_roster.capacity()
     locations: dict[str, Path] | None = (
         {} if preference_policy == PARETO_POLICY else None
     )
@@ -1087,6 +1151,7 @@ def export_dpo_dataset(
         preference_policy=preference_policy,
         include_task_types=include_task_types,
         source_locations=locations,
+        frozen_roster=frozen_roster,
     )
     diagnostics = load_diagnostics + pair_diagnostics
     if preference_policy == PARETO_POLICY and pairs and split_assignments is None:
@@ -1226,6 +1291,7 @@ def export_dpo_dataset(
         "tool_pair_count": sum(bool(pair.tools) for pair in pairs),
         "multimodal_pair_count": sum(bool(pair.images) for pair in pairs),
         "split_counts": {split: len(rows) for split, rows in splits.items()},
+        "research_roster_capacity": roster_capacity,
         "unique_leakage_groups": len(connected_indices(identities)),
         "quality_margin": {
             "minimum_required": min_quality_margin,
@@ -1254,7 +1320,10 @@ def export_dpo_dataset(
         newline="\n",
     )
     validation = validate_dataset_dir(
-        output_dir, expected_policy=preference_policy, frozen_split=split_assignments
+        output_dir,
+        expected_policy=preference_policy,
+        frozen_split=split_assignments,
+        frozen_roster=frozen_roster,
     )
     (output_dir / "validation.json").write_text(
         json.dumps(validation, indent=2, ensure_ascii=False),
@@ -1271,6 +1340,10 @@ def export_dpo_dataset(
         "min_quality_margin": min_quality_margin,
         "preference_policy": preference_policy,
         "split_assignments": split_assignments,
+        "research_roster": (
+            frozen_roster.reference() if frozen_roster is not None else None
+        ),
+        "research_roster_capacity": roster_capacity,
         "completion_view": completion_view,
         "included_task_types": sorted(include_task_types or []),
         "pairing_policy": {

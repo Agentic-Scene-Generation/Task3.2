@@ -14,6 +14,7 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
     from scenesmith.scene_expert.policy_pair import (
         _load,
         _pair_arms,
+        _path,
         _verified_file,
         inspect_policy_pair,
     )
@@ -67,16 +68,16 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
             "native_receipts": {},
         }
         review_ref = assignment.get("blinded_review")
-        if review_ref is None:
-            row["inference_ready"] = False
+        review = None
+        if review_ref is not None and _path(root, review_ref["path"]).exists():
+            review = _verified_file(root, review_ref)
+        if review is None:
             row["evidence_gap"] = "blinded_review_missing"
-            outcomes.append((None, None))
-            continue
-        review = _verified_file(root, review_ref)
-        row["blinded_review"] = review_ref
+        else:
+            row["blinded_review"] = review_ref
         result = inspect_policy_pair(root, path, review).report
         primary = result["reviewed_primary"]
-        for arm, receipt in result["native_arm_receipts"].items():
+        for arm, receipt in result["native_launch_receipts"].items():
             job, worker = receipt["job_uid"], receipt["worker_uid"]
             if (
                 job in jobs
@@ -89,7 +90,8 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
                 )
             jobs.add(job)
             workers.add(worker)
-            row["native_receipts"][arm] = receipt
+        row["native_launch_receipts"] = result["native_launch_receipts"]
+        row["native_receipts"] = result["native_arm_receipts"]
         pair = primary["case_outcomes"][member["id"]]
         row["outcomes"] = {arm: pair[arm]["passed"] for arm in (left, right)}
         row["native_evidence"] = pair

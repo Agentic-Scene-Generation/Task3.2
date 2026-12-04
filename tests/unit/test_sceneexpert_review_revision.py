@@ -228,6 +228,11 @@ def test_native_cover_requires_the_matching_action_and_observed_anchor():
         {"near"},
         set(),
     )
+    for instruction in (
+        "Move the bed anywhere except near the nightstand",
+        "Move the bed far away from the area near the nightstand",
+    ):
+        assert score("near", instruction, near) == ({"near"}, set())
     support = Obligation(
         "support",
         "on_top_of",
@@ -241,6 +246,9 @@ def test_native_cover_requires_the_matching_action_and_observed_anchor():
         {"support"},
         {"support"},
     )
+    assert score(
+        "on_top_of", "Place the bed anywhere except onto the nightstand", [support]
+    ) == ({"support"}, set())
     assert score("on_top_of", "Place the nightstand onto the bed", [support]) == (
         {"support"},
         set(),
@@ -1047,8 +1055,11 @@ def test_check_matches_saved_metrics_and_native_location(
     assert policy_pair.main(args) == 2
     assert "metrics differ from the terminal receipt" in capsys.readouterr().err
     (output / "policy_exit.json").unlink()
-    assert policy_pair.main(args) == 2
-    assert "native terminal receipt is missing" in capsys.readouterr().err
+    assert policy_pair.main(args) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert "terminal" in report["native_evidence_gaps"]["exact"]
+    assert set(report["native_launch_receipts"]) == {"greedy", "exact"}
+    assert set(report["native_arm_receipts"]) == {"greedy"}
 
 
 @pytest.mark.parametrize(
@@ -1308,7 +1319,7 @@ def _blind_review(root, plan, outcomes):
 def _record_application_fixture(output):
     from httpx import Request, Response
 
-    from scenesmith.scene_expert.routing_dispatch import _begin, _respond
+    from scenesmith.scene_expert.routing_dispatch import _begin, _decision_receipt, _respond
 
     start = json.loads((output / "policy_run_receipt.json").read_bytes())
     for role, event in (
@@ -1318,19 +1329,17 @@ def _record_application_fixture(output):
         request = Request(
             "POST", "http://example.invalid/v1/chat/completions", json={"event": event}
         )
-        _begin(
-            output,
-            start,
-            request,
-            {
-                "case_id": "370",
-                "decision_id": "decision-" + role,
-                "stage": "furniture",
-                "role": role,
-                "event": event,
-            },
-        )
+        decision = {
+            "case_id": "370",
+            "decision_id": "decision-" + role,
+            "stage": "furniture",
+            "role": role,
+            "event": event,
+        }
+        _decision_receipt(output, start, decision, "started")
+        _begin(output, start, request, decision)
         _respond(output, Response(200, request=request))
+        _decision_receipt(output, start, decision, "completed")
 
 
 def _write_routes(output, *, unexpected_scale=False, erase_witnesses=False):
@@ -1458,6 +1467,73 @@ def test_c_d_accepts_sealed_zero_dispatch_for_verified_early_failure(tmp_path):
         )
 
 
+def test_c_d_reconciles_sdk_retries_and_duplicate_observations(tmp_path, monkeypatch):
+    import asyncio
+
+    from httpx import Request, Response
+
+    from scenesmith.scene_expert.model_routing import attach_routing_review
+    from scenesmith.scene_expert.routing_dispatch import (
+        CAPTURE_SCHEMA,
+        async_dispatch_hooks,
+        capture_files,
+        routed_invocation,
+    )
+
+    metrics = _save_json(tmp_path / "metrics.json", {"fixture": True})
+    scene = tmp_path / "scene_001"
+    terminal = {
+        "plan_sha256": "a" * 64,
+        "arm": "base",
+        "job_uid": "job-fixture",
+        "worker_uid": "worker-fixture",
+        "base_model_sha256": "b" * 64,
+        "run_metrics_sha256": _ref(tmp_path, metrics)["sha256"],
+        "dispatch_capture": {
+            "schema_version": CAPTURE_SCHEMA,
+            "cases_by_scene": {"scene_001": "370"},
+        },
+    }
+    _save_json(tmp_path / "policy_run_receipt.json", terminal)
+    monkeypatch.setenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT", str(tmp_path))
+    hooks = async_dispatch_hooks()
+
+    async def invoke():
+        with routed_invocation(
+            scene, stage="furniture", role="designer", event="request_initial_design"
+        ) as decision:
+            for status in (429, 200):
+                request = Request("POST", "https://example.invalid/v1/chat/completions", json={})
+                await hooks["request"][0](request)
+                await hooks["response"][0](Response(status, request=request))
+            return decision
+
+    decision = asyncio.run(invoke())
+    for index in range(2):
+        _save_json(
+            scene / f"scene_expert/audit/llm_payloads/observation_{index}.json",
+            {
+                "created_at": str(index),
+                "decision_id": decision,
+                "stage": "furniture",
+                "agent_role": "designer",
+                "event": "request_initial_design",
+                "prompt": "Place a bed.",
+                "output": "The bed is placed.",
+            },
+        )
+    terminal["application_artifact_sha256"] = {"370": capture_files(tmp_path, "370", scene)}
+    _save_json(tmp_path / "policy_exit.json", terminal)
+    _write_routes(tmp_path)
+    run = {"scenes": [{"case_id": "370"}]}
+    attach_routing_review(
+        tmp_path, metrics, run, terminal=terminal, native_outcomes={"370": True},
+        scene_directories={"370": scene},
+    )
+    facts = run["application_dispatch"]["370"]
+    assert (facts["attempted"], facts["completed_decisions"], facts["model_responses"]) == (2, 1, 1)
+
+
 def test_shared_route_and_blind_review_gate_at_promotion_cli(
     run_policy_pair, frozen_pair, tmp_path, monkeypatch, capsys
 ):
@@ -1547,6 +1623,32 @@ def test_shared_route_and_blind_review_gate_at_promotion_cli(
         json.loads(report.read_bytes())["summary"]["verified_adapter_initial_requests"]
         == 0
     )
+    _write_routes(adapter)
+    capsys.readouterr()
+    from scenesmith.scene_expert.routing_dispatch import _decision_receipt, capture_files
+
+    start = json.loads((base / "policy_run_receipt.json").read_bytes())
+    unmatched = {
+        "case_id": "370",
+        "decision_id": "second-designer-decision",
+        "stage": "furniture",
+        "role": "designer",
+        "event": "request_initial_design",
+    }
+    _decision_receipt(base, start, unmatched, "started")
+    _decision_receipt(base, start, unmatched, "completed")
+    terminal_path = base / "policy_exit.json"
+    terminal = json.loads(terminal_path.read_bytes())
+    _, assigned = policy_pair._assigned_cases(plan, tmp_path)
+    terminal["application_artifact_sha256"]["370"] = capture_files(
+        base, "370", assigned["370"].artifacts(base)["status"].parent
+    )
+    _save_json(terminal_path, terminal)
+    assert policy_pair.main([*inspect, "--blinded-review", str(review)]) == 3
+    report_json = json.loads(capsys.readouterr().out)
+    assert "do not reconcile" in report_json["route_errors"]["base"]
+    assert evaluate(cli) == 3
+    assert json.loads(report.read_bytes())["promotable"] is False
 
 
 def test_missing_native_arm_preserves_each_assigned_outcome(
@@ -1567,6 +1669,28 @@ def test_missing_native_arm_preserves_each_assigned_outcome(
         == primary["by_arm"]["exact"]["unknown"]
         == 1
     )
+
+
+@pytest.mark.parametrize("early", [set(), {"greedy"}, {"greedy", "exact"}])
+def test_unblinded_inspection_keeps_each_verified_early_failure(
+    run_policy_pair, capsys, tmp_path, early
+):
+    def native_outcome(metrics):
+        row = metrics["scenes"][0]
+        if row["evaluation_arm"] in early:
+            row.update(status="failed", generation_status="failed")
+
+    args = run_policy_pair(native_outcome)
+    capsys.readouterr()
+    report = policy_pair.inspect_policy_pair(tmp_path, Path(args[-1]), None).report
+    primary = report["reviewed_primary"]
+    assert set(report["native_arm_receipts"]) == {"greedy", "exact"}
+    assert not primary["inference_ready"]
+    assert not primary["blind_identity_verified"]
+    outcomes = primary["case_outcomes"]["370"]
+    assert {arm: row["passed"] for arm, row in outcomes.items()} == {
+        arm: False if arm in early else None for arm in ("greedy", "exact")
+    }
 
 
 def test_batch_accounting_keeps_four_families_and_rejects_reused_worker(
@@ -1633,11 +1757,13 @@ def test_batch_accounting_keeps_four_families_and_rejects_reused_worker(
         }
         if reuse and index == 1:
             allocations["greedy"] = assignments[0]["allocations"]["greedy"]
+        launches = allocations.copy()
         left, right = controls[index]
         if left is None:
             allocations.pop("greedy")
         return SimpleNamespace(
             report={
+                "native_launch_receipts": launches,
                 "native_arm_receipts": allocations,
                 "reviewed_primary": {
                     "case_outcomes": {

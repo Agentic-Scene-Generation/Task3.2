@@ -23,6 +23,7 @@ from scenesmith.scene_expert.experiment_identity import (
 )
 from scenesmith.scene_expert.memory.coverage import (
     COVERAGE_SCHEMA,
+    PREVIOUS_COVERAGE_SCHEMA,
     CoverCandidate,
     choose_cover,
 )
@@ -471,7 +472,7 @@ def _command(
     return cmd, env, output
 
 
-def _terminal_receipt(output: Path, plan_sha: str, arm: str) -> dict[str, Any]:
+def _launch_receipt(output: Path, plan_sha: str, arm: str) -> dict[str, Any]:
     start = _load(output / "policy_run_receipt.json")
     if (
         start.get("plan_sha256") != plan_sha
@@ -483,6 +484,11 @@ def _terminal_receipt(output: Path, plan_sha: str, arm: str) -> dict[str, Any]:
         raise ValueError(
             f"{arm}: runtime receipt belongs to a different plan or allocation"
         )
+    return start
+
+
+def _terminal_receipt(output: Path, plan_sha: str, arm: str) -> dict[str, Any]:
+    start = _launch_receipt(output, plan_sha, arm)
     path = output / "policy_exit.json"
     if not path.is_file():
         raise ValueError(f"{arm}: native terminal receipt is missing")
@@ -763,7 +769,7 @@ def _native_case(
 
 def _reviewed_primary(
     root: Path,
-    manifest: Path,
+    manifest: Path | None,
     plan_sha: str,
     plan: dict[str, Any],
     arms: tuple[str, str],
@@ -771,12 +777,12 @@ def _reviewed_primary(
     native: dict[tuple[str, str], NativeCase],
     terminals: dict[str, dict],
 ) -> dict:
-    review = _load(manifest)
+    review = _load(manifest) if manifest is not None else {"cases": []}
     version = review.get("schema_version")
-    if review.get("plan_sha256") != plan_sha or version not in {
-        "sceneexpert.blinded_scene_review.v1",
-        "sceneexpert.blinded_scene_review.v2",
-    }:
+    if manifest is not None and (
+        review.get("plan_sha256") != plan_sha
+        or version not in {"sceneexpert.blinded_scene_review.v1", "sceneexpert.blinded_scene_review.v2"}
+    ):
         raise ValueError("primary review must bind the frozen pair plan")
     blind_verified = version == "sceneexpert.blinded_scene_review.v2"
     if blind_verified:
@@ -983,6 +989,7 @@ def inspect_policy_pair(
     runtime = _load(_verified_file(root, plan["runtime_receipt"]))
     runs = {}
     terminals = {}
+    launches = {}
     native = {}
     route_errors = {}
     evidence_gaps = {}
@@ -990,35 +997,38 @@ def inspect_policy_pair(
         output = _arm_output(root, plan["pair_id"], arm)
         terminal_path = output / "policy_exit.json"
         if not terminal_path.is_file():
-            if review is None:
-                raise ValueError(f"{arm}: native terminal receipt is missing")
             evidence_gaps[arm] = "native_terminal_receipt_missing"
-            continue
-        terminal = _terminal_receipt(output, plan_sha, arm)
+            if not (output / "policy_run_receipt.json").is_file():
+                continue
+            launch = _launch_receipt(output, plan_sha, arm)
+        else:
+            launch = _terminal_receipt(output, plan_sha, arm)
         if plan["dataset_namespace"] == "sceneeval500" and (
-            terminal.get("cohort_sha256") != plan["cohort_manifest"]["sha256"]
-            or not is_sha256(terminal.get("approval_sha256"))
+            launch.get("cohort_sha256") != plan["cohort_manifest"]["sha256"]
+            or not is_sha256(launch.get("approval_sha256"))
         ):
             raise ValueError(
                 f"{arm}: native launch did not bind the official cohort approval"
             )
         if (
             not is_sha256(runtime.get("base_model_sha256"))
-            or terminal.get("base_model_sha256") != runtime["base_model_sha256"]
-            or terminal.get("adapter_sha256")
+            or launch.get("base_model_sha256") != runtime["base_model_sha256"]
+            or launch.get("adapter_sha256")
             != (runtime.get("adapter_route") or {}).get("adapter_sha256")
         ):
             raise ValueError(
                 f"{arm}: native launch model identities differ from the frozen runtime"
             )
+        launches[arm] = {key: launch[key] for key in ("job_uid", "worker_uid")}
+        if arm in evidence_gaps:
+            continue
+        terminal = launch
         terminals[arm] = terminal
         metrics_path = output / "metrics" / "run_metrics.json"
         if (
             not is_sha256(terminal.get("run_metrics_sha256"))
             or not metrics_path.is_file()
         ):
-            if review is None:
-                raise ValueError(f"{arm}: native exit has no bound run metrics")
             evidence_gaps[arm] = "bound_run_metrics_missing"
             for case_id, case in assigned.items():
                 native[case_id, arm] = _native_case(
@@ -1074,8 +1084,8 @@ def inspect_policy_pair(
         runs[arm] = {}
         for case_id in assigned:
             native.setdefault((case_id, arm), NativeCase(None, reason, {}))
-    if len(terminals) == 2 and any(
-        terminals[left][key] == terminals[right][key]
+    if len(launches) == 2 and any(
+        launches[left][key] == launches[right][key]
         for key in ("job_uid", "worker_uid")
     ):
         raise ValueError("paired arms must have distinct job and worker UIDs")
@@ -1091,6 +1101,7 @@ def inspect_policy_pair(
             arm: run.get("application_dispatch", {}) for arm, run in runs.items()
         }
     report["native_evidence_gaps"] = evidence_gaps
+    report["native_launch_receipts"] = launches
     report["native_conflicts"] = [
         {
             "case_id": case_id,
@@ -1113,22 +1124,21 @@ def inspect_policy_pair(
         }
         for arm, terminal in terminals.items()
     }
-    if review is not None:
-        reviewed = _reviewed_primary(
-            root, review, plan_sha, plan, (left, right), assigned, native, terminals
-        )
-        reviewed["inference_ready"] = (
-            report["outcome_comparison_ready"]
-            and not route_errors
-            and reviewed["unknown_pairs"] == 0
-            and not reviewed["conflicts"]
-            and reviewed["blind_identity_verified"]
-            and plan["dataset_namespace"] == "sceneeval500"
-        )
-        if not reviewed["inference_ready"]:
-            reviewed["conservative_95pct_risk_difference_interval"] = None
-            reviewed["exact_mcnemar_two_sided_p"] = None
-        report["reviewed_primary"] = reviewed
+    reviewed = _reviewed_primary(
+        root, review, plan_sha, plan, (left, right), assigned, native, terminals
+    )
+    reviewed["inference_ready"] = (
+        report["outcome_comparison_ready"]
+        and not route_errors
+        and reviewed["unknown_pairs"] == 0
+        and not reviewed["conflicts"]
+        and reviewed["blind_identity_verified"]
+        and plan["dataset_namespace"] == "sceneeval500"
+    )
+    if not reviewed["inference_ready"]:
+        reviewed["conservative_95pct_risk_difference_interval"] = None
+        reviewed["exact_mcnemar_two_sided_p"] = None
+    report["reviewed_primary"] = reviewed
     return InspectedPair(plan["contrast"], runs, report)
 
 
@@ -1138,7 +1148,7 @@ def replay_coverage(path: Path) -> dict[str, Any]:
     audit = policy["coverage"]
     schema = audit["schema_version"]
     if (
-        schema not in {"sceneexpert.decision_coverage.v1", COVERAGE_SCHEMA}
+        schema not in {"sceneexpert.decision_coverage.v1", PREVIOUS_COVERAGE_SCHEMA, COVERAGE_SCHEMA}
         or audit["pool_exceeds_bound"]
     ):
         raise ValueError(
@@ -1180,12 +1190,16 @@ def replay_coverage(path: Path) -> dict[str, Any]:
     recorded = {"selected": audit["selected"], "objective": audit["objective"]}
     if results.get(policy["mode"]) != recorded:
         raise ValueError("coverage replay differs from the original decision")
-    if schema == COVERAGE_SCHEMA:
+    historical_columns = {
+        PREVIOUS_COVERAGE_SCHEMA: ("legacy",),
+        COVERAGE_SCHEMA: ("legacy", "previous"),
+    }
+    for edition in historical_columns.get(schema, ()):
         legacy_candidates = [
-            replace(item, covers=frozenset(row["legacy_covers"]))
+            replace(item, covers=frozenset(row[f"{edition}_covers"]))
             for item, row in zip(candidates, audit["pool"], strict=True)
         ]
-        results["legacy_on_same_pool"] = {}
+        historical = results[f"{edition}_on_same_pool"] = {}
         for mode in ("coverage_greedy", "coverage_exact"):
             picks, objective = choose_cover(
                 legacy_candidates,
@@ -1195,7 +1209,7 @@ def replay_coverage(path: Path) -> dict[str, Any]:
                 max_records=policy["max_total_records"],
                 max_chars=policy["max_total_chars"],
             )
-            results["legacy_on_same_pool"][mode] = {
+            historical[mode] = {
                 "selected": [list(item.key) for item in picks],
                 "objective": objective,
             }

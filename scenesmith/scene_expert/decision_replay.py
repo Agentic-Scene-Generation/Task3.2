@@ -126,10 +126,14 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
     obligations, omissions = decision_obligations(task, context, state)
     certificates = {}
     legacy_coverage = {}
+    previous_coverage = {}
     for key in sorted(recall_keys):
         source = sources[key]
         certificates[key] = []
         legacy_coverage[key] = legacy_record_coverage(records[key], obligations)
+        previous_coverage[key] = frozenset(
+            cert.obligation_id for cert in coverage_certificates(records[key], obligations, previous=True)
+        )
         for cert in coverage_certificates(records[key], obligations):
             witness = source["witnesses"].get(
                 (cert.episode_id, cert.native_check_sha256)
@@ -144,11 +148,13 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         items = []
         covered = set()
         legacy = set()
+        previous = set()
         for row in rows:
             key = (row.memory_type, row.memory_id)
             matches = {cert["obligation_id"] for cert in certificates[key]}
             covered.update(matches)
             legacy.update(legacy_coverage[key])
+            previous.update(previous_coverage[key])
             items.append(
                 {
                     "key": list(key),
@@ -162,6 +168,8 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
                     "covers": sorted(matches),
                     "certificates": certificates[key],
                     "legacy_covers": sorted(legacy_coverage[key]),
+                    "previous_covers": sorted(previous_coverage[key]),
+                    "removed_from_previous": sorted(previous_coverage[key] - matches),
                     "source_relations": row.spatial_relations,
                     "source_placement_experience": row.placement_experience,
                 }
@@ -172,6 +180,8 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             "records": items,
             "legacy_objective_for_same_selection": len(legacy),
             "legacy_covered": sorted(legacy),
+            "previous_objective_for_same_selection": len(previous),
+            "previous_covered": sorted(previous),
         }
 
     outputs = {}
@@ -231,20 +241,21 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
                 for item in pick
             ]
 
-        legacy_pool = [replace(item, covers=legacy_coverage[item.key]) for item in pool]
-        for mode in ("coverage_greedy", "coverage_exact"):
-            picks, objective = choose_cover(
-                legacy_pool,
-                audit["weights"],
-                mode=mode,
-                limits=limits,
-                max_records=policy.max_total_records,
-                max_chars=policy.max_total_chars,
-            )
-            arms[mode]["legacy_selection"] = {
-                "selected": [list(item.key) for item in picks],
-                "objective": objective,
-            }
+        for edition, coverage in (("legacy", legacy_coverage), ("previous", previous_coverage)):
+            historical_pool = [replace(item, covers=coverage[item.key]) for item in pool]
+            for mode in ("coverage_greedy", "coverage_exact"):
+                picks, objective = choose_cover(
+                    historical_pool,
+                    audit["weights"],
+                    mode=mode,
+                    limits=limits,
+                    max_records=policy.max_total_records,
+                    max_chars=policy.max_total_chars,
+                )
+                arms[mode][f"{edition}_selection"] = {
+                    "selected": [list(item.key) for item in picks],
+                    "objective": objective,
+                }
 
         fixed = ()
         for item in pool:

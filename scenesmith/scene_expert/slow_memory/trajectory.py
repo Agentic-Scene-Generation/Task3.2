@@ -10,6 +10,7 @@ import logging
 import re
 import time
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -89,6 +90,16 @@ def _redact_value(value: Any) -> Any:
         return [_redact_value(item) for item in value]
     if isinstance(value, dict):
         return {str(key): _redact_value(item) for key, item in value.items()}
+    return value
+
+
+def _rewrite_payload_media(value: Any, rewrite: Callable[[re.Match], str]) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _rewrite_payload_media(item, rewrite) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_rewrite_payload_media(item, rewrite) for item in value]
+    if isinstance(value, str):
+        return _DATA_IMAGE_URI.sub(rewrite, redact_sensitive_text(value))
     return value
 
 
@@ -411,6 +422,76 @@ def _message_prompt(payload: dict[str, Any], prompt: str) -> list[dict[str, Any]
     return messages
 
 
+def verify_native_capture(
+    wire: dict, payload: dict, record: TrajectoryRecord
+) -> str:
+    """Join the executed request, first provider output, replay and exported row."""
+    from scenesmith.scene_expert.slow_memory.decision_scope import (
+        first_turn_has_design,
+        first_turn_messages,
+    )
+
+    def canonical(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+    media = []
+
+    def rewrite(match: re.Match) -> str:
+        digest = hashlib.sha256(base64.b64decode(match["data"], validate=True)).hexdigest()
+        media.append(digest)
+        return f"sceneexpert-media://sha256/{digest}"
+
+    messages = _redact_value(wire.get("messages"))
+    tools = _redact_value(wire.get("tools", []))
+    if (
+        not isinstance(messages, list) or not messages
+        or not isinstance(tools, list)
+        or wire.get("model") != record.model_id
+        or canonical(messages) != canonical(payload.get("conversation_messages"))
+        or canonical(tools) != canonical(payload.get("tools", []))
+        or payload.get("error")
+        or (payload.get("stage"), payload.get("agent_role"), payload.get("event")) != (
+            record.stage, record.agent_role, record.event
+        )
+        or canonical(payload.get("context_snapshot")) != canonical(record.spatial_context)
+        or canonical(_rewrite_payload_media(messages, rewrite)) != canonical(record.messages)
+        or list(dict.fromkeys(media)) != [ref.get("sha256") for ref in record.image_refs]
+        or canonical(_rewrite_payload_media(tools, rewrite)) != canonical(record.tools)
+    ):
+        return "pareto_native_first_request_conflicts_with_capture"
+
+    trace = payload.get("agent_trace") or {}
+    responses = trace.get("raw_responses")
+    if not isinstance(responses, list) or not responses or not isinstance(responses[0], dict):
+        return "pareto_native_first_provider_response_missing"
+    output = responses[0].get("output")
+    if not isinstance(output, list) or not output or not all(isinstance(item, dict) for item in output):
+        return "pareto_native_first_provider_response_missing"
+    if record.metadata.get("raw_provider_responses_sha256") != _stable_hash(responses, 64):
+        return "pareto_native_provider_response_digest_changed"
+
+    def signature(messages: list[dict[str, Any]]) -> str:
+        first = first_turn_messages(_rewrite_payload_media(messages, rewrite))
+        for message in first:
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                args = function["arguments"]
+                function["arguments"] = json.loads(args) if isinstance(args, str) else args
+                if not isinstance(function["arguments"], dict):
+                    raise TypeError("native tool arguments must be a JSON object")
+        return canonical(first)
+
+    projected = _replay_completion_messages({"replay_items": output, "run_input": []}, fallback="")
+    if not first_turn_has_design(projected):
+        return "pareto_native_first_provider_action_unverified"
+    replay = _replay_completion_messages(trace, fallback="")
+    if signature(projected) != signature(replay):
+        return "pareto_native_provider_response_conflicts_with_replay"
+    if signature(projected) != signature(record.completion_messages):
+        return "pareto_native_first_response_conflicts_with_trajectory"
+    return ""
+
+
 def _action_trace(payload: dict[str, Any]) -> list[dict[str, Any]]:
     trace = (
         payload.get("agent_trace")
@@ -668,26 +749,6 @@ class TrajectoryCollector:
         """Replace embedded image bytes with stable local URI references."""
 
         refs: list[dict[str, Any]] = []
-        if isinstance(value, dict):
-            output: dict[str, Any] = {}
-            for key, item in value.items():
-                sanitized, nested = self._externalize_media_value(
-                    item, source_kind=source_kind
-                )
-                output[str(key)] = sanitized
-                refs.extend(nested)
-            return output, refs
-        if isinstance(value, (list, tuple)):
-            output_list: list[Any] = []
-            for item in value:
-                sanitized, nested = self._externalize_media_value(
-                    item, source_kind=source_kind
-                )
-                output_list.append(sanitized)
-                refs.extend(nested)
-            return output_list, refs
-        if not isinstance(value, str) or "data:image/" not in value:
-            return _redact_value(value), refs
 
         def replace(match: re.Match[str]) -> str:
             try:
@@ -703,7 +764,7 @@ class TrajectoryCollector:
             refs.append(reference)
             return f"sceneexpert-media://sha256/{reference['sha256']}"
 
-        return _DATA_IMAGE_URI.sub(replace, redact_sensitive_text(value)), refs
+        return _rewrite_payload_media(value, replace), refs
 
     def _materialize_input_images(
         self, payload: dict[str, Any]

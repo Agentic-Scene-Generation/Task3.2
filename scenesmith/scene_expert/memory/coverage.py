@@ -26,7 +26,8 @@ from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.schemas import SceneTaskSpec, StageRelationContext
 
 CoverageMode = Literal["coverage_greedy", "coverage_exact"]
-COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v2"
+PREVIOUS_COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v2"
+COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v3"
 MAX_CANDIDATES = 8
 MAX_RECORDS = 3
 _PREDICATES = frozenset({"on_top_of", "near", "next_to"})
@@ -37,6 +38,14 @@ _RELATION_WORDS = {
     "near": re.compile(r"\b(?:near|next to|beside|close to|adjacent to)\b", re.I),
     "next_to": re.compile(r"\b(?:next to|beside|adjacent to)\b", re.I),
     "on_top_of": re.compile(r"\b(?:onto|on(?: top of)?)\b", re.I),
+}
+_AFFIRMATIVE_PLACEMENT = {
+    relation: re.compile(
+        _PLACEMENT.pattern + r"(?P<subject>[a-z0-9_ -]+?)\s+" + words.pattern
+        + r"\s+(?P<anchor>[a-z0-9_ -]+)",
+        re.I,
+    )
+    for relation, words in _RELATION_WORDS.items()
 }
 _POSITION_METRICS = {
     "pair_observation",
@@ -245,8 +254,8 @@ def legacy_record_coverage(
     )
 
 
-def _placement_direction(instruction: str, relation: str, episode: Any) -> bool | None:
-    """Return whether the instruction moves the episode's subject or its anchor."""
+def _previous_placement_direction(instruction: str, relation: str, episode: Any) -> bool | None:
+    """Reproduce v2 for same-pool audit only."""
     text = instruction.strip().lower().removesuffix(".")
     action = _PLACEMENT.match(text)
     boundaries = list(_RELATION_WORDS[relation].finditer(text))
@@ -279,8 +288,33 @@ def _placement_direction(instruction: str, relation: str, episode: Any) -> bool 
     return None
 
 
+def _placement_direction(instruction: str, relation: str, episode: Any) -> bool | None:
+    """Certify only an affirmative imperative with two exact object phrases."""
+    text = instruction.strip().lower().removesuffix(".")
+    action = _AFFIRMATIVE_PLACEMENT[relation].fullmatch(text)
+    if action is None or not pair_scope_matches(text, episode):
+        return None
+
+    def noun(value: str) -> str:
+        return re.sub(r"^(?:the|an?)\s+", "", value.strip()).replace("_", " ").replace("-", " ")
+
+    def endpoints(obj: dict) -> set[str]:
+        # Use the bound category or its exact instance. Free-form names can
+        # themselves contain spatial modifiers, polarity or another object.
+        return {noun(value) for value in (_category(obj), str(obj.get("object_id") or "")) if value}
+
+    moved, anchor = noun(action["subject"]), noun(action["anchor"])
+    left, right = endpoints(episode.subject), endpoints(episode.anchor)
+    if moved in left - right and anchor in right - left:
+        return True
+    if relation != "on_top_of" and moved in right - left and anchor in left - right:
+        return False
+    return None
+
+
 def coverage_certificates(
-    record: SuccessCase | FailureCase | Skill, obligations: list[Obligation]
+    record: SuccessCase | FailureCase | Skill, obligations: list[Obligation], *,
+    previous: bool = False,
 ) -> list[CoverageCertificate]:
     """Bind an applicable placement step to one verified pair check and current pair."""
     if isinstance(record, FailureCase) or not obligations:
@@ -289,6 +323,7 @@ def coverage_certificates(
     if experience is None or not methods_valid(experience):
         return []
     episodes = {episode.episode_id: episode for episode in experience.episodes}
+    direction = _previous_placement_direction if previous else _placement_direction
     certificates = set()
     for index, step in enumerate(experience.method_steps):
         if step.binding != "explicit" or step.relation_binding_version != 1:
@@ -315,9 +350,7 @@ def coverage_certificates(
                 primary, _ = check_object_ids(row["check"].get("observations") or {})
                 if primary != binding.subject_id:
                     continue
-                moves_subject = _placement_direction(
-                    step.instruction, relation, episode
-                )
+                moves_subject = direction(step.instruction, relation, episode)
                 if moves_subject is None:
                     continue
                 for item in obligations:

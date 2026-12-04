@@ -58,6 +58,13 @@ def test_native_initial_dispatch_preserves_canonical_continuation(
         if isinstance(node, ast.AsyncFunctionDef)
         and node.name == "_request_initial_design_impl"
     )
+    runner = next(
+        node
+        for node in source.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_run_routed_agent"
+    )
+    future_import = ast.parse("from __future__ import annotations").body[0]
+    monkeypatch.delenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT", raising=False)
     calls = []
 
     class Pair:
@@ -103,7 +110,14 @@ def test_native_initial_dispatch_preserves_canonical_continuation(
         agent.state = "returned_A"
         return " + safety"
 
+    run_config = object()
+
+    def create_run_config(*, role, event):
+        assert (role, event) == ("designer", "request_initial_design")
+        return run_config
+
     async def run(**kwargs):
+        assert kwargs["run_config"] is run_config
         calls.append("runner_A")
         agent.state = "raw_A"
         return SimpleNamespace(final_output="A result")
@@ -125,7 +139,7 @@ def test_native_initial_dispatch_preserves_canonical_continuation(
         _begin_furniture_design_transaction=begin,
         _end_furniture_design_transaction=end,
         _reasoning_persistence_context_for_session=session_context,
-        _create_run_config=lambda: None,
+        _create_run_config=create_run_config,
         _record_module_timing=lambda *args: None,
         _record_llm_call_debug=lambda **kw: None,
         _save_designer_working_memory=lambda **kw: calls.append("save_memory"),
@@ -141,7 +155,9 @@ def test_native_initial_dispatch_preserves_canonical_continuation(
     }
     exec(
         compile(
-            ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
+            ast.fix_missing_locations(
+                ast.Module(body=[future_import, runner, method], type_ignores=[])
+            ),
             "native_dispatch",
             "exec",
         ),

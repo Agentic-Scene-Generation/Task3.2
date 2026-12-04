@@ -580,6 +580,7 @@ class StageWorkingMemory:
         stage_execution_attempt: int | None = None,
         client_cancelled: bool | None = None,
         elapsed_sec: float | None = None,
+        decision_id: str | None = None,
     ) -> None:
         """Persist legacy debug output or gated replay-ready Slow Memory evidence."""
         if not self.enabled:
@@ -605,7 +606,8 @@ class StageWorkingMemory:
             for character in f"{agent_role}_{event}"
         )
         payload_path = self.debug_llm_payload_dir / (
-            f"{int(time.time() * 1000)}_{safe_name}.json"
+            f"{int(time.time() * 1000)}_{safe_name}"
+            f"{'_' + decision_id if decision_id else ''}.json"
         )
         try:
             if capture_replay:
@@ -652,6 +654,11 @@ class StageWorkingMemory:
                     "raw_response": raw_response,
                     "error": error,
                 }
+            if decision_id is not None:
+                full_payload["decision_id"] = decision_id
+                payload["decision_id"] = decision_id
+            if decision_id is not None or event_kind != "llm":
+                full_payload["event_kind"] = event_kind
             _write_json(
                 payload_path,
                 _redact_secrets(full_payload) if capture_replay else full_payload,

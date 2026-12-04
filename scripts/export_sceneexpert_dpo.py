@@ -14,6 +14,8 @@ from scenesmith.scene_expert.slow_memory.dpo import (
     DEFAULT_TRAINING_TASK_TYPES,
     export_dpo_dataset,
 )
+from scenesmith.scene_expert.slow_memory.dpo_roster import read_research_roster
+from scenesmith.scene_expert.slow_memory.pareto import PARETO_POLICY
 
 
 def _parse_args() -> argparse.Namespace:
@@ -44,6 +46,7 @@ def _parse_args() -> argparse.Namespace:
         default="strict",
     )
     parser.add_argument("--split-manifest", type=Path)
+    parser.add_argument("--roster-sha256", help="Expected SHA256 of the frozen research roster")
     parser.add_argument(
         "--completion-view", choices=("full", "first_turn"), default="full"
     )
@@ -73,6 +76,16 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    split_document = (
+        json.loads(args.split_manifest.read_bytes()) if args.split_manifest else {}
+    )
+    roster = None
+    if args.preference_policy == PARETO_POLICY and "task_source" in split_document:
+        roster = read_research_roster(
+            args.split_manifest, expected_sha256=args.roster_sha256
+        )
+    elif args.roster_sha256:
+        raise ValueError("--roster-sha256 requires a namespaced native Pareto split manifest")
     manifest = export_dpo_dataset(
         trajectory_sources=args.trajectory_source,
         output_dir=args.output_dir,
@@ -82,13 +95,8 @@ def main() -> int:
         min_quality_margin=args.min_quality_margin,
         preference_policy=args.preference_policy,
         completion_view=args.completion_view,
-        split_assignments=(
-            json.loads(args.split_manifest.read_text(encoding="utf-8"))[
-                "split_assignments"
-            ]
-            if args.split_manifest
-            else None
-        ),
+        split_assignments=split_document.get("split_assignments"),
+        frozen_roster=roster,
         include_task_types=(
             set(args.include_task_type)
             if args.include_task_type

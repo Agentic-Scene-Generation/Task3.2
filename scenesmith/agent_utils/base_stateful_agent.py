@@ -61,6 +61,7 @@ from scenesmith.agent_utils.scoring import (
 )
 from scenesmith.agent_utils.stage_working_memory import StageWorkingMemory
 from scenesmith.scene_expert.context_bundle import build_stage_context_bundle
+from scenesmith.scene_expert.routing_dispatch import async_dispatch_hooks, routed_invocation
 from scenesmith.scene_expert.slow_memory.paired_wire import (
     capture_wire,
     client_options,
@@ -90,6 +91,25 @@ from scenesmith.utils.openai import (
 )
 
 console_logger = logging.getLogger(__name__)
+
+
+async def _run_routed_agent(
+    owner: "BaseStatefulAgent",
+    *,
+    role: str,
+    event: str,
+    run_config: RunConfig | None = None,
+    **runner_kwargs: Any,
+) -> tuple[RunResult, str | None]:
+    """Bind the logical SDK invocation while preserving normal agent execution."""
+    if run_config is None:
+        run_config = owner._create_run_config(role=role, event=event)
+    if not os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT"):
+        return await Runner.run(run_config=run_config, **runner_kwargs), None
+    with routed_invocation(
+        owner.logger.output_dir, stage=owner.agent_type.value, role=role, event=event
+    ) as decision_id:
+        return await Runner.run(run_config=run_config, **runner_kwargs), decision_id
 
 
 class PlannerStageFailure(RuntimeError):
@@ -528,6 +548,7 @@ class BaseStatefulAgent(ABC):
         exception: Exception | None = None,
         elapsed_sec: float | None = None,
         event_kind: Literal["llm", "system"] = "llm",
+        decision_id: str | None = None,
     ) -> None:
         try:
             capture_replay = bool(
@@ -590,6 +611,7 @@ class BaseStatefulAgent(ABC):
                     else None
                 ),
                 elapsed_sec=elapsed_sec,
+                decision_id=decision_id,
             )
         except Exception as e:
             console_logger.warning("Failed to record LLM call debug: %s", e)
@@ -2210,12 +2232,12 @@ class BaseStatefulAgent(ABC):
                 async with self._reasoning_persistence_context_for_session(
                     self.planner_session
                 ):
-                    result = await Runner.run(
+                    result, decision_id = await _run_routed_agent(
+                        self, role="planner", event=event,
                         starting_agent=self.planner,
                         input=input_value,
                         session=self.planner_session,
                         max_turns=max_turns,
-                        run_config=self._create_run_config(role="planner", event=event),
                     )
             except Exception as exc:
                 self._record_module_timing(
@@ -2246,6 +2268,7 @@ class BaseStatefulAgent(ABC):
                 output=result.final_output or "",
                 result=result,
                 elapsed_sec=time.perf_counter() - request_start,
+                decision_id=decision_id,
             )
             return result
 
@@ -2451,16 +2474,11 @@ class BaseStatefulAgent(ABC):
         # instead of being routed through MultiProvider's prefix registry.
         # use_responses=False forces /chat/completions instead of /responses,
         # because vLLM's --tool-call-parser hermes only works on /chat/completions.
-        from scenesmith.scene_expert.routing_dispatch import async_dispatch_hooks
-
-        routing = async_dispatch_hooks(
-            self.logger.output_dir, stage=self.agent_type.value, role=role, event=event,
-        ) if os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT") else {}
         openai_client = ReasoningPersistenceAsyncOpenAIClient(
             base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
             api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
             max_retries=self._provider_max_retries(),
-            **client_options(dispatch_hooks=routing),
+            **client_options(dispatch_hooks=async_dispatch_hooks()),
         )
         provider = OpenAIProvider(
             openai_client=openai_client,
@@ -3818,7 +3836,8 @@ class BaseStatefulAgent(ABC):
         observe_request_start = time.perf_counter()
         async with self._reasoning_persistence_context_for_session(self.critic_session):
             with self.rendering_manager.use_render_profile(render_profile):
-                result_observe = await Runner.run(
+                result_observe, decision_id = await _run_routed_agent(
+                    self, role="critic", event="observe_scene",
                     starting_agent=critic_observe,
                     input=critique_instruction,
                     session=self.critic_session,
@@ -3833,6 +3852,7 @@ class BaseStatefulAgent(ABC):
             output=result_observe.final_output or "",
             result=result_observe,
             elapsed_sec=time.perf_counter() - observe_request_start,
+            decision_id=decision_id,
         )
 
         # Step 2: force get_current_scene_state; session carries Step 1 history.
@@ -3861,7 +3881,8 @@ class BaseStatefulAgent(ABC):
             async with self._reasoning_persistence_context_for_session(
                 self.critic_session
             ):
-                result_scene = await Runner.run(
+                result_scene, decision_id = await _run_routed_agent(
+                    self, role="critic", event="get_current_scene_state",
                     starting_agent=critic_scene_state,
                     input="Now retrieve exact object data with get_current_scene_state.",
                     session=self.critic_session,
@@ -3878,6 +3899,7 @@ class BaseStatefulAgent(ABC):
                 output=result_scene.final_output or "",
                 result=result_scene,
                 elapsed_sec=time.perf_counter() - scene_state_request_start,
+                decision_id=decision_id,
             )
         if direct_scene_state:
             self._record_llm_call_debug(
@@ -3905,7 +3927,8 @@ class BaseStatefulAgent(ABC):
             async with self._reasoning_persistence_context_for_session(
                 self.critic_session
             ):
-                result = await Runner.run(
+                result, decision_id = await _run_routed_agent(
+                    self, role="critic", event="score_scene",
                     starting_agent=critic_score,
                     input=score_prompt,
                     session=self.critic_session,
@@ -3921,6 +3944,7 @@ class BaseStatefulAgent(ABC):
                 output=result.final_output or "",
                 result=result,
                 elapsed_sec=time.perf_counter() - score_request_start,
+                decision_id=decision_id,
             )
             response = result.final_output
         except Exception as exc:
@@ -4126,12 +4150,12 @@ class BaseStatefulAgent(ABC):
             async with self._reasoning_persistence_context_for_session(
                 self.designer_session
             ):
-                result = await Runner.run(
+                result, decision_id = await _run_routed_agent(
+                    self, role="designer", event="request_design_change",
                     starting_agent=self.designer,
                     input=full_instruction,
                     session=self.designer_session,
                     max_turns=self.cfg.agents.designer_agent.max_turns,
-                    run_config=self._create_run_config(role="designer", event="request_design_change"),
                 )
         except Exception as exc:
             self._record_llm_call_debug(
@@ -4153,6 +4177,7 @@ class BaseStatefulAgent(ABC):
             output=result.final_output or "",
             result=result,
             elapsed_sec=time.perf_counter() - request_start,
+            decision_id=decision_id,
         )
 
         if result.final_output:
@@ -4285,12 +4310,12 @@ class BaseStatefulAgent(ABC):
                 async with self._reasoning_persistence_context_for_session(
                     self.designer_session
                 ):
-                    result = await Runner.run(
+                    result, decision_id = await _run_routed_agent(
+                        self, role="designer", event="request_initial_design",
                         starting_agent=self.designer,
                         input=input_message,
                         session=self.designer_session,
                         max_turns=self.cfg.agents.designer_agent.max_turns,
-                        run_config=self._create_run_config(role="designer", event="request_initial_design"),
                     )
         except Exception as exc:
             self._record_llm_call_debug(
@@ -4312,6 +4337,7 @@ class BaseStatefulAgent(ABC):
             output=result.final_output or "",
             result=result,
             elapsed_sec=time.perf_counter() - request_start,
+            decision_id=decision_id,
         )
 
         if result.final_output:
