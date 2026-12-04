@@ -8,6 +8,7 @@ import json
 import pytest
 
 from scenesmith.scene_expert.decision_replay import replay_decision
+from scenesmith.scene_expert.memory.activity import MemoryActivityLogger
 from scenesmith.scene_expert.memory.contracts import selection_from_record
 from scenesmith.scene_expert.memory.coverage import Obligation, coverage_certificates
 from scenesmith.scene_expert.memory.evidence import (
@@ -31,7 +32,12 @@ from scenesmith.scene_expert.memory.source_audit import (
 from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.memory.store import FastMemoryStore
 from scenesmith.scene_expert.memory.writer import MemoryWriter
-from scenesmith.scene_expert.schemas import FullVerifyReport, MemoryPack, SceneTaskSpec
+from scenesmith.scene_expert.schemas import (
+    FullVerifyReport,
+    MemoryPack,
+    SceneTaskSpec,
+    StageVerifyReport,
+)
 from scenesmith.scene_expert.structured_llm import StructuredLLMResult
 from tests.unit.test_memory_evaluation import write
 from tests.unit.test_memory_writer_resilience import _FakeStructuredClient, _evidence
@@ -313,17 +319,31 @@ def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_pa
         f"ID,Description,Difficulty,SceneScope\n120,{PROMPT},hard,single_room\n",
         encoding="utf-8",
     )
-    activity = _save(
-        tmp_path,
-        "scene_000/scene_expert/memory_activity.json",
-        {
-            "scene_id": "scene_000",
-            "task_id": record.source_task_id,
-            "run_id": evidence["run_id"],
-            "experiment_signature": evidence["experiment_signature"],
-            "stages": {"furniture": entry},
-        },
+    native = {
+        "case_pack": {"stage": "furniture_post_stage", "task_instruction": PROMPT},
+        "results": [_check()],
+    }
+    logger = MemoryActivityLogger(
+        scene / "scene_expert",
+        scene_id=scene.name,
+        task_spec=SceneTaskSpec(room_type=record.room_type, style=""),
+        experiment_signature=evidence["experiment_signature"],
+        task_id=record.source_task_id,
+        run_id=evidence["run_id"],
     )
+    logger._payload["stages"]["furniture"] = entry
+    logger.record_post_stage(
+        stage="furniture",
+        verify_report=StageVerifyReport.model_validate(entry["verify_report"]),
+        repair_actions=[],
+        scene_state_path=entry["scene_state_path"],
+        current_scene_state=entry["post_scene_state"],
+        native_placement_report=native,
+    )
+    activity = _ref(tmp_path, scene / "scene_expert/memory_activity.json")
+    report = _ref(tmp_path, scene / entry["placement_native_report"]["path"])
+    assert report["sha256"] == entry["placement_native_report"]["sha256"]
+    assert json.loads((tmp_path / report["path"]).read_bytes()) == native
     trace = _save(
         tmp_path,
         "traces/trace_000000.json",
@@ -331,14 +351,6 @@ def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_pa
             "scene_id": "scene_000",
             "experiment_signature": evidence["experiment_signature"],
             **{key: evidence[key] for key in ("trace_id", "prompt", "config_hash")},
-        },
-    )
-    report = _save(
-        tmp_path,
-        "scene_000/furniture/scenebenchmark_critic.json",
-        {
-            "case_pack": {"stage": "furniture", "original_task_instruction": PROMPT},
-            "results": [_check()],
         },
     )
     source = {

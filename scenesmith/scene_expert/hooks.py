@@ -1393,6 +1393,7 @@ class SceneExpertHookRunner:
         repair_actions: list[RepairResult],
         scene_state_path: str,
         scene: RoomScene | None = None,
+        native_placement_report: dict | None = None,
     ) -> None:
         """Persist the critic outcome linked to the exact retrieved records."""
         try:
@@ -1405,6 +1406,7 @@ class SceneExpertHookRunner:
                     build_memory_scene_state(scene) if scene is not None else None
                 ),
                 capture_placement=self._component_enabled("memory_writer"),
+                native_placement_report=native_placement_report,
             )
             if isinstance(observations, list):
                 pending = list(getattr(self, "_pending_skill_observations", []))
@@ -2411,6 +2413,7 @@ class SceneExpertHookRunner:
             repair_actions=repair_actions,
             scene_state_path=str(room_dir),
             scene=scene,
+            native_placement_report=deterministic_critic_payload,
         )
         trajectory_collector = getattr(self, "_trajectory_collector", None)
         if trajectory_collector is not None:

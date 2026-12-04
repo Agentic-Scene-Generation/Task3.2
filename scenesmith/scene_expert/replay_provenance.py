@@ -70,7 +70,9 @@ def _executed_witnesses(
         return set()
     scene = inside(root, row["memory_activity"]["path"]).parent.parent
     activity_path = scene / "scene_expert" / "memory_activity.json"
-    if inside(root, row["memory_activity"]["path"]) != activity_path:
+    if inside(
+        root, row["memory_activity"]["path"]
+    ) != activity_path or scene.name != activity.get("scene_id"):
         raise ValueError("TRAIN execution activity is not at its source scene")
     reports = {}
     for ref in row["native_relation_reports"]:
@@ -81,12 +83,17 @@ def _executed_witnesses(
         case = report.get("case_pack") or {}
         prompt = case.get("original_task_instruction") or case.get("task_instruction")
         stage = case.get("stage") or report.get("stage")
-        if prompt != evidence["prompt"] or stage != "furniture":
+        if prompt != evidence["prompt"] or stage not in {
+            "furniture",
+            "furniture_post_stage",
+        }:
             raise ValueError(
                 "TRAIN native relation report has a different prompt or stage"
             )
-        for result in report["results"]:
-            reports[evidence_hash(result)] = result
+        reports[path.relative_to(scene).as_posix()] = (
+            ref["sha256"],
+            {evidence_hash(result): result for result in report["results"]},
+        )
     originals = {
         item.episode_id: item
         for item in episode_catalog(evidence)
@@ -97,6 +104,15 @@ def _executed_witnesses(
         episodes = (entry.get("placement_episodes") or {}).get("episodes", [])
         if not any(item["episode_id"] in originals for item in episodes):
             continue
+        report_ref = entry.get("placement_native_report") or {}
+        report_sha, results = reports.get(report_ref.get("path"), (None, {}))
+        if (
+            report_sha is None
+            or report_ref.get("sha256") != report_sha
+            or report_ref.get("state_fingerprint")
+            != (entry.get("post_scene_state") or {}).get("fingerprint")
+        ):
+            continue
         fresh = collect_placement_episodes(scene, stage, entry)
         for episode in episode_catalog({"placement_experience_catalog": fresh}):
             if episode != originals.get(episode.episode_id):
@@ -104,7 +120,7 @@ def _executed_witnesses(
             execution = execution_identity(episode)
             for check in local_passes(episode):
                 stored = check["check"]
-                native = reports.get(stored["result_hash"])
+                native = results.get(stored["result_hash"])
                 if (
                     execution
                     and native

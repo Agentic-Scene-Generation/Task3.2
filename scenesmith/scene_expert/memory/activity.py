@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from scenesmith.scene_expert.memory.placement import collect_placement_episodes
+from scenesmith.scene_expert.memory.placement import (
+    collect_placement_episodes,
+    valid_state,
+)
 from scenesmith.scene_expert.memory.schemas import MemoryUtilityObservation
 from scenesmith.scene_expert.memory.usage import collect_memory_usage
 from scenesmith.scene_expert.schemas import (
@@ -98,6 +102,7 @@ class MemoryActivityLogger:
         scene_state_path: str,
         current_scene_state: dict | None = None,
         capture_placement: bool = True,
+        native_placement_report: dict | None = None,
     ) -> list[MemoryUtilityObservation]:
         """Attach the authoritative critic result to the selected memory."""
         stage_entry = self._payload["stages"].setdefault(stage, {})
@@ -181,8 +186,33 @@ class MemoryActivityLogger:
         # Reconcile at a completed request boundary, not from a pre-stage marker.
         capture_started = time.perf_counter()
         try:
+            stage_entry.pop("placement_native_report", None)
+            stage_entry.pop("placement_native_report_error", None)
+            native_ref = None
+            if (
+                capture_placement
+                and stage == "furniture"
+                and native_placement_report
+                and verify_report is not None
+                and verify_report.hard_check_report.get("constraint_evidence")
+                and current_scene_state
+                and valid_state(current_scene_state)
+            ):
+                try:
+                    native_ref = self._save_placement_report(
+                        current_scene_state, native_placement_report
+                    )
+                except (OSError, ValueError, TypeError) as error:
+                    stage_entry["placement_native_report_error"] = type(error).__name__
+            if native_ref is not None:
+                stage_entry["placement_native_report"] = native_ref
             stage_entry["placement_episodes"] = (
-                collect_placement_episodes(self._output_dir.parent, stage, stage_entry)
+                collect_placement_episodes(
+                    self._output_dir.parent,
+                    stage,
+                    stage_entry,
+                    capture_execution=native_ref is not None,
+                )
                 if capture_placement
                 else {"episodes": [], "warnings": [], "disabled": True}
             )
@@ -252,6 +282,30 @@ class MemoryActivityLogger:
                     )
                 }
             ),
+        }
+
+    def _save_placement_report(self, state: dict, report: dict) -> dict[str, str]:
+        """Seal the exact native report used by this snapshot's stage verifier."""
+        payload = json.dumps(
+            report, sort_keys=True, ensure_ascii=False, default=str
+        ).encode("utf-8")
+        sha = hashlib.sha256(payload).hexdigest()
+        fingerprint = state["fingerprint"]
+        folder = self._output_dir / "placement_evidence"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"furniture-{fingerprint}-{sha}.json"
+        try:
+            with path.open("xb") as stream:
+                stream.write(payload)
+        except FileExistsError:
+            if path.is_symlink() or path.read_bytes() != payload:
+                raise ValueError(
+                    "existing native placement report differs from its identity"
+                )
+        return {
+            "path": path.relative_to(self._output_dir.parent).as_posix(),
+            "sha256": sha,
+            "state_fingerprint": fingerprint,
         }
 
     @staticmethod

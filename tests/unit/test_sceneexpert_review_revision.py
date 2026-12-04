@@ -1579,6 +1579,10 @@ def test_shared_route_and_blind_review_gate_at_promotion_cli(
         runtime_receipt=_ref(tmp_path, runtime_path),
         promotion_config=_ref(tmp_path, config),
     )
+    with pytest.raises(ValueError, match="whole furniture initial designer SDK"):
+        policy_pair._pair_arms(
+            plan | {"adapter_intervention_scope": "first_provider_turn"}
+        )
     _save_json(plan_path, plan)
     inspect = run_policy_pair()
     review = _blind_review(tmp_path, plan_path, {"base": False, "adapter": True})
@@ -1588,8 +1592,17 @@ def test_shared_route_and_blind_review_gate_at_promotion_cli(
     args = ["--plan", str(plan_path), "--blinded-review", str(review)]
     cli = [*args, "--output", str(report), "--config", str(config)]
     assert policy_pair.main([*inspect, "--blinded-review", str(review)]) == 0
-    assert json.loads(capsys.readouterr().out)["reviewed_primary"]["rescues"] == 1
+    inspected_result = json.loads(capsys.readouterr().out)
+    assert inspected_result["reviewed_primary"]["rescues"] == 1
+    assert (
+        inspected_result["adapter_intervention_scope"]
+        == "furniture_initial_designer_sdk_invocation"
+    )
     assert evaluate(cli) == 0
+    assert (
+        json.loads(report.read_bytes())["adapter_intervention_scope"]
+        == inspected_result["adapter_intervention_scope"]
+    )
     assert (
         json.loads(report.read_bytes())["summary"]["verified_adapter_initial_requests"]
         == 1

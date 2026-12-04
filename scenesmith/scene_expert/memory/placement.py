@@ -214,7 +214,9 @@ def _designer_audits(
     return [audit for _, audit in sorted(calls, key=lambda row: (row[0], row[1].ref))]
 
 
-def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict:
+def collect_placement_episodes(
+    scene_dir: Path, stage: str, entry: dict, *, capture_execution: bool = True
+) -> dict:
     """Collect bounded layout evidence and exact source tool witnesses."""
     from scenesmith.scene_expert.memory.usage import related_mutations
 
@@ -230,7 +232,8 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
     before_by_payload = {}
     mutations = defaultdict(list)
     complete = (
-        stage == "furniture"
+        capture_execution
+        and stage == "furniture"
         and bool(calls)
         and not warnings
         and not post.get("omitted_objects")
@@ -243,7 +246,7 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
         ) or {}
         if valid_state(snapshot) and not snapshot.get("omitted_objects"):
             before_by_payload[audit.ref] = snapshot
-        if stage != "furniture":
+        if stage != "furniture" or not capture_execution:
             continue
         parsed, fully_observed = furniture_mutations(audit)
         complete &= fully_observed
@@ -252,7 +255,7 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
             seen_calls.add(mutation.call_id)
             for identifier in mutation.objects:
                 mutations[identifier].append(mutation)
-    if stage == "furniture" and calls and not complete:
+    if stage == "furniture" and capture_execution and calls and not complete:
         warnings.append("incomplete_furniture_mutation_inventory")
     before = before_by_payload.get(calls[0].ref, {}) if calls else {}
     before_objects = (
