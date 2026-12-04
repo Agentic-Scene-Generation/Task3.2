@@ -10,7 +10,16 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from scenesmith.scene_expert.native_completion import (
+    FINAL_VIEW_NAMES,
+    FINAL_VIEW_SCHEMA,
+    inspect_final_views,
+    png_stream_evidence,
+)
+
 MIB = 1024**2
+PACKAGE_SCHEMA = "sceneexpert.review_package.v2"
+_FINAL_VIEW_FILES = ("render_manifest.json", *FINAL_VIEW_NAMES.values())
 TEXT_SUFFIXES = {
     ".json",
     ".jsonl",
@@ -29,20 +38,44 @@ TEXT_SUFFIXES = {
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".cache"}
 SUMMARY_FILES = {
-    "campaign.json", "campaign_audit.json", "run_metrics.json", "stats.json",
-    "manifest.json", "training_manifest.json", "train_results.json", "eval_results.json",
-    "effective_config.json", "preflight.json", "capacity_probe.json",
-    "template_preflight.json", "template_boundary_audit.json",
-    "training_supervisor.json", "training_progress.json", "training_identity.json",
-    "completion_check.json", "checkpoint_complete.json",
-    "policy_diagnostics.json", "diagnostic_preflight.json", "diagnostic_config.json",
+    "campaign.json",
+    "campaign_audit.json",
+    "run_metrics.json",
+    "stats.json",
+    "manifest.json",
+    "training_manifest.json",
+    "train_results.json",
+    "eval_results.json",
+    "effective_config.json",
+    "preflight.json",
+    "capacity_probe.json",
+    "template_preflight.json",
+    "template_boundary_audit.json",
+    "training_supervisor.json",
+    "training_progress.json",
+    "training_identity.json",
+    "completion_check.json",
+    "checkpoint_complete.json",
+    "policy_diagnostics.json",
+    "diagnostic_preflight.json",
+    "diagnostic_config.json",
     "diagnostic_progress.json",
-    "pair_audit.json", "rescore_status.json", "summary.csv",
-    "scope_sampling.json", "collection_protocol.json", "collection_iteration_audit.json",
-    "runtime_preflight.json", "collection_failure_audit.json",
+    "pair_audit.json",
+    "rescore_status.json",
+    "summary.csv",
+    "scope_sampling.json",
+    "collection_protocol.json",
+    "collection_iteration_audit.json",
+    "runtime_preflight.json",
+    "collection_failure_audit.json",
     "shared_base_subset.json",
-    "final_readonly_evidence_audit.json", "failure_analysis.json",
-    "next_training_preflight.json", "final_package_verification.json",
+    "final_readonly_evidence_audit.json",
+    "failure_analysis.json",
+    "next_training_preflight.json",
+    "final_package_verification.json",
+    "policy_exit.json",
+    "policy_run_receipt.json",
+    "scene_status.json",
 }
 
 
@@ -183,6 +216,132 @@ def _finalization_evidence(
     }
 
 
+def _pack_final_views(
+    archive: tarfile.TarFile,
+    prefix: str,
+    project: Path,
+    result_root: Path,
+    scenes: set[Path],
+    *,
+    required: bool,
+    max_file_bytes: int,
+    max_total_bytes: int,
+) -> tuple[dict, list[dict], list[dict]]:
+    """Copy a house-bound render manifest and both images as one review unit."""
+    rows, included, omitted = [], [], []
+    remaining = max_total_bytes
+    for scene in sorted(scenes):
+        row: dict[str, Any] = {"scene": scene.relative_to(project).as_posix()}
+        house = scene / "combined_house/house.blend"
+        view_dir = scene / "critic_final_views"
+        if not (view_dir.exists() or house.exists()):
+            status_path = scene / "scene_status.json"
+            try:
+                with status_path.open(encoding="utf-8") as stream:
+                    state = json.load(stream).get("status")
+            except (OSError, ValueError, AttributeError):
+                state = None
+            if state == "failed":
+                row.update(
+                    state="failure_record_present",
+                    status_ref=status_path.relative_to(project).as_posix(),
+                )
+                rows.append(row)
+                continue
+            if state != "completed" or not (
+                required or (result_root / "policy_exit.json").is_file()
+            ):
+                rows.append({**row, "state": "unassessed"})
+                continue
+        paths = [view_dir / name for name in _FINAL_VIEW_FILES]
+        try:
+            sizes = [path.stat().st_size for path in paths]
+            if any(path.is_symlink() for path in [house, view_dir, *paths]):
+                raise ValueError("final-view evidence contains a symbolic link")
+            if max(sizes) > max_file_bytes or sum(sizes) > remaining:
+                raise ValueError("final-view group exceeds the package byte limit")
+            checked = inspect_final_views(
+                house,
+                output=scene,
+                project_root=project,
+                side="production_default_corner" if required else None,
+            )
+            expected = {
+                "render_manifest.json": checked["manifest_sha256"],
+                **{
+                    Path(item["path"]).name: item["sha256"]
+                    for item in checked["final_views"]
+                },
+            }
+            payload = []
+            for path, size in zip(paths, sizes, strict=True):
+                # Bound the read even if a file changes after the native check.
+                with path.open("rb") as stream:
+                    data = stream.read(size + 1)
+                if (
+                    len(data) != size
+                    or hashlib.sha256(data).hexdigest() != expected[path.name]
+                ):
+                    raise ValueError(
+                        f"final view changed during packaging: {path.name}"
+                    )
+                payload.append((path, data))
+            group = []
+            for path, data in payload:
+                key = path.relative_to(project).as_posix()
+                _add_bytes(archive, f"{prefix}/{key}", data)
+                group.append(
+                    {
+                        "path": key,
+                        "source_path": key,
+                        "kind": (
+                            "final_view_manifest"
+                            if path.suffix == ".json"
+                            else "final_view"
+                        ),
+                        "size_bytes": len(data),
+                        "sha256": expected[path.name],
+                    }
+                )
+            remaining -= sum(sizes)
+            included.extend(group)
+            row.update(
+                state="complete",
+                house=house.relative_to(project).as_posix(),
+                house_sha256=checked["house_sha256"],
+                members=[entry["path"] for entry in group],
+            )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            row.update(state="incomplete", reason=str(error))
+            omitted.extend(
+                {
+                    "path": path.relative_to(project).as_posix(),
+                    "reason": "final_view_group_incomplete",
+                }
+                for path in paths
+            )
+        rows.append(row)
+    completed = sum(row["state"] == "complete" for row in rows)
+    incomplete = any(row["state"] == "incomplete" for row in rows)
+    if required and (
+        not completed or any(row["state"] == "unassessed" for row in rows)
+    ):
+        incomplete = True
+    return (
+        {
+            "state": (
+                "incomplete"
+                if incomplete
+                else "complete" if completed else "unassessed"
+            ),
+            "required": required,
+            "scenes": rows,
+        },
+        included,
+        omitted,
+    )
+
+
 def package_results(
     *,
     project_root: Path,
@@ -192,6 +351,7 @@ def package_results(
     log_root: Path | None = None,
     max_file_bytes: int = 32 * MIB,
     max_total_bytes: int = 512 * MIB,
+    require_final_views: bool = False,
 ) -> dict[str, Any]:
     """Copy selected result bytes without changing files or experiment verdicts."""
     if not run_id or any(
@@ -223,7 +383,7 @@ def package_results(
         if output.is_relative_to(root.resolve()):
             raise ValueError("write the package outside the source directories")
     manifest: dict[str, Any] = {
-        "schema_version": "sceneexpert.review_package.v1",
+        "schema_version": PACKAGE_SCHEMA,
         "run_id": run_id,
         "purpose": "local_diagnosis_only",
         "full_replay_available": False,
@@ -241,6 +401,7 @@ def package_results(
         "warnings": [],
     }
     candidates: list[tuple[int, str, Path, str]] = []
+    visual_scenes: set[Path] = set()
     seen: set[str] = set()
     for root in roots:
         if not root.is_dir():
@@ -250,6 +411,15 @@ def package_results(
             continue
         for parent, dirs, files in os.walk(root, followlinks=False):
             directory = Path(parent)
+            if (
+                root == roots[0]
+                and directory.name.startswith("scene_")
+                and (
+                    {"combined_house", "critic_final_views"} & set(dirs)
+                    or "scene_status.json" in files
+                )
+            ):
+                visual_scenes.add(directory)
             for name in sorted(dirs[:]):
                 child = directory / name
                 relative = child.relative_to(project_root)
@@ -275,6 +445,11 @@ def package_results(
                 if key in seen:
                     continue
                 seen.add(key)
+                if (
+                    directory.name == "critic_final_views"
+                    and path.name in _FINAL_VIEW_FILES
+                ):
+                    continue
                 if path.is_symlink() or not path.is_file():
                     manifest["omitted"].append(
                         {"path": key, "reason": "symlink_or_special_file"}
@@ -291,7 +466,7 @@ def package_results(
                     )
                     continue
                 candidates.append((priority, key, path, reason))
-    if not candidates:
+    if not candidates and not visual_scenes and not require_final_views:
         raise ValueError("no review files found; check RUN_ID and source paths")
     prefix = f"{run_id}_review"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -306,6 +481,29 @@ def package_results(
             destination,
             tarfile.open(fileobj=destination, mode="w:gz", compresslevel=6) as archive,
         ):
+            core_sizes = [
+                path.stat().st_size
+                for priority, _, path, _ in candidates
+                if priority <= 1
+            ]
+            core_bytes = sum(size for size in core_sizes if size <= max_file_bytes)
+            visual, view_records, view_omissions = _pack_final_views(
+                archive,
+                prefix,
+                project_root,
+                roots[0],
+                visual_scenes,
+                required=require_final_views,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max(0, max_total_bytes - core_bytes),
+            )
+            manifest["visual_delivery"] = visual
+            manifest["omitted"].extend(view_omissions)
+            manifest["included"].extend(view_records)
+            included_originals.update({row["path"]: row for row in view_records})
+            total += sum(row["size_bytes"] for row in view_records)
+            if visual["state"] == "incomplete":
+                manifest["warnings"].append("visual_delivery_incomplete")
             for priority, key, path, kind in sorted(candidates):
                 before = _stat_identity(path)
                 # Archive copies of latest-run sometimes are real directories.
@@ -393,7 +591,7 @@ def package_results(
                     )
                 else:
                     included_originals[key] = record
-            if not manifest["included"]:
+            if not manifest["included"] and visual["state"] != "incomplete":
                 raise ValueError("size limits excluded all review files")
             manifest["selected_bytes"] = total
             manifest["finalization"] = _finalization_evidence(
@@ -413,6 +611,7 @@ def package_results(
                 b"complete source run on the server; full asset-based pair audits must\n"
                 b"run there. Copied experiment audit reports are not recomputed here.\n"
                 b"The finalization field inventories archived end markers only.\n"
+                b"The visual_delivery field records whether the fixed views were delivered together.\n"
                 b"Missing markers can mean an active, interrupted or partial run;\n"
                 b"present markers do not certify successful execution or training readiness.\n"
             )
@@ -447,7 +646,95 @@ def package_results(
         "omitted_count": len(manifest["omitted"]),
         "warnings": manifest["warnings"],
         "finalization": manifest["finalization"],
+        "visual_delivery": manifest["visual_delivery"],
     }
+
+
+def _verify_visual_delivery(
+    archive, prefix: str, manifest: dict, expected: dict
+) -> dict:
+    if manifest["schema_version"] != PACKAGE_SCHEMA:
+        return {"state": "unassessed", "required": False, "scenes": []}
+    visual = manifest["visual_delivery"]
+    if type(visual["required"]) is not bool or not isinstance(visual["scenes"], list):
+        raise ValueError("invalid visual delivery inventory")
+    members = set()
+    scenes = set()
+    complete = 0
+    incomplete = False
+    for row in visual["scenes"]:
+        scene, state = row["scene"], row["state"]
+        if (
+            not PurePosixPath(scene).name.startswith("scene_")
+            or scene in scenes
+            or state
+            not in {"complete", "incomplete", "unassessed", "failure_record_present"}
+        ):
+            raise ValueError("invalid or duplicate scene in visual delivery")
+        scenes.add(scene)
+        incomplete |= state == "incomplete" or (
+            visual["required"] and state == "unassessed"
+        )
+        if state != "complete":
+            continue
+        paths = [f"{scene}/critic_final_views/{name}" for name in _FINAL_VIEW_FILES]
+        house = f"{scene}/combined_house/house.blend"
+        if row["members"] != paths or row["house"] != house:
+            raise ValueError("unexpected house or member names in visual delivery")
+        archive_paths = [f"{prefix}/{path}" for path in paths]
+        records = [expected[path] for path in archive_paths]
+        if [item["kind"] for item in records] != [
+            "final_view_manifest",
+            "final_view",
+            "final_view",
+        ]:
+            raise ValueError("invalid final-view archive member types")
+        with archive.extractfile(archive_paths[0]) as stream:
+            render = json.load(stream)
+        source = manifest["source_project_root"].replace("\\", "/").rstrip("/") + "/"
+        original_path = lambda value: value.replace("\\", "/").removeprefix(source)
+        if (
+            render.get("schema_version") != FINAL_VIEW_SCHEMA
+            or render.get("resolution") != 1536
+            or render.get("samples") != 4
+            or render.get("engine") != "eevee"
+            or render.get("renderer")
+            != "BlenderRenderer.render_agent_observation_views"
+            or render.get("layout") != "top_plus_sides"
+            or render.get("side")
+            not in {"production_default_corner", "north", "east", "south", "west"}
+            or visual["required"]
+            and render["side"] != "production_default_corner"
+            or original_path(render["input"]) != house
+            or render.get("input_sha256") != row["house_sha256"]
+            or len(render["renders"]) != 2
+            or set(map(original_path, render["renders"])) != set(paths[1:])
+            or render.get("render_sha256")
+            != {
+                PurePosixPath(record["path"]).name: record["sha256"]
+                for record in records[1:]
+            }
+        ):
+            raise ValueError(
+                "archived render manifest disagrees with the delivered views"
+            )
+        for name in archive_paths[1:]:
+            with archive.extractfile(name) as stream:
+                png_stream_evidence(stream, name, 1536)
+        members.update(archive_paths)
+        complete += 1
+    if members != {
+        name
+        for name, row in expected.items()
+        if row["kind"] in {"final_view", "final_view_manifest"}
+    }:
+        raise ValueError("unbound final-view member in archive")
+    incomplete |= visual["required"] and not complete
+    if visual["state"] != (
+        "incomplete" if incomplete else "complete" if complete else "unassessed"
+    ):
+        raise ValueError("visual delivery state disagrees with the scene inventory")
+    return visual
 
 
 def verify_package(path: Path) -> dict[str, Any]:
@@ -472,7 +759,10 @@ def verify_package(path: Path) -> dict[str, Any]:
                 raise ValueError("unsafe review package member")
         with archive.extractfile(manifests[0]) as stream:
             manifest = json.load(stream)
-        if manifest.get("schema_version") != "sceneexpert.review_package.v1":
+        if manifest.get("schema_version") not in {
+            "sceneexpert.review_package.v1",
+            PACKAGE_SCHEMA,
+        }:
             raise ValueError("unsupported review package schema")
         expected = {prefix + "/" + row["path"]: row for row in manifest["included"]}
         if len(expected) != len(manifest["included"]):
@@ -485,8 +775,10 @@ def verify_package(path: Path) -> dict[str, Any]:
             with archive.extractfile(name) as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
                     raise ValueError(f"package checksum mismatch: {name}")
+        visual = _verify_visual_delivery(archive, prefix, manifest, expected)
     return {
         "integrity_verified": True,
         "file_count": len(expected),
         "purpose": manifest["purpose"],
+        "visual_delivery": visual,
     }

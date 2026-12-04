@@ -516,6 +516,11 @@ def evaluate_scene_level_promotion(
         "schema_version": "sceneexpert.dpo_scene_promotion.v1",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "promotable": promotable,
+        "adapter_intervention_scope": (
+            _inspected.report.get("adapter_intervention_scope")
+            if _inspected is not None
+            else None
+        ),
         "requires_separate_scientific_approval": True,
         "status": "scene_gate_passed" if promotable else "scene_gate_failed",
         "baseline_run_id": str(baseline.get("run_id") or ""),

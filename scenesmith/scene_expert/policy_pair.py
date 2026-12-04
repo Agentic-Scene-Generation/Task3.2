@@ -23,11 +23,16 @@ from scenesmith.scene_expert.experiment_identity import (
 )
 from scenesmith.scene_expert.memory.coverage import (
     COVERAGE_SCHEMA,
+    LAYOUT_COVERAGE_SCHEMA,
     PREVIOUS_COVERAGE_SCHEMA,
     CoverCandidate,
     choose_cover,
 )
-from scenesmith.scene_expert.model_routing import attach_routing_review, is_sha256
+from scenesmith.scene_expert.model_routing import (
+    FURNITURE_INITIAL_SDK_SCOPE,
+    attach_routing_review,
+    is_sha256,
+)
 from scenesmith.scene_expert.native_completion import inspect_final_views
 from scenesmith.scene_expert.paired_inference import summarize_binary
 from scenesmith.scene_expert.paired_metrics import compare_run_metrics
@@ -73,6 +78,10 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/run_metrics.py",
     "scenesmith/scene_expert/memory/adaptation.py",
     "scenesmith/scene_expert/memory/coverage.py",
+    "scenesmith/scene_expert/memory/evidence.py",
+    "scenesmith/scene_expert/memory/placement.py",
+    "scenesmith/scene_expert/memory/placement_execution.py",
+    "scenesmith/scene_expert/memory/placement_outcomes.py",
     "scenesmith/scene_expert/memory/selection_policy.py",
     "scenesmith/utils/openai.py",
     "scenesmith/utils/tool_response_integrity.py",
@@ -122,6 +131,13 @@ def _pair_arms(plan: dict[str, Any]) -> tuple[str, str, str]:
     if plan.get("schema_version") != SCHEMA or not _safe_id(pair_id):
         raise ValueError("unsupported plan schema or invalid pair_id")
     dimension, left, right = EVALUATION_PAIRS[plan["contrast"]]
+    if "adapter_intervention_scope" in plan and (
+        plan["contrast"] != "C-D"
+        or plan["adapter_intervention_scope"] != FURNITURE_INITIAL_SDK_SCOPE
+    ):
+        raise ValueError(
+            "C-D implements the whole furniture initial designer SDK invocation"
+        )
     if plan["arm_order"] not in ([left, right], [right, left]):
         raise ValueError("arm_order must contain the two assigned arms")
     if plan["start_mode"] not in {"text", "checkpoint"}:
@@ -382,6 +398,11 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
         "start_mode": start_mode,
         "runtime": runtime,
         "hard_limit_sec": timeout,
+        **(
+            {"adapter_intervention_scope": FURNITURE_INITIAL_SDK_SCOPE}
+            if plan["contrast"] == "C-D"
+            else {}
+        ),
     }
 
 
@@ -1092,6 +1113,7 @@ def inspect_policy_pair(
     report = compare_run_metrics(runs[left], runs[right])
     report["plan_sha256"] = plan_sha
     if plan["contrast"] == "C-D":
+        report["adapter_intervention_scope"] = FURNITURE_INITIAL_SDK_SCOPE
         report["promotion_config_sha256"] = _sha(
             _verified_file(root, plan["promotion_config"])
         )
@@ -1148,7 +1170,13 @@ def replay_coverage(path: Path) -> dict[str, Any]:
     audit = policy["coverage"]
     schema = audit["schema_version"]
     if (
-        schema not in {"sceneexpert.decision_coverage.v1", PREVIOUS_COVERAGE_SCHEMA, COVERAGE_SCHEMA}
+        schema
+        not in {
+            "sceneexpert.decision_coverage.v1",
+            PREVIOUS_COVERAGE_SCHEMA,
+            LAYOUT_COVERAGE_SCHEMA,
+            COVERAGE_SCHEMA,
+        }
         or audit["pool_exceeds_bound"]
     ):
         raise ValueError(
@@ -1192,7 +1220,8 @@ def replay_coverage(path: Path) -> dict[str, Any]:
         raise ValueError("coverage replay differs from the original decision")
     historical_columns = {
         PREVIOUS_COVERAGE_SCHEMA: ("legacy",),
-        COVERAGE_SCHEMA: ("legacy", "previous"),
+        LAYOUT_COVERAGE_SCHEMA: ("legacy", "previous"),
+        COVERAGE_SCHEMA: ("legacy", "previous", "layout"),
     }
     for edition in historical_columns.get(schema, ()):
         legacy_candidates = [
@@ -1304,6 +1333,11 @@ def main(argv: list[str] | None = None) -> int:
                             else "synthetic_draft"
                         ),
                         "runs": specifications,
+                        **(
+                            {"adapter_intervention_scope": frozen["adapter_intervention_scope"]}
+                            if "adapter_intervention_scope" in frozen
+                            else {}
+                        ),
                     },
                     indent=2,
                     ensure_ascii=False,

@@ -709,6 +709,9 @@ class MemoryWriter:
                 "episode_ids": ids,
                 "method_episode_ids": sorted(method_ids),
                 "source_context_episode_ids": [i for i in ids if i not in method_ids],
+                "episodes_with_observed_source_mutation": sorted(
+                    e.episode_id for e in episodes if e.source_execution is not None
+                ),
                 "decision": "rejected" if reasons else "bound",
                 "reasons": reasons,
             }

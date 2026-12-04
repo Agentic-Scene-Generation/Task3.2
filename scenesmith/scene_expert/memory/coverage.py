@@ -9,7 +9,9 @@ from itertools import combinations
 from typing import Any, Literal
 
 from scenesmith.scene_expert.memory.adaptation import required_roles
+from scenesmith.scene_expert.memory.evidence import evidence_hash, selected_pair
 from scenesmith.scene_expert.memory.placement import check_object_ids, valid_episode
+from scenesmith.scene_expert.memory.placement_execution import execution_identity
 from scenesmith.scene_expert.memory.placement_methods import methods_valid
 from scenesmith.scene_expert.memory.placement_outcomes import (
     local_passes,
@@ -27,7 +29,8 @@ from scenesmith.scene_expert.schemas import SceneTaskSpec, StageRelationContext
 
 CoverageMode = Literal["coverage_greedy", "coverage_exact"]
 PREVIOUS_COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v2"
-COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v3"
+LAYOUT_COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v3"
+COVERAGE_SCHEMA = "sceneexpert.decision_coverage.v4"
 MAX_CANDIDATES = 8
 MAX_RECORDS = 3
 _PREDICATES = frozenset({"on_top_of", "near", "next_to"})
@@ -64,6 +67,8 @@ class Obligation:
     subject_binding: str
     target_binding: str
     target_support_verified: bool = False
+    subject_movable: bool = True
+    target_movable: bool = True
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,7 @@ class CoverageCertificate:
     current_anchor_id: str
     metric: str
     action: str
+    source_execution_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,11 @@ def decision_obligations(
         and selector.get("count") == 1
     }
     objects = state.get("objects") or []
+    movable_ids = {
+        obj["object_id"]
+        for obj in objects
+        if isinstance(obj.get("object_id"), str) and obj.get("immutable") is False
+    }
 
     def bind(role: str, *, observed: bool, support: bool = False) -> str:
         if not role:
@@ -195,7 +206,17 @@ def decision_obligations(
             continue
         bound_semantics.add(semantics)
         obligations.append(
-            Obligation(key, relation, subject, target, subject_id, target_id, support)
+            Obligation(
+                key,
+                relation,
+                subject,
+                target,
+                subject_id,
+                target_id,
+                support,
+                subject_id.startswith("create:") or subject_id in movable_ids,
+                target_id.startswith("create:") or target_id in movable_ids,
+            )
         )
     return sorted(obligations, key=lambda item: item.constraint_id), omitted
 
@@ -313,10 +334,13 @@ def _placement_direction(instruction: str, relation: str, episode: Any) -> bool 
 
 
 def coverage_certificates(
-    record: SuccessCase | FailureCase | Skill, obligations: list[Obligation], *,
+    record: SuccessCase | FailureCase | Skill,
+    obligations: list[Obligation],
+    *,
     previous: bool = False,
+    layout_only: bool = False,
 ) -> list[CoverageCertificate]:
-    """Bind an applicable placement step to one verified pair check and current pair."""
+    """Bind a source mutation, selected native check and compatible current pair."""
     if isinstance(record, FailureCase) or not obligations:
         return []
     experience = record.placement_experience
@@ -324,6 +348,7 @@ def coverage_certificates(
         return []
     episodes = {episode.episode_id: episode for episode in experience.episodes}
     direction = _previous_placement_direction if previous else _placement_direction
+    require_execution = not (previous or layout_only)
     certificates = set()
     for index, step in enumerate(experience.method_steps):
         if step.binding != "explicit" or step.relation_binding_version != 1:
@@ -332,12 +357,18 @@ def coverage_certificates(
             if binding.metric not in _POSITION_METRICS:
                 continue
             episode = episodes[binding.episode_id]
-            if success_scope(episode, experience.episodes) is None:
+            if success_scope(episode, experience.episodes, historical=previous) is None:
+                continue
+            execution = episode.source_execution
+            execution_sha256 = (
+                execution_identity(episode) if require_execution else None
+            )
+            if require_execution and execution_sha256 is None:
                 continue
             subject, target = _category(episode.subject), _category(episode.anchor)
             if subject == target:
                 continue
-            for row in local_passes(episode):
+            for row in local_passes(episode, historical=previous):
                 constraint = row["constraint"]
                 relation = constraint["relation"]
                 if (
@@ -353,6 +384,27 @@ def coverage_certificates(
                 moves_subject = direction(step.instruction, relation, episode)
                 if moves_subject is None:
                     continue
+                source_moved, source_anchor = binding.subject_id, binding.anchor_id
+                if not moves_subject:
+                    source_moved, source_anchor = source_anchor, source_moved
+                if require_execution:
+                    check = row["check"]
+                    if (
+                        relation not in {"near", "next_to"}
+                        or selected_pair(check)
+                        != (binding.subject_id, binding.anchor_id)
+                        or check.get("constraint_hash") != evidence_hash(constraint)
+                        or check.get("observations", {}).get("evaluation_source")
+                        != "rule_functional_dependency"
+                        or not check.get("result_hash")
+                        or (execution.moved_object_id, execution.anchor_object_id)
+                        != (source_moved, source_anchor)
+                        or execution.operation == "create"
+                        and not re.match(
+                            r"^(?:place|put|set)\s+", step.instruction.strip(), re.I
+                        )
+                    ):
+                        continue
                 for item in obligations:
                     if item.relation != relation:
                         continue
@@ -370,13 +422,18 @@ def coverage_certificates(
                     ):
                         continue
                     moved, anchor = item.subject_binding, item.target_binding
+                    movable = item.subject_movable
                     if same_order != moves_subject:
                         moved, anchor = anchor, moved
+                        movable = item.target_movable
                     if anchor.startswith("create:"):
                         continue
-                    source_moved, source_anchor = binding.subject_id, binding.anchor_id
-                    if not moves_subject:
-                        source_moved, source_anchor = source_anchor, source_moved
+                    if require_execution and (
+                        not movable
+                        or moved.startswith("create:")
+                        != (execution.operation == "create")
+                    ):
+                        continue
                     certificates.add(
                         CoverageCertificate(
                             item.constraint_id,
@@ -390,9 +447,12 @@ def coverage_certificates(
                             moved,
                             anchor,
                             binding.metric,
-                            "directed_support_placement"
-                            if relation == "on_top_of"
-                            else "relative_translation",
+                            (
+                                execution.operation
+                                if require_execution
+                                else "layout_suggestion"
+                            ),
+                            execution_sha256,
                         )
                     )
     return sorted(

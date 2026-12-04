@@ -17,6 +17,7 @@ from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.experiment_identity import stable_control_signature
 from scenesmith.scene_expert.memory.coverage import (
     CoverCandidate,
+    coverage_certificates,
     Obligation,
     choose_cover,
     legacy_record_coverage,
@@ -207,9 +208,11 @@ def test_native_cover_requires_the_matching_action_and_observed_anchor():
             stage="furniture",
             placement_experience=experience,
         )
-        return legacy_record_coverage(record, obligations), record_coverage(
-            record, obligations
-        )
+        assert not record_coverage(record, obligations)
+        return legacy_record_coverage(record, obligations), {
+            row.obligation_id
+            for row in coverage_certificates(record, obligations, layout_only=True)
+        }
 
     near = [
         Obligation(
@@ -442,15 +445,19 @@ def test_selector_reads_current_bindings_and_replays_only_frozen_pool(
     result = retriever.retrieve(
         task, ctx.stage, relation_context=ctx, scene_state=state
     )
-    assert result.success_case_ids == ["memo"]
+    assert result.success_case_ids == []
+    [suggestion] = result.selection_policy["coverage"]["pool"]
+    assert suggestion["layout_covers"] == ["target"]
+    assert suggestion["certificates"] == []
     file = tmp_path / "selection_policy.json"
     file.write_text(json.dumps(result.selection_policy), encoding="utf-8")
     audit = policy_pair.replay_coverage(file)
     assert (
         audit["coverage_exact"]["objective"]
         == audit["coverage_greedy"]["objective"]
-        == 1
+        == 0
     )
+    assert audit["layout_on_same_pool"]["coverage_exact"]["objective"] == 1
     state["objects"].append({"object_id": "t2", "category": "table"})
     assert not retriever.retrieve(
         task, ctx.stage, relation_context=ctx, scene_state=state
@@ -574,9 +581,12 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
     assert (
         first["arms"]["coverage_exact"]["objective"]
         == first["arms"]["coverage_greedy"]["objective"]
-        == 1
+        == 0
     )
-    assert first["arms"]["coverage_exact"]["records"][0]["key"] == ["success", "memo"]
+    assert first["arms"]["coverage_exact"]["layout_selection"] == {
+        "selected": [["success", "memo"]],
+        "objective": 1,
+    }
     assert len(first["arms"]["matched_random"]["draws"]) == 4
 
     context["hard_constraints"] = [
@@ -590,6 +600,10 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
     assert (
         replayed["arms"]["coverage_exact"]["records"]
         == first["arms"]["coverage_exact"]["records"]
+    )
+    assert (
+        replayed["arms"]["coverage_exact"]["layout_selection"]
+        == first["arms"]["coverage_exact"]["layout_selection"]
     )
 
     authorization["sources"][0]["family"] = "dev-family"

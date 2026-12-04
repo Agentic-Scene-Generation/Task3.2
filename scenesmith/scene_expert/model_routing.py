@@ -1,4 +1,4 @@
-"""Typed audit of actual adapter delivery at the furniture-initial decision."""
+"""Audit adapter delivery throughout the furniture initial designer SDK invocation."""
 
 from __future__ import annotations
 
@@ -10,13 +10,15 @@ from typing import Any
 
 from scenesmith.scene_expert.routing_dispatch import CAPTURE_SCHEMA, capture_files
 
+FURNITURE_INITIAL_SDK_SCOPE = "furniture_initial_designer_sdk_invocation"
+
 
 def is_sha256(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def count_wire_routes(index: dict[str, Any], case_id: str) -> dict[str, int]:
-    """Recompute route counts from the complete indexed requests of one case."""
+    """Count every indexed request, including continuation turns and retries."""
     if (
         index.get("schema_version") != "sceneexpert.native_routing_index.v1"
         or index.get("case_id") != case_id

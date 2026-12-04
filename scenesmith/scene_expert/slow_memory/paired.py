@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -114,11 +115,16 @@ def reserve_group(root: Path, identity: str, limit: int) -> Path | None:
                 return None
         for index in range(limit):
             group = root / f"group_{index:03d}"
-            try:
-                group.mkdir()
-            except FileExistsError:
+            if os.path.lexists(group):
                 continue
-            write_json(group / "identity.json", {"identity": identity})
+            # A crash before the rename can leave only a hidden staging directory.
+            # Previously published slots are retained, including legacy partial slots.
+            with tempfile.TemporaryDirectory(
+                prefix=".reservation-", dir=root
+            ) as staging:
+                pending = Path(staging)
+                write_json(pending / "identity.json", {"identity": identity})
+                pending.rename(group)
             return group
     return None
 

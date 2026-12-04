@@ -7,9 +7,11 @@ asset's semantic front. Incomplete evidence never manufactures a repair story.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+from collections import Counter, defaultdict
 
 from pathlib import Path
 from typing import Any
@@ -17,21 +19,32 @@ from typing import Any
 from scenesmith.scene_expert.evaluation_costs import timestamp
 from scenesmith.scene_expert.evaluation_io import (
     local_reference,
-    read_object,
     read_rows,
 )
-from scenesmith.scene_expert.memory.evidence import resolve_constraint_evidence
+from scenesmith.scene_expert.memory.evidence import (
+    resolve_constraint_evidence,
+    selected_pair,
+)
+from scenesmith.scene_expert.memory.placement_execution import (
+    DesignerAudit,
+    execution_identity,
+    furniture_mutations,
+    unique_pair_execution,
+)
 from scenesmith.scene_expert.memory.schemas import PlacementEpisode, PlacementExperience
 from scenesmith.scene_expert.memory.state import state_hash
 
 
 def valid_state(state: dict) -> bool:
     """Reject missing, mutated, partial-error or ambiguous object observations."""
-    ids = [row.get("object_id") for row in state.get("objects", [])]
+    rows = state.get("objects")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return False
+    ids = [row.get("object_id") for row in rows]
     return bool(
         state.get("fingerprint")
         and not state.get("observation_error")
-        and all(ids)
+        and all(isinstance(identifier, str) and identifier for identifier in ids)
         and len(ids) == len(set(ids))
         and state["fingerprint"]
         == state_hash(
@@ -109,6 +122,7 @@ def valid_episode(episode: PlacementEpisode) -> bool:
         and episode.measurements
         and episode.measurements == pair_measurements(episode.subject, episode.anchor)
         and (episode.actions or episode.native_checks)
+        and (episode.source_execution is None or execution_identity(episode))
     )
 
 
@@ -121,90 +135,126 @@ def _pair_check_index(entry: dict) -> dict[tuple[str, str], list[dict]]:
         )
         if relation in {"required_count", "required_coverage", "count", "existence"}:
             continue
-        status, checks = resolve_constraint_evidence(constraint, entry)
-        if status not in {"verified_pass", "verified_fail"}:
-            continue
+        _, checks = resolve_constraint_evidence(constraint, entry)
+        counts = Counter(check.check_id for check in checks)
         for check in checks:
-            if (
-                check.label not in {"pass", "fail"}
-                or check.scoring_tier != "core"
-                or check.evaluation_state in {"unknown", "deferred", "not_applicable"}
-            ):
+            native = check.model_dump(mode="json")
+            pair = selected_pair(native)
+            if pair is None or counts[check.check_id] != 1:
                 continue
-            observation = check.observations
-            # Never infer object bindings from a prose mention or category name.
-            primary, bound = check_object_ids(observation)
-            if not primary:
-                continue
-            for anchor_id in sorted(bound - {primary}):
-                # The relation may quantify several chairs. Its aggregate label
-                # must not overwrite this exact pair's own observation.
-                result.setdefault((primary, anchor_id), []).append(
-                    {
-                        "constraint": constraint,
-                        "status": (
-                            "verified_pass"
-                            if check.label == "pass"
-                            else "verified_fail"
-                        ),
-                        "check": check.model_dump(mode="json"),
-                    }
-                )
+            result.setdefault(pair, []).append(
+                {
+                    "constraint": constraint,
+                    "status": (
+                        "verified_pass" if check.label == "pass" else "verified_fail"
+                    ),
+                    "check": native,
+                }
+            )
     return result
 
 
-def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict:
-    """Collect bounded final-state episodes and exact successful tool references.
+def _designer_audits(
+    scene_dir: Path, stage: str, entry: dict, warnings: list[str]
+) -> list[DesignerAudit]:
+    start, end = entry.get("prepared_at_epoch"), entry.get("finished_at_epoch")
+    calls = []
+    if (
+        type(start) not in (int, float)
+        or type(end) not in (int, float)
+        or not start <= end
+    ):
+        return []
+    seen = set()
+    for call in read_rows(scene_dir / "scene_expert/timing/llm_calls.jsonl", warnings):
+        if (
+            call.get("stage") != stage
+            or call.get("agent_role") != "designer"
+            or call.get("event")
+            not in {"request_initial_design", "request_design_change"}
+        ):
+            continue
+        at = timestamp(call.get("created_at", ""))
+        if at is None:
+            warnings.append("invalid_designer_audit_timestamp")
+            continue
+        if not start <= at <= end:
+            continue
+        path = local_reference(scene_dir, str(call.get("payload_ref") or ""))
+        if path is None or not path.is_file() or path.stat().st_size > 32_000_000:
+            warnings.append("missing_or_oversized_designer_audit")
+            continue
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(32_000_001)
+            if len(data) > 32_000_000:
+                warnings.append("missing_or_oversized_designer_audit")
+                continue
+            payload = json.loads(data)
+        except (OSError, ValueError):
+            warnings.append("invalid_designer_audit")
+            continue
+        if (
+            not isinstance(payload, dict)
+            or path in seen
+            or payload.get("stage") != stage
+            or payload.get("agent_role") != "designer"
+            or payload.get("event") != call.get("event")
+            or payload.get("decision_id") != call.get("decision_id")
+            or payload.get("error")
+            or call.get("error")
+        ):
+            warnings.append("unbound_or_failed_designer_audit")
+            continue
+        seen.add(path)
+        ref = path.relative_to(scene_dir.resolve()).as_posix()
+        calls.append(
+            (at, DesignerAudit(ref, hashlib.sha256(data).hexdigest(), payload))
+        )
+    return [audit for _, audit in sorted(calls, key=lambda row: (row[0], row[1].ref))]
 
-    Audit calls must belong to this stage's prepared/finished interval. Before
-    observations are from the earliest captured designer call, NOT a claimed
-    immediate pre-repair state. Final critic evidence applies only to the final
-    stage snapshot. No intermediate repair verification is synthesized.
-    """
+
+def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict:
+    """Collect bounded layout evidence and exact source tool witnesses."""
     from scenesmith.scene_expert.memory.usage import related_mutations
 
     warnings: list[str] = []
     post = entry.get("post_scene_state") or {}
     if not valid_state(post):
         return {"episodes": [], "warnings": ["missing_valid_post_scene_state"]}
-    start, end = entry.get("prepared_at_epoch"), entry.get("finished_at_epoch")
-    calls = []
-    if start is not None and end is not None:
-        for call in read_rows(
-            scene_dir / "scene_expert/timing/llm_calls.jsonl", warnings
-        ):
-            at = timestamp(call.get("created_at", ""))
-            if (
-                call.get("stage") != stage
-                or call.get("agent_role") != "designer"
-                or call.get("event")
-                not in {"request_initial_design", "request_design_change"}
-                or at is None
-                or not start <= at <= end
-            ):
-                continue
-            path = local_reference(scene_dir, str(call.get("payload_ref") or ""))
-            if path is None or not path.is_file() or path.stat().st_size > 32_000_000:
-                warnings.append("missing_or_oversized_designer_audit")
-                continue
-            payload = read_object(path, warnings)
-            if (
-                payload.get("stage") != stage
-                or payload.get("agent_role") != "designer"
-                or payload.get("event") != call.get("event")
-                or payload.get("error")
-                or call.get("error")
-            ):
-                continue
-            calls.append((at, str(path.relative_to(scene_dir.resolve())), payload))
-    calls.sort(key=lambda row: (row[0], row[1]))
-    if not any((p.get("agent_trace") or {}).get("tool_calls") for _, _, p in calls):
+    calls = _designer_audits(scene_dir, stage, entry, warnings)
+    if not any(
+        (audit.payload.get("agent_trace") or {}).get("tool_calls") for audit in calls
+    ):
         warnings.append("designer_tool_trace_unavailable; native_pair_evidence_only")
-    before = (
-        ((calls[0][2].get("context_snapshot") or {}).get("decision_state") or {})
-        if calls
-        else {}
+    before_by_payload = {}
+    mutations = defaultdict(list)
+    complete = (
+        stage == "furniture"
+        and bool(calls)
+        and not warnings
+        and not post.get("omitted_objects")
+        and bool(entry.get("scene_state_path"))
     )
+    seen_calls = set()
+    for audit in calls:
+        snapshot = (audit.payload.get("context_snapshot") or {}).get(
+            "decision_state"
+        ) or {}
+        if valid_state(snapshot) and not snapshot.get("omitted_objects"):
+            before_by_payload[audit.ref] = snapshot
+        if stage != "furniture":
+            continue
+        parsed, fully_observed = furniture_mutations(audit)
+        complete &= fully_observed
+        for mutation in parsed:
+            complete &= mutation.call_id not in seen_calls
+            seen_calls.add(mutation.call_id)
+            for identifier in mutation.objects:
+                mutations[identifier].append(mutation)
+    if stage == "furniture" and calls and not complete:
+        warnings.append("incomplete_furniture_mutation_inventory")
+    before = before_by_payload.get(calls[0].ref, {}) if calls else {}
     before_objects = (
         {r["object_id"]: r for r in before.get("objects", [])}
         if valid_state(before)
@@ -219,7 +269,8 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
         candidates = []
         item = {"adaptation": {"bindings": [{"object_ids": [subject["object_id"]]}]}}
         actions = []
-        for _, reference, payload in calls:
+        for audit in calls:
+            reference, payload = audit.ref, audit.payload
             for action in related_mutations(payload, item, entry):
                 original = next(
                     c
@@ -270,6 +321,13 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
         for _, _, _, anchor, measured, checks in sorted(
             candidates, key=lambda row: row[:3]
         )[:2]:
+            witness = (
+                unique_pair_execution(
+                    subject, anchor, post["fingerprint"], mutations, before_by_payload
+                )
+                if complete and any(row["status"] == "verified_pass" for row in checks)
+                else None
+            )
             previous = (
                 pair_measurements(
                     before_objects[subject["object_id"]],
@@ -288,6 +346,7 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
                 measurements=measured,
                 before_measurements=previous,
                 actions=actions[:12],
+                source_execution=witness,
                 native_checks=checks,
                 stage_passed=(entry.get("verify_report") or {}).get("pass_stage"),
                 stage_scores=(entry.get("verify_report") or {}).get("visual_scores")
@@ -298,7 +357,8 @@ def collect_placement_episodes(scene_dir: Path, stage: str, entry: dict) -> dict
                         [
                             str(entry.get("scene_state_path") or ""),
                             *[action["payload_ref"] for action in actions[:12]],
-                            *([calls[0][1]] if previous else []),
+                            *([calls[0].ref] if previous else []),
+                            *([witness.payload_ref] if witness else []),
                         ]
                     )
                 ),
@@ -370,6 +430,8 @@ def experience_text(experience: PlacementExperience) -> str:
                 + ":"
                 + row["status"]
                 for row in episode.native_checks
+                if set(selected_pair(row.get("check") or {}) or ())
+                == {episode.subject["object_id"], episode.anchor["object_id"]}
             }
         )
         lines.append(

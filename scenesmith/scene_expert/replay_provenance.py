@@ -8,6 +8,12 @@ import io
 import json
 from pathlib import Path
 
+from scenesmith.scene_expert.memory.evidence import (
+    constraint_observation,
+    evidence_hash,
+)
+from scenesmith.scene_expert.memory.placement import collect_placement_episodes
+from scenesmith.scene_expert.memory.placement_execution import execution_identity
 from scenesmith.scene_expert.memory.placement_outcomes import (
     episode_catalog,
     local_passes,
@@ -43,7 +49,77 @@ def _bound_bytes(path: Path, digest: str, name: str) -> bytes:
     return data
 
 
-def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
+def _activity_entries(activity: dict) -> list[tuple[str, dict]]:
+    return [
+        *(
+            (row["stage"], row["entry"])
+            for row in activity.get("stage_attempt_history", [])
+        ),
+        *activity["stages"].items(),
+    ]
+
+
+def _executed_witnesses(
+    root: Path,
+    row: dict,
+    evidence: dict,
+    activity: dict | None,
+) -> set[tuple[str, str, str]]:
+    """Rebuild execution from the scoped source audit and independent report."""
+    if activity is None or not row.get("native_relation_reports"):
+        return set()
+    scene = inside(root, row["memory_activity"]["path"]).parent.parent
+    activity_path = scene / "scene_expert" / "memory_activity.json"
+    if inside(root, row["memory_activity"]["path"]) != activity_path:
+        raise ValueError("TRAIN execution activity is not at its source scene")
+    reports = {}
+    for ref in row["native_relation_reports"]:
+        path = inside(root, ref["path"])
+        if not path.is_relative_to(scene):
+            raise ValueError("TRAIN native relation report escapes its source scene")
+        report = bound_json(root, ref, "TRAIN native relation report")
+        case = report.get("case_pack") or {}
+        prompt = case.get("original_task_instruction") or case.get("task_instruction")
+        stage = case.get("stage") or report.get("stage")
+        if prompt != evidence["prompt"] or stage != "furniture":
+            raise ValueError(
+                "TRAIN native relation report has a different prompt or stage"
+            )
+        for result in report["results"]:
+            reports[evidence_hash(result)] = result
+    originals = {
+        item.episode_id: item
+        for item in episode_catalog(evidence)
+        if item.source_execution is not None
+    }
+    verified = set()
+    for stage, entry in _activity_entries(activity):
+        episodes = (entry.get("placement_episodes") or {}).get("episodes", [])
+        if not any(item["episode_id"] in originals for item in episodes):
+            continue
+        fresh = collect_placement_episodes(scene, stage, entry)
+        for episode in episode_catalog({"placement_experience_catalog": fresh}):
+            if episode != originals.get(episode.episode_id):
+                continue
+            execution = execution_identity(episode)
+            for check in local_passes(episode):
+                stored = check["check"]
+                native = reports.get(stored["result_hash"])
+                if (
+                    execution
+                    and native
+                    and constraint_observation(
+                        native, check["constraint"], episode.stage
+                    )
+                    == {**stored, "scene_state_path": ""}
+                ):
+                    verified.add((episode.episode_id, state_hash(check), execution))
+    return verified
+
+
+def _source_witnesses(
+    root: Path, row: dict
+) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
     """Match the TRAIN annotation to the original writer payload at its run."""
     ref = row["annotation_csv"]
     data = _bound_bytes(inside(root, ref["path"]), ref["sha256"], "TRAIN annotation")
@@ -79,9 +155,8 @@ def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
         or original.get("text_prompt")
         or original.get("prompt")
     )
-    if "writer_original" in row:
-        evidence = bound_json(root, row["writer_original"], "TRAIN writer original")
-    else:
+    activity = None
+    if "memory_activity" in row and "native_trace" in row:
         trace = bound_json(root, row["native_trace"], "TRAIN native trace")
         activity = bound_json(root, row["memory_activity"], "TRAIN memory activity")
         if (
@@ -92,8 +167,16 @@ def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
             raise ValueError(
                 "TRAIN trace and memory activity belong to different originals"
             )
-        stages = [entry["entry"] for entry in activity.get("stage_attempt_history", [])]
-        stages.extend(activity["stages"].values())
+    if "writer_original" in row:
+        evidence = bound_json(root, row["writer_original"], "TRAIN writer original")
+        if activity is not None and (
+            trace.get("trace_id") != evidence.get("trace_id")
+            or trace.get("prompt") != evidence.get("prompt")
+            or trace.get("config_hash") != evidence.get("config_hash")
+            or activity.get("run_id") != evidence.get("run_id")
+        ):
+            raise ValueError("TRAIN writer, trace and execution activity disagree")
+    elif activity is not None:
         evidence = {
             "schema_version": "sceneexpert.memory_writer_evidence.v1",
             "prompt": trace["prompt"],
@@ -103,13 +186,17 @@ def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
             "placement_experience_catalog": {
                 "episodes": [
                     episode
-                    for stage in stages
+                    for _, stage in _activity_entries(activity)
                     for episode in (stage.get("placement_episodes") or {}).get(
                         "episodes", []
                     )
                 ]
             },
         }
+    else:
+        raise ValueError(
+            "TRAIN source requires its writer original or matched activity and trace"
+        )
     if (
         evidence.get("schema_version") != "sceneexpert.memory_writer_evidence.v1"
         or not prompt
@@ -125,11 +212,14 @@ def _source_witnesses(root: Path, row: dict) -> set[tuple[str, str]]:
         or row["trace_id"] != evidence["trace_id"]
     ):
         raise ValueError("TRAIN joint identity differs from the writer original")
-    return {
-        (episode.episode_id, state_hash(check))
-        for episode in episode_catalog(evidence)
-        for check in local_passes(episode)
-    }
+    return (
+        {
+            (episode.episode_id, state_hash(check))
+            for episode in episode_catalog(evidence)
+            for check in local_passes(episode)
+        },
+        _executed_witnesses(root, row, evidence, activity),
+    )
 
 
 class TrainSources:
@@ -152,6 +242,7 @@ class TrainSources:
             )
         self.sources = {}
         self.witnesses = {}
+        self.executions = {}
         self.records = {}
         registered_rows = {}
         for row in authorization["sources"]:
@@ -194,7 +285,9 @@ class TrainSources:
                     raise ValueError(
                         "TRAIN case has conflicting raw rows or families within its namespace"
                     )
-                self.witnesses[pair] = _source_witnesses(root, row)
+                self.witnesses[pair], self.executions[pair] = _source_witnesses(
+                    root, row
+                )
         if self.modern:
             for row in authorization["records"]:
                 key = tuple(row["key"])
@@ -213,7 +306,7 @@ class TrainSources:
             pair = next(iter(tasks)), next(iter(runs))
             if pair not in self.sources or declared - {pair}:
                 raise ValueError(f"recall record has unapproved provenance: {key}")
-            return {"sources": [self.sources[pair]], "witnesses": {}}
+            return {"sources": [self.sources[pair]], "witnesses": {}, "executions": {}}
         binding = self.records.get(key) or {}
         refs = binding.get("sources") or []
         pairs = {(ref["task_id"], ref["run_id"]) for ref in refs}
@@ -230,6 +323,7 @@ class TrainSources:
         ):
             raise ValueError(f"recall record has unapproved provenance: {key}")
         witnesses = {}
+        executions = {}
         linked = set(declared)
         for row in binding.get("witnesses", []):
             identity = row["episode_id"], row["native_check_sha256"]
@@ -245,9 +339,16 @@ class TrainSources:
                     f"recall record witness lacks a joint TRAIN original: {key}"
                 )
             witnesses[identity] = source
+            if "source_execution_sha256" in row:
+                executed = (*identity, row["source_execution_sha256"])
+                if executed not in self.executions[pair]:
+                    raise ValueError(
+                        f"TRAIN witness lacks a recomputed execution original: {key}"
+                    )
+                executions[executed] = source
             linked.add(pair)
         if linked != pairs:
             raise ValueError(
                 f"recall record has unresolved aggregated provenance: {key}"
             )
-        return {"sources": refs, "witnesses": witnesses}
+        return {"sources": refs, "witnesses": witnesses, "executions": executions}

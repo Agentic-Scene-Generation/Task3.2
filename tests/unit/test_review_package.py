@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from scenesmith.scene_expert.review_package import MIB, package_results, verify_package
+from tests.unit.test_native_completion import _final_view_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN = "qwen38_initial_pairs_007"
@@ -404,10 +405,11 @@ def test_acp_packaging_wrapper_uses_explicit_roots_and_requires_no_gpu(
         return f"/{value[0].lower()}{value[2:]}" if os.name == "nt" else value
 
     _write(tmp_path, "result/audit.json")
-    # Copy only the stdlib helper and package implementation into a bare project.
+    # Exercise the stdlib-only package and native view checker in a bare project.
     for name in (
         "scripts/package_sceneexpert_results.py",
         "scenesmith/scene_expert/review_package.py",
+        "scenesmith/scene_expert/native_completion.py",
     ):
         _write(tmp_path, name, (ROOT / name).read_bytes())
     output = tmp_path / "download/review.tar.gz"
@@ -428,6 +430,83 @@ def test_acp_packaging_wrapper_uses_explicit_roots_and_requires_no_gpu(
     )
     assert result.returncode == 0, result.stderr
     assert verify_package(output)["integrity_verified"] is True
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "swapped", "missing", "house", "file_cap", "total_cap"]
+)
+def test_fixed_view_delivery_is_verified_and_all_or_none(tmp_path, damage):
+    from tests.unit.test_native_completion import _png
+
+    result_root = tmp_path / "result"
+    scene = result_root / "scene_000"
+    house, manifest, top, side = _final_view_fixture(scene, 1536)
+    # Use different valid PNGs so swapping views changes both digests.
+    other = _png(1536)
+    top.write_bytes(other[:33] + _text_chunk() + other[33:])
+    rendered = json.loads(manifest.read_bytes())
+    rendered["render_sha256"][top.name] = hashlib.sha256(top.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(rendered), encoding="utf-8")
+    original = {path.name: path.read_bytes() for path in (top, side, manifest)}
+    if damage == "swapped":
+        top.write_bytes(original[side.name])
+        side.write_bytes(original[top.name])
+    elif damage == "missing":
+        side.unlink()
+    elif damage == "house":
+        house.write_bytes(b"another house")
+    _write(tmp_path, "result/metrics/run_metrics.json")
+    archive = tmp_path / "review.tar.gz"
+    result = package_results(
+        project_root=tmp_path,
+        run_id=RUN,
+        collection_root=result_root,
+        output=archive,
+        require_final_views=True,
+        max_file_bytes=1000 if damage == "file_cap" else 32 * MIB,
+        max_total_bytes=2000 if damage == "total_cap" else 192 * MIB,
+    )
+    checked = verify_package(archive)
+    assert checked["integrity_verified"]
+    assert checked["visual_delivery"] == result["visual_delivery"]
+    assert result["visual_delivery"]["state"] == (
+        "incomplete" if damage else "complete"
+    )
+    with tarfile.open(archive) as bundle:
+        prefix = f"{RUN}_review/result/scene_000/critic_final_views/"
+        for name, payload in original.items():
+            if damage:
+                assert prefix + name not in bundle.getnames()
+            else:
+                assert bundle.extractfile(prefix + name).read() == payload
+
+
+def _text_chunk() -> bytes:
+    import struct
+    import zlib
+
+    payload = b"tEXtlabel\0different view"
+    return (
+        struct.pack(">I", len(payload) - 4)
+        + payload
+        + struct.pack(">I", zlib.crc32(payload))
+    )
+
+
+def test_pack_keeps_early_failure_receipts_without_requiring_images(tmp_path):
+    _write(tmp_path, "result/scene_000/scene_status.json", b'{"status":"failed"}')
+    _write(tmp_path, "result/policy_exit.json", b'{"process_exit_code":2}')
+    archive = tmp_path / "review.tar.gz"
+    result = package_results(
+        project_root=tmp_path,
+        run_id=RUN,
+        collection_root=tmp_path / "result",
+        output=archive,
+    )
+    assert result["visual_delivery"]["scenes"][0]["state"] == "failure_record_present"
+    with tarfile.open(archive) as bundle:
+        assert f"{RUN}_review/result/scene_000/scene_status.json" in bundle.getnames()
+        assert f"{RUN}_review/result/policy_exit.json" in bundle.getnames()
 
 
 def test_final_control_audit_survives_competing_logs_and_raw_payloads(tmp_path):

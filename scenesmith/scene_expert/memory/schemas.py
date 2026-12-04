@@ -221,6 +221,26 @@ class MemoryUtilityObservation(BaseModel):
     evidence_ref: str = ""
 
 
+class PlacementExecution(BaseModel):
+    """A successful furniture mutation linked to exact saved endpoint positions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    operation: Literal["create", "translate"]
+    tool_name: Literal["add_furniture_to_scene_tool", "move_furniture_tool"]
+    tool_call_id: str = Field(min_length=1)
+    payload_ref: str = Field(min_length=1)
+    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    arguments_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    response_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    moved_object_id: str = Field(min_length=1)
+    anchor_object_id: str = Field(min_length=1)
+    before_state_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    after_state_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    before_xy: tuple[float, float] | None
+    after_xy: tuple[float, float]
+    anchor_xy: tuple[float, float]
+
+
 class PlacementEpisode(BaseModel):
     """One immutable observed object pair, not a universal placement rule."""
 
@@ -232,6 +252,9 @@ class PlacementEpisode(BaseModel):
     measurements: dict[str, Any] = Field(default_factory=dict)
     before_measurements: dict[str, Any] = Field(default_factory=dict)
     actions: list[dict[str, Any]] = Field(default_factory=list)
+    source_execution: PlacementExecution | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     native_checks: list[dict[str, Any]] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     observation_scope: str = "stage_attempt_final; intermediate states not inferred"

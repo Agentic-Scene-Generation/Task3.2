@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import re
 
+from scenesmith.scene_expert.memory.evidence import selected_pair
 from scenesmith.scene_expert.memory.placement import check_object_ids, valid_episode
 from scenesmith.scene_expert.memory.schemas import PlacementEpisode, PlacementExperience
 
@@ -26,13 +27,18 @@ def episode_catalog(evidence: dict) -> list[PlacementEpisode]:
     return list(result.values())
 
 
-def local_passes(episode: PlacementEpisode) -> list[dict]:
+def local_passes(episode: PlacementEpisode, *, historical: bool = False) -> list[dict]:
     """Only explicit native pair checks, not aggregate scores or prose."""
     result = []
-    pair = {episode.subject.get("object_id"), episode.anchor.get("object_id")}
+    pair = episode.subject.get("object_id"), episode.anchor.get("object_id")
     for row in episode.native_checks:
         check = row.get("check") or {}
-        primary, related = check_object_ids(check.get("observations") or {})
+        if historical:
+            primary, related = check_object_ids(check.get("observations") or {})
+            bound = primary in pair and set(pair) - {primary} <= related
+        else:
+            selected = selected_pair(check)
+            bound = selected == pair or selected == pair[::-1]
         relation = (row.get("constraint") or {}).get("relation")
         if (
             row.get("status") == "verified_pass"
@@ -41,15 +47,17 @@ def local_passes(episode: PlacementEpisode) -> list[dict]:
             and check.get("stage") == episode.stage
             and isinstance(relation, str)
             and relation not in (None, "", "count", "exists", "existence")
-            and primary in pair
-            and pair - {primary} <= related
+            and bound
         ):
             result.append(row)
     return result
 
 
 def success_scope(
-    episode: PlacementEpisode, catalog: Iterable[PlacementEpisode]
+    episode: PlacementEpisode,
+    catalog: Iterable[PlacementEpisode],
+    *,
+    historical: bool = False,
 ) -> str | None:
     """Return stage/relation support, or None; never manufacture scene success."""
     catalog = list(catalog)
@@ -63,12 +71,18 @@ def success_scope(
             other.stage == episode.stage
             and other.state_fingerprint == episode.state_fingerprint
             and {other.subject.get("object_id"), other.anchor.get("object_id")} == pair
-            and any(c.get("status") == "verified_fail" for c in other.native_checks)
+            and any(
+                c.get("status") == "verified_fail"
+                and (
+                    historical or set(selected_pair(c.get("check") or {}) or ()) == pair
+                )
+                for c in other.native_checks
+            )
         ):
             return None
     if episode.stage_passed is True:
         return "stage"
-    return "relation" if local_passes(episode) else None
+    return "relation" if local_passes(episode, historical=historical) else None
 
 
 def relation_method_supported(

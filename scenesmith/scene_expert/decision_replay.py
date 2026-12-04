@@ -127,6 +127,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
     certificates = {}
     legacy_coverage = {}
     previous_coverage = {}
+    layout_coverage = {}
     for key in sorted(recall_keys):
         source = sources[key]
         certificates[key] = []
@@ -134,13 +135,23 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         previous_coverage[key] = frozenset(
             cert.obligation_id for cert in coverage_certificates(records[key], obligations, previous=True)
         )
-        for cert in coverage_certificates(records[key], obligations):
-            witness = source["witnesses"].get(
-                (cert.episode_id, cert.native_check_sha256)
+        layout_coverage[key] = frozenset(
+            cert.obligation_id
+            for cert in coverage_certificates(
+                records[key], obligations, layout_only=True
             )
-            if provenance.modern and witness is None:
+        )
+        for cert in coverage_certificates(records[key], obligations):
+            witness = source["executions"].get(
+                (
+                    cert.episode_id,
+                    cert.native_check_sha256,
+                    cert.source_execution_sha256,
+                )
+            )
+            if witness is None:
                 raise ValueError(
-                    f"coverage certificate lacks an approved TRAIN witness: {key}"
+                    f"coverage certificate lacks an approved TRAIN execution witness: {key}"
                 )
             certificates[key].append({**asdict(cert), "source": witness})
 
@@ -169,7 +180,9 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
                     "certificates": certificates[key],
                     "legacy_covers": sorted(legacy_coverage[key]),
                     "previous_covers": sorted(previous_coverage[key]),
+                    "layout_covers": sorted(layout_coverage[key]),
                     "removed_from_previous": sorted(previous_coverage[key] - matches),
+                    "layout_only_obligations": sorted(layout_coverage[key] - matches),
                     "source_relations": row.spatial_relations,
                     "source_placement_experience": row.placement_experience,
                 }
@@ -241,7 +254,11 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
                 for item in pick
             ]
 
-        for edition, coverage in (("legacy", legacy_coverage), ("previous", previous_coverage)):
+        for edition, coverage in (
+            ("legacy", legacy_coverage),
+            ("previous", previous_coverage),
+            ("layout", layout_coverage),
+        ):
             historical_pool = [replace(item, covers=coverage[item.key]) for item in pool]
             for mode in ("coverage_greedy", "coverage_exact"):
                 picks, objective = choose_cover(

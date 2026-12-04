@@ -25,6 +25,7 @@ def main() -> int:
     parser.add_argument("--log-root", type=Path)
     parser.add_argument("--max-file-mib", type=int, default=32)
     parser.add_argument("--max-total-mib", type=int, default=512)
+    parser.add_argument("--require-final-views", action="store_true")
     parser.add_argument("--verify", type=Path)
     args = parser.parse_args()
     # This standalone helper also runs outside the project's managed environment.
@@ -44,13 +45,19 @@ def main() -> int:
                 log_root=args.log_root,
                 max_file_bytes=args.max_file_mib * MIB,
                 max_total_bytes=args.max_total_mib * MIB,
+                require_final_views=args.require_final_views,
             )
         )
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         print(f"Package error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    visual = result["visual_delivery"]["state"]
+    return (
+        3
+        if visual == "incomplete" or args.require_final_views and visual != "complete"
+        else 0
+    )
 
 
 if __name__ == "__main__":

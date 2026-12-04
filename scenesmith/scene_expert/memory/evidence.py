@@ -49,9 +49,69 @@ def constraint_observation(result: dict, constraint: dict, stage: str) -> dict:
             "diagnostics": diagnostics,
             "primary_object": result.get("primary_object"),
             "related_objects": result.get("related_objects", []),
+            **(
+                {"selected_related_objects": result["selected_related_objects"]}
+                if "selected_related_objects" in result
+                else {}
+            ),
             "evaluation_source": result.get("evaluation_source", ""),
         },
     ).model_dump(mode="json")
+
+
+def selected_pair(check: dict) -> tuple[str, str] | None:
+    """Read a single exact primary/anchor verdict from a native check.
+
+    Candidate diagnostics describe the alternatives independently. An aggregate
+    verdict can follow the selected anchor when that anchor's verdict agrees.
+    Older single-target checks have a determinate endpoint without selection data.
+    """
+    observations = check.get("observations") or {}
+    if not isinstance(observations, dict):
+        return None
+    diagnostics = observations.get("diagnostics") or {}
+    if not isinstance(diagnostics, dict):
+        return None
+    primary = observations.get("primary_object")
+    candidates = observations.get("related_objects")
+    label = check.get("label")
+    if (
+        not isinstance(primary, str)
+        or not primary
+        or not isinstance(candidates, list)
+        or not candidates
+        or any(not isinstance(target, str) or not target for target in candidates)
+        or primary in candidates
+        or len(set(candidates)) != len(candidates)
+        or label not in {"pass", "fail"}
+        or check.get("scoring_tier") != "core"
+        or check.get("evaluation_state") in {"unknown", "deferred", "not_applicable"}
+    ):
+        return None
+    selected = observations.get(
+        "selected_related_objects", diagnostics.get("selected_target_ids", candidates)
+    )
+    if (
+        not isinstance(selected, list)
+        or len(selected) != 1
+        or selected[0] not in candidates
+        or "selected_target_ids" in diagnostics
+        and diagnostics["selected_target_ids"] != selected
+    ):
+        return None
+    anchor = selected[0]
+    if len(candidates) > 1 or "target_evaluations" in diagnostics:
+        evaluations = diagnostics.get("target_evaluations")
+        if not isinstance(evaluations, list):
+            return None
+        matched = [
+            item
+            for item in evaluations
+            if isinstance(item, dict) and item.get("target_id") == anchor
+        ]
+        if len(matched) != 1 or matched[0].get("label") != label:
+            return None
+    return primary, anchor
 
 
 def resolve_constraint_evidence(

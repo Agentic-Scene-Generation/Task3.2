@@ -8,7 +8,7 @@ import struct
 import zlib
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 FINAL_VIEW_NAMES = {"0_top": "00_top.png", "0_side": "01_side.png"}
 FINAL_VIEW_SCHEMA = "sceneexpert.final_view_manifest.v2"
@@ -49,51 +49,56 @@ def _inside(value: Any, root: Path, project_root: Path) -> Path:
 
 def _png_evidence(path: Path, resolution: int) -> dict[str, Any]:
     """Read PNG structure and checksums; this does not judge image content."""
-    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        signature = stream.read(8)
-        digest.update(signature)
-        if signature != b"\x89PNG\r\n\x1a\n":
-            raise ValueError(f"Invalid PNG signature: {path}")
-        dimensions = None
-        has_image_data = False
-        while True:
-            header = stream.read(8)
-            if len(header) != 8:
-                raise ValueError(f"Truncated PNG: {path}")
-            digest.update(header)
-            length, kind = struct.unpack(">I4s", header)
-            if dimensions is None and (kind != b"IHDR" or length != 13):
-                raise ValueError(f"Missing PNG header: {path}")
-            crc = zlib.crc32(kind)
-            remaining = length
-            initial = b""
-            while remaining:
-                data = stream.read(min(remaining, 1024 * 1024))
-                if not data:
-                    raise ValueError(f"Truncated PNG chunk: {path}")
-                digest.update(data)
-                crc = zlib.crc32(data, crc)
-                if kind == b"IHDR":
-                    initial += data
-                remaining -= len(data)
-            checksum = stream.read(4)
-            digest.update(checksum)
-            if len(checksum) != 4 or struct.unpack(">I", checksum)[0] != crc:
-                raise ValueError(f"Invalid PNG checksum: {path}")
+        return png_stream_evidence(stream, str(path), resolution)
+
+
+def png_stream_evidence(stream: BinaryIO, path: str, resolution: int) -> dict[str, Any]:
+    """Verify a PNG from a native file or an archived view stream."""
+    digest = hashlib.sha256()
+    signature = stream.read(8)
+    digest.update(signature)
+    if signature != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"Invalid PNG signature: {path}")
+    dimensions = None
+    has_image_data = False
+    while True:
+        header = stream.read(8)
+        if len(header) != 8:
+            raise ValueError(f"Truncated PNG: {path}")
+        digest.update(header)
+        length, kind = struct.unpack(">I4s", header)
+        if dimensions is None and (kind != b"IHDR" or length != 13):
+            raise ValueError(f"Missing PNG header: {path}")
+        crc = zlib.crc32(kind)
+        remaining = length
+        initial = b""
+        while remaining:
+            data = stream.read(min(remaining, 1024 * 1024))
+            if not data:
+                raise ValueError(f"Truncated PNG chunk: {path}")
+            digest.update(data)
+            crc = zlib.crc32(data, crc)
             if kind == b"IHDR":
-                if dimensions is not None:
-                    raise ValueError(f"Duplicate PNG header: {path}")
-                dimensions = struct.unpack(">II", initial[:8])
-                if dimensions != (resolution, resolution):
-                    raise ValueError(f"Unexpected final view dimensions: {path}")
-            elif kind == b"IDAT":
-                has_image_data = has_image_data or length > 0
-            elif kind == b"IEND":
-                if length or not has_image_data or stream.read(1):
-                    raise ValueError(f"Incomplete PNG image: {path}")
-                break
-    return {"path": str(path), "sha256": digest.hexdigest(), "dimensions": dimensions}
+                initial += data
+            remaining -= len(data)
+        checksum = stream.read(4)
+        digest.update(checksum)
+        if len(checksum) != 4 or struct.unpack(">I", checksum)[0] != crc:
+            raise ValueError(f"Invalid PNG checksum: {path}")
+        if kind == b"IHDR":
+            if dimensions is not None:
+                raise ValueError(f"Duplicate PNG header: {path}")
+            dimensions = struct.unpack(">II", initial[:8])
+            if dimensions != (resolution, resolution):
+                raise ValueError(f"Unexpected final view dimensions: {path}")
+        elif kind == b"IDAT":
+            has_image_data = has_image_data or length > 0
+        elif kind == b"IEND":
+            if length or not has_image_data or stream.read(1):
+                raise ValueError(f"Incomplete PNG image: {path}")
+            break
+    return {"path": path, "sha256": digest.hexdigest(), "dimensions": dimensions}
 
 
 def inspect_final_views(
@@ -160,6 +165,7 @@ def inspect_final_views(
         if artifact_sha256(_inside(name, project_root, project_root)) != digest:
             raise ValueError(f"Final render dependency changed: {name}")
     return {
+        "house_sha256": manifest["input_sha256"],
         "final_views": views,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
     }

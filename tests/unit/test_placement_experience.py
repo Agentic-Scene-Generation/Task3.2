@@ -445,6 +445,7 @@ def test_new_failure_has_exact_pair_evidence_but_not_verified_repair(tmp_path) -
 def test_new_success_uses_selected_retry_not_first_stage_entry(tmp_path) -> None:
     record, _ = bound_record(tmp_path)
     evidence = _evidence(stage_passed=False)
+    evidence["stages"].extend(_evidence()["stages"])
     writer = MemoryWriter(model="unused", llm_client=SimpleNamespace())
     from scenesmith.scene_expert.memory.schemas import MemoryUpdateOp
 

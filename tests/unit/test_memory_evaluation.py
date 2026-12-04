@@ -314,7 +314,7 @@ def test_pair_never_uses_last_success_trace_as_full_cost():
     assert not result["speed_comparison_ready"]
 
 
-@pytest.mark.parametrize("fault", ["duplicate", "checkpoint", "legacy"])
+@pytest.mark.parametrize("fault", ["duplicate", "checkpoint"])
 def test_pair_critical_identity_gates(tmp_path, fault):
     baseline = _run("cold", ready=True, time_sec=100, critic=0.8)
     treatment = _run("warm", ready=True, time_sec=80, critic=0.9)
@@ -324,9 +324,22 @@ def test_pair_critical_identity_gates(tmp_path, fault):
         treatment["scenes"][0]["initial_checkpoints"]["furniture"][0][
             "fingerprint"
         ] = "other-start"
-    else:
-        treatment["scenes"][0].pop("memory_usage")
     assert not compare_run_metrics(baseline, treatment)["comparison_ready"]
+
+
+def test_missing_memory_receipt_keeps_outcomes_but_withholds_mechanism_credit():
+    baseline = _run("cold", ready=True, time_sec=100, critic=0.8)
+    treatment = _run("warm", ready=True, time_sec=80, critic=0.9)
+    treatment["scenes"][0].pop("memory_usage")
+    report = compare_run_metrics(baseline, treatment)
+    assert (
+        report["outcome_comparison_ready"] and not report["memory_mechanism_observed"]
+    )
+    assert report["summary"]["terminal_outcome_pairs"] == 1
+    assert (
+        "legacy_memory_delivery_requires_request_evidence_recollection"
+        in report["data_quality_warnings"]
+    )
 
 
 @pytest.mark.parametrize("missing_arm", ["baseline", "treatment", "both"])

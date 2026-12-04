@@ -1,0 +1,500 @@
+"""Exercise the source relation and execution gates through Writer and replay."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from scenesmith.scene_expert.decision_replay import replay_decision
+from scenesmith.scene_expert.memory.contracts import selection_from_record
+from scenesmith.scene_expert.memory.coverage import Obligation, coverage_certificates
+from scenesmith.scene_expert.memory.evidence import (
+    constraint_observation,
+    evidence_hash,
+)
+from scenesmith.scene_expert.memory.placement import (
+    _pair_check_index,
+    collect_placement_episodes,
+)
+from scenesmith.scene_expert.memory.placement_execution import execution_identity
+from scenesmith.scene_expert.memory.schemas import (
+    MemoryWriterResponse,
+    PlacementEpisode,
+    SuccessMemoryCandidate,
+)
+from scenesmith.scene_expert.memory.source_audit import (
+    capture_inventory,
+    report_relations,
+)
+from scenesmith.scene_expert.memory.state import state_hash
+from scenesmith.scene_expert.memory.store import FastMemoryStore
+from scenesmith.scene_expert.memory.writer import MemoryWriter
+from scenesmith.scene_expert.schemas import FullVerifyReport, MemoryPack, SceneTaskSpec
+from scenesmith.scene_expert.structured_llm import StructuredLLMResult
+from tests.unit.test_memory_evaluation import write
+from tests.unit.test_memory_writer_resilience import _FakeStructuredClient, _evidence
+from tests.unit.test_placement_experience import object_row, state
+
+PROMPT = "Arrange a chair next to a table in a complex furnished room."
+RELATION = {
+    "constraint_id": "chair-near-table",
+    "stage": "furniture",
+    "relation": "near",
+    "source": "explicit_prompt",
+    "subjects": {"category": "chair"},
+    "targets": {"category": "table"},
+}
+
+
+def _check() -> dict:
+    return {
+        "metric": "functional_dependency",
+        "scoring_tier": "core",
+        "evaluation_source": "rule_functional_dependency",
+        "check_id": "native-chair-table",
+        "contract_state": "passed",
+        "label": "pass",
+        "primary_object": "chair_1",
+        "related_objects": ["table_1", "table_2", "table_3", "table_4"],
+        "selected_related_objects": ["table_1"],
+        "diagnostics": {
+            "selected_target_ids": ["table_1"],
+            "target_evaluations": [
+                {"target_id": f"table_{index}", "label": label}
+                for index, label in enumerate(("pass", "fail", "degraded", "pass"), 1)
+            ],
+        },
+        "evidence": {"intent_constraint": {"constraint_id": RELATION["constraint_id"]}},
+    }
+
+
+def _entry(check: dict, post: dict) -> dict:
+    return {
+        "stage": "furniture",
+        "scene_state_path": "furniture/scene.json",
+        "prepared_at_epoch": 1788739200,
+        "finished_at_epoch": 1788739320,
+        "post_scene_state": post,
+        "relation_context": {"hard_constraints": [RELATION]},
+        "verify_report": {
+            "stage": "furniture",
+            "pass_stage": True,
+            "scores": {"semantic": 1.0},
+            "hard_check_report": {
+                "constraint_evidence": [
+                    constraint_observation(check, RELATION, "furniture")
+                ]
+            },
+        },
+    }
+
+
+def _record(scene, bank, operation):
+    table = object_row("table_1", "table", 0)
+    before = state(object_row("chair_1", "chair", 3), table)
+    after = state(object_row("chair_1", "chair", 1), table)
+    moved = "chair_1"
+    function = "move_furniture_tool"
+    args = {"object_id": moved, "x": 1.0, "y": 0}
+    reply = {"object_id": moved, "success": True}
+    instruction = "Move the chair near the table."
+    current = "target-chair"
+    if operation == "create":
+        before = state(table)
+        function = "add_furniture_to_scene_tool"
+        args = {"asset_id": "chair_asset", "x": 1.0, "y": 0}
+        reply |= {"asset_id": "chair_asset", "position": {"x": 1.0, "y": 0, "z": 0}}
+        instruction, current = "Place the chair near the table.", "create:chair"
+    elif operation == "yaw_only":
+        before = state(object_row("chair_1", "chair", 1), table)
+        after = state(object_row("chair_1", "chair", 1, 90), table)
+        args["yaw"] = 90
+    elif operation == "failed":
+        reply["success"] = False
+    elif operation == "anchor_only":
+        before = state(
+            object_row("chair_1", "chair", 1), object_row("table_1", "table", 3)
+        )
+        args |= {"object_id": "table_1", "x": 0}
+        reply["object_id"] = "table_1"
+    elif operation == "wrong_return":
+        reply["object_id"] = "table_1"
+
+    did = {
+        "stage": "furniture",
+        "agent_role": "designer",
+        "event": "request_initial_design",
+    }
+    calls, results = [], []
+    if operation != "missing":
+        calls.append({"id": "op-1", "function": {"name": function, "arguments": args}})
+        results.append({"tool_call_id": "op-1", "output": json.dumps(reply)})
+    if operation == "multiple":
+        calls.append(
+            {"id": "op-2", "function": {"name": function, "arguments": args | {"x": 2}}}
+        )
+        results.append({"tool_call_id": "op-2", "output": json.dumps(reply)})
+    if operation == "duplicate_return":
+        results.append(results[0])
+    audit = scene / "scene_expert/audit/designer.json"
+    write(
+        audit,
+        did
+        | {
+            "context_snapshot": {"decision_state": before},
+            "agent_trace": {"tool_calls": calls, "tool_results": results},
+        },
+    )
+    write(
+        scene / "scene_expert/timing/llm_calls.jsonl",
+        did
+        | {
+            "created_at": "2026-09-07T00:01:00Z",
+            "payload_ref": audit.relative_to(scene).as_posix(),
+        },
+    )
+    entry = _entry(_check(), after)
+    entry["placement_episodes"] = catalog = collect_placement_episodes(
+        scene, "furniture", entry
+    )
+    episode = next(row for row in catalog["episodes"] if row["native_checks"])
+    evidence = _evidence(prompt=PROMPT)
+    evidence["run_id"] = str(scene)
+    evidence["config_hash"] = "config"
+    evidence["experiment_signature"] = "execution-test"
+    evidence["placement_experience_catalog"] = catalog
+    candidate = SuccessMemoryCandidate(
+        stage="furniture",
+        successful_pattern=[instruction],
+        applicability=["chair and table"],
+        method_steps=[
+            {
+                "instruction": instruction,
+                "episode_ids": [episode["episode_id"]],
+                "relations": [
+                    {
+                        "episode_id": episode["episode_id"],
+                        "subject_id": "chair_1",
+                        "anchor_id": "table_1",
+                        "metric": "pair_observation",
+                    }
+                ],
+            }
+        ],
+    )
+    writer = MemoryWriter(
+        model="unused",
+        skill_bootstrap_enabled=False,
+        llm_client=_FakeStructuredClient(
+            StructuredLLMResult(value=MemoryWriterResponse(success_cases=[candidate]))
+        ),
+    )
+    summary = bank.apply_updates(
+        writer.write(
+            "",
+            FullVerifyReport(pass_scene=True, overall_score=0.9),
+            evidence_payload=evidence,
+        )
+    )
+    assert summary["added"] == 1, writer.last_trace
+    [readback] = FastMemoryStore(str(bank.memory_dir), read_only=True).success_cases
+    return (
+        readback,
+        Obligation("goal", "near", "chair", "table", current, "target-table"),
+        entry,
+        evidence,
+        audit,
+    )
+
+
+@pytest.mark.parametrize(
+    "change", [None, "failed_target", "duplicate", "unselected", "missing_selection"]
+)
+def test_selects_only_the_native_passing_anchor(change):
+    check = _check()
+    if change == "failed_target":
+        check["diagnostics"]["target_evaluations"][0]["label"] = "fail"
+    elif change == "duplicate":
+        check["diagnostics"]["target_evaluations"].append(
+            check["diagnostics"]["target_evaluations"][0]
+        )
+    elif change == "unselected":
+        check["selected_related_objects"] = ["table_4"]
+    elif change == "missing_selection":
+        del check["selected_related_objects"]
+        del check["diagnostics"]["selected_target_ids"]
+    result = _pair_check_index(_entry(check, {}))
+    assert list(result) == ([("chair_1", "table_1")] if change is None else [])
+    if change is None:
+        [row] = result["chair_1", "table_1"]
+        assert row["check"]["result_hash"] == evidence_hash(check)
+        assert (
+            row["check"]["observations"]["diagnostics"]["target_evaluations"][-1][
+                "label"
+            ]
+            == "pass"
+        )
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "translate",
+        "create",
+        "missing",
+        "yaw_only",
+        "failed",
+        "anchor_only",
+        "wrong_return",
+        "multiple",
+        "duplicate_return",
+    ],
+)
+def test_writer_persists_advice_but_only_the_observed_mover_has_execution_credit(
+    tmp_path, operation
+):
+    bank = FastMemoryStore(str(tmp_path / "bank"))
+    record, goal, _, _, _ = _record(tmp_path / "scene_000", bank, operation)
+    assert len(coverage_certificates(record, [goal], layout_only=True)) == 1
+    certificates = coverage_certificates(record, [goal])
+    if operation not in {"translate", "create"}:
+        assert certificates == []
+        return
+    [cert] = certificates
+    [episode] = record.placement_experience.episodes
+    assert cert.action == operation
+    assert cert.source_subject_id == "chair_1"
+    assert cert.source_anchor_id == "table_1"
+    assert cert.source_execution_sha256 == execution_identity(episode)
+    wrong_transition = Obligation(
+        "wrong",
+        "near",
+        "chair",
+        "table",
+        "create:chair" if operation == "translate" else "target-chair",
+        "target-table",
+    )
+    assert coverage_certificates(record, [wrong_transition]) == []
+    step = record.placement_experience.method_steps[0]
+    step.instruction = "Move the table near the chair."
+    record.placement_experience.procedure = [step.instruction]
+    assert coverage_certificates(record, [goal]) == []
+
+
+def _ref(root, path):
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+def _save(root, name, value):
+    path = root / name
+    write(path, value)
+    return _ref(root, path)
+
+
+def test_replay_recomputes_the_signed_execution_and_original_native_check(tmp_path):
+    scene = tmp_path / "scene_000"
+    bank = FastMemoryStore(str(tmp_path / "bank"))
+    record, _, entry, evidence, audit = _record(scene, bank, "translate")
+    [episode] = record.placement_experience.episodes
+    assert episode == PlacementEpisode.model_validate(episode.model_dump())
+    annotation = {
+        "ID": "120",
+        "Description": PROMPT,
+        "Difficulty": "hard",
+        "SceneScope": "single_room",
+    }
+    annotation_path = tmp_path / "train.csv"
+    annotation_path.write_text(
+        f"ID,Description,Difficulty,SceneScope\n120,{PROMPT},hard,single_room\n",
+        encoding="utf-8",
+    )
+    activity = _save(
+        tmp_path,
+        "scene_000/scene_expert/memory_activity.json",
+        {
+            "scene_id": "scene_000",
+            "task_id": record.source_task_id,
+            "run_id": evidence["run_id"],
+            "experiment_signature": evidence["experiment_signature"],
+            "stages": {"furniture": entry},
+        },
+    )
+    trace = _save(
+        tmp_path,
+        "traces/trace_000000.json",
+        {
+            "scene_id": "scene_000",
+            "experiment_signature": evidence["experiment_signature"],
+            **{key: evidence[key] for key in ("trace_id", "prompt", "config_hash")},
+        },
+    )
+    report = _save(
+        tmp_path,
+        "scene_000/furniture/scenebenchmark_critic.json",
+        {
+            "case_pack": {"stage": "furniture", "original_task_instruction": PROMPT},
+            "results": [_check()],
+        },
+    )
+    source = {
+        "task_id": record.source_task_id,
+        "run_id": record.source_run_id,
+        "namespace": "fixture-train",
+        "family": "train-family",
+        "raw_row_sha256": evidence_hash(annotation),
+    }
+    selection = selection_from_record(record, rank=1, memory_dir=tmp_path / "bank")
+    sources = {
+        "schema_version": "sceneexpert.replay_train_sources.v2",
+        "reviewer": "test",
+        "sources": [
+            source
+            | {
+                "case_id": "120",
+                "split": "train",
+                "trace_id": evidence["trace_id"],
+                "annotation_csv": _ref(tmp_path, annotation_path),
+                "memory_activity": activity,
+                "native_trace": trace,
+                "native_relation_reports": [report],
+            }
+        ],
+        "records": [
+            {
+                "key": ["success", record.case_id],
+                "content_hash": selection.content_hash,
+                "sources": [source],
+                "witnesses": [
+                    {
+                        "episode_id": episode.episode_id,
+                        "native_check_sha256": state_hash(episode.native_checks[0]),
+                        "source_execution_sha256": execution_identity(episode),
+                        "source": source,
+                    }
+                ],
+            }
+        ],
+    }
+    context = RELATION | {"constraint_id": "target"}
+    inputs = {
+        "task_spec": SceneTaskSpec(room_type=record.room_type, style="").model_dump(),
+        "relation_context": {"stage": "furniture", "hard_constraints": [context]},
+        "observation": {
+            "objects": [
+                {"object_id": "target-chair", "category": "chair", "immutable": False},
+                {"object_id": "target-table", "category": "table", "immutable": False},
+            ]
+        },
+        "recall": MemoryPack(success_case_ids=[record.case_id]).model_dump(),
+        "source_authorization": sources,
+    }
+    frozen = {
+        "schema_version": "sceneexpert.frozen_decision_replay.v1",
+        "review_family": "new-family",
+        "memory_dir": "bank",
+        "random_draws": 2,
+        "random_seed": 5,
+        "match_tolerance_chars": 1,
+        "budget": {"max_total_records": 1},
+        "memory_sha256": {
+            name: _ref(tmp_path, tmp_path / "bank" / name)["sha256"]
+            for name in (
+                "manifest.json",
+                "events.jsonl",
+                "success_cases.jsonl",
+                "failure_cases.jsonl",
+                "skills.jsonl",
+            )
+        },
+        **{key: _save(tmp_path, f"{key}.json", value) for key, value in inputs.items()},
+    }
+    _save(tmp_path, "replay.json", frozen)
+    result = replay_decision(tmp_path, tmp_path / "replay.json")
+    [selected] = result["arms"]["coverage_exact"]["records"]
+    assert selected["covers"] == ["target"]
+    assert selected["certificates"][0]["source"] == source
+    assert selected["certificates"][0]["source_subject_id"] == "chair_1"
+    assert selected["certificates"][0]["source_execution_sha256"] == execution_identity(
+        episode
+    )
+    inputs["observation"]["objects"][0]["immutable"] = True
+    frozen["observation"] = _save(tmp_path, "observation.json", inputs["observation"])
+    _save(tmp_path, "replay.json", frozen)
+    assert (
+        replay_decision(tmp_path, tmp_path / "replay.json")["arms"]["coverage_exact"][
+            "objective"
+        ]
+        == 0
+    )
+    inputs["observation"]["objects"][0]["immutable"] = False
+    frozen["observation"] = _save(tmp_path, "observation.json", inputs["observation"])
+    _save(tmp_path, "replay.json", frozen)
+    original = audit.read_bytes()
+    trace_data = json.loads(original)
+    trace_data["agent_trace"]["tool_results"][0]["output"] = '{"success":false}'
+    write(audit, trace_data)
+    with pytest.raises(ValueError, match="recomputed execution original"):
+        replay_decision(tmp_path, tmp_path / "replay.json")
+    audit.write_bytes(original)
+    sources["sources"][0]["native_relation_reports"] = [
+        _save(
+            tmp_path,
+            report["path"],
+            {
+                "case_pack": {
+                    "stage": "furniture",
+                    "original_task_instruction": PROMPT,
+                },
+                "results": [_check() | {"label": "fail"}],
+            },
+        )
+    ]
+    frozen["source_authorization"] = _save(
+        tmp_path, "source_authorization.json", sources
+    )
+    _save(tmp_path, "replay.json", frozen)
+    with pytest.raises(ValueError, match="recomputed execution original"):
+        replay_decision(tmp_path, tmp_path / "replay.json")
+
+
+def test_source_scan_counts_the_native_capture_container_and_exact_canonical_check():
+    activity = {
+        "stages": {
+            "furniture": {
+                "placement_episodes": {
+                    "episodes": [{"episode_id": "positive"}],
+                    "warnings": [],
+                }
+            },
+            "floor_plan": {
+                "placement_episodes": {"disabled": True, "episodes": [], "warnings": []}
+            },
+            "manipuland": {"placement_episodes": {"episodes": [], "warnings": []}},
+        }
+    }
+    rows = {row["stage"]: row for row in capture_inventory(activity)}
+    assert rows["furniture"]["episodes"] == 1
+    assert rows["floor_plan"]["status"] == "disabled"
+    assert rows["manipuland"]["status"] == "empty"
+    assert rows["ceiling_mounted"]["episodes"] is None
+    report = report_relations(
+        {
+            "case_pack": {
+                "stage": "furniture",
+                "intent_contract": {"constraints": [RELATION]},
+            },
+            "results": [
+                _check(),
+                _check() | {"check_id": "intent_execution__aggregate"},
+            ],
+        }
+    )
+    assert report["core_pass_checks_with_endpoints"] == 1
+    assert [pair["anchor_id"] for pair in report["selected_passing_pairs"]] == [
+        "table_1"
+    ]
