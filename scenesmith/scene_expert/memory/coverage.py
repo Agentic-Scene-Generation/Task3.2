@@ -343,6 +343,7 @@ def coverage_certificates(
     *,
     previous: bool = False,
     layout_only: bool = False,
+    layouts: set[tuple[str, str]] | None = None,
 ) -> list[CoverageCertificate]:
     """Bind a source mutation, selected native check and compatible current pair."""
     if isinstance(record, FailureCase) or not obligations:
@@ -373,6 +374,11 @@ def coverage_certificates(
             if subject == target:
                 continue
             for row in local_passes(episode, historical=previous):
+                if (
+                    layouts is not None
+                    and (episode.episode_id, state_hash(row)) not in layouts
+                ):
+                    continue
                 constraint = row["constraint"]
                 relation = constraint["relation"]
                 if (

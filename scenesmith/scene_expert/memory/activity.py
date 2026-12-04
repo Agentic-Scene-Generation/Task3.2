@@ -192,7 +192,7 @@ class MemoryActivityLogger:
             stage_entry.pop("placement_native_report_error", None)
             stage_entry.pop("placement_checkpoint", None)
             native_ref = None
-            native_passes = None
+            native_passes = set() if stage == "furniture" else None
             if (
                 capture_placement
                 and stage == "furniture"
@@ -206,6 +206,7 @@ class MemoryActivityLogger:
                     native_ref = self._save_placement_report(
                         current_scene_state, native_placement_report
                     )
+                    native_passes = passing_native_checks(native_placement_report)
                     checkpoint = seal_checkpoint(
                         self._output_dir.parent,
                         stage_entry,
@@ -213,7 +214,6 @@ class MemoryActivityLogger:
                         self._payload["run_id"],
                     )
                     stage_entry["placement_checkpoint"] = checkpoint
-                    native_passes = passing_native_checks(native_placement_report)
                 except (
                     OSError,
                     ValueError,
@@ -231,6 +231,7 @@ class MemoryActivityLogger:
                     stage,
                     stage_entry,
                     native_passes=native_passes,
+                    allow_execution=bool(stage_entry.get("placement_checkpoint")),
                 )
                 if capture_placement
                 else {"episodes": [], "warnings": [], "disabled": True}

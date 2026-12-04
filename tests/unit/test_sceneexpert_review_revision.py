@@ -584,9 +584,10 @@ def test_replay_reconstructs_five_policies_and_symmetry_from_bound_inputs(tmp_pa
         == first["arms"]["coverage_greedy"]["objective"]
         == 0
     )
+    # The legacy writer payload has no independently verified native layout.
     assert first["arms"]["coverage_exact"]["layout_selection"] == {
-        "selected": [["success", "memo"]],
-        "objective": 1,
+        "selected": [],
+        "objective": 0,
     }
     assert len(first["arms"]["matched_random"]["draws"]) == 4
 
@@ -1880,6 +1881,17 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
     )
     rows = []
     empty = _ref(tmp_path, _save_json(tmp_path / "observation.json", {}))
+    _save_json(
+        plan,
+        {
+            **json.loads(plan.read_bytes()),
+            "source_authorization": empty,
+            "memory_sha256": {},
+        },
+    )
+    monkeypatch.setattr(
+        decision_batch, "certified_plan_bytes", lambda *args: b'{"records":{}}'
+    )
     for case in cases:
         identifier = case["id"]
         checkpoint = _ref(
@@ -1960,6 +1972,20 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
         len(report["cases"]) == 4
         and not report["comparisons"]["C>B"]["opportunity_gate_met"]
     )
+    for field in ("source_authorization", "source_roster", "memory_sha256"):
+        originals = [row["replay"] for row in rows]
+        for index, row in enumerate(rows):
+            control = json.loads((tmp_path / originals[index]["path"]).read_bytes())
+            control[field] = {"path": "other", "sha256": "b" * 64}
+            row["replay"] = _ref(
+                tmp_path, _save_json(tmp_path / f"altered-{index}.json", control)
+            )
+        with pytest.raises(ValueError, match=field):
+            decision_batch.replay_development_batch(
+                tmp_path, _save_json(manifest, batch)
+            )
+        for row, original in zip(rows, originals, strict=True):
+            row["replay"] = original
     rows[1]["decision_original"] = rows[0]["decision_original"]
     with pytest.raises(ValueError, match="conflicts with assigned target"):
         decision_batch.replay_development_batch(tmp_path, _save_json(manifest, batch))
@@ -2319,3 +2345,339 @@ def test_launch_refuses_missing_and_changed_eligibility(frozen_pair, tmp_path, k
     original.write_bytes(original.read_bytes() + b"\n")
     assert policy_pair.main(args) == 2
     assert not (tmp_path / "outputs").exists()
+
+
+@pytest.mark.parametrize(
+    "native,action,old,status,strict",
+    [
+        ("table_2", "translate", False, "verified_pass", 1),
+        ("table_2", "missing", False, "verified_pass", 0),
+        ("table_1", "translate", False, "unverified", 0),
+        ("table_1", "translate", True, "unverified", 0),
+    ],
+)
+def test_planner_uses_native_layout_independently_of_execution(
+    frozen_pair, tmp_path, monkeypatch, native, action, old, status, strict
+):
+    from shutil import copyfile
+    from scenesmith.scene_expert.memory import placement
+    from scenesmith.scene_expert.global_planner import _format_memory_for_prompt
+    from tests.unit.test_placement_execution_evidence import _prepare_execution_replay
+
+    # Recreate an immutable v7 bank that retained the conflicting derived pass.
+    with monkeypatch.context() as writer:
+        if old:
+            writer.setattr(placement, "unverified_check", lambda row: row)
+        ctl, _, _, _, episode, _, inputs, _ = _prepare_execution_replay(
+            tmp_path, action, report_anchor=native, activity_anchor="table_2"
+        )
+    assert episode.native_checks[0]["status"] == ("verified_pass" if old else status)
+    plan = json.loads(frozen_pair[0].read_bytes())
+    plan.update(
+        {k: ctl[k] for k in ("memory_sha256", "source_authorization", "source_roster")}
+    )
+    bank = tmp_path / plan["memory_dir"]
+    for name in BANK_FILES:
+        copyfile(tmp_path / ctl["memory_dir"] / name, bank / name)
+    approved = json.loads(policy_pair._read_plan(plan, tmp_path)["bank_admission"])[
+        "records"
+    ]
+    task = SceneTaskSpec.model_validate(inputs["task_spec"])
+    context = StageRelationContext.model_validate(inputs["relation_context"])
+    for mode in ("priority", "coverage_greedy", "coverage_exact"):
+        retriever = BudgetedMemoryRetriever(
+            _Delegate(MemoryPack.model_validate(inputs["recall"])),
+            store=FastMemoryStore(str(bank), read_only=True),
+            policy=MemoryInjectionPolicy(mode=mode, **ctl["budget"]),
+            admitted_records=approved,
+        )
+        pack = retriever.retrieve(task, "furniture", context, inputs["observation"])
+        if mode != "priority":
+            audit = pack.selection_policy["coverage"]
+            assert audit["objective"] == strict
+            assert bool(audit["pool"][0]["layout_covers"]) == (
+                status == "verified_pass"
+            )
+        if mode == "priority" or strict:
+            assert len(pack.selections) == 1
+        for payload in (
+            json.loads(_format_memory_for_prompt(pack)) if pack.selections else []
+        ):
+            output = payload["placement_experience"]["episodes"][0]
+            assert output["native_checks"][0]["status"] == status
+            assert output["measurements"] == episode.measurements
+            assert ("near:verified_pass" in payload["advice"]) == (
+                status == "verified_pass"
+            )
+            if status == "unverified":
+                assert output["native_checks"][0]["check"] == {}
+    assert {name: _ref(tmp_path, bank / name)["sha256"] for name in BANK_FILES} == ctl[
+        "memory_sha256"
+    ]
+
+
+def test_inspection_requires_actual_arm_bank_even_with_agreeing_launch_metadata(
+    run_policy_pair, frozen_pair, tmp_path, capsys
+):
+    args = run_policy_pair()
+    review = _blind_review(tmp_path, frozen_pair[0], {"greedy": False, "exact": True})
+    args += ["--blinded-review", str(review)]
+    output = tmp_path / "outputs/critic_probe/synthetic_exact"
+    receipt = output / "bank_admission.json"
+    original = receipt.read_bytes()
+    capsys.readouterr()
+    assert policy_pair.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["reviewed_primary"]["rescues"] == 1
+    receipt.rename(output / "held.json")
+    assert policy_pair.main(args) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert not report["outcome_comparison_ready"]
+    assert report["bank_admission"]["gaps"] == {"exact": "bank_admission_missing"}
+    primary = report["reviewed_primary"]
+    assert primary["unknown_pairs"] == 1 and not primary["inference_ready"]
+    assert primary["case_outcomes"]["370"]["exact"]["native_complete"] is True
+    forged = json.loads(original)
+    forged["records"]["success"] = {"another": {"layouts": [], "executions": []}}
+    receipt.write_text(json.dumps(forged), encoding="utf8")
+    assert policy_pair.main(args) == 2
+    assert "differs from launch" in capsys.readouterr().err
+    meta = [output / n for n in ("policy_run_receipt.json", "policy_exit.json")]
+    saved = [path.read_bytes() for path in meta]
+    for path in meta:
+        _save_json(
+            path,
+            {
+                **json.loads(path.read_bytes()),
+                "bank_admission_sha256": _ref(tmp_path, receipt)["sha256"],
+            },
+        )
+    assert policy_pair.main(args) == 2
+    assert "recomputed TRAIN" in capsys.readouterr().err
+    for path, data in zip(meta, saved, strict=True):
+        path.write_bytes(data)
+    receipt.write_bytes(original)
+    assert policy_pair.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["reviewed_primary"]["inference_ready"]
+
+
+def test_mixed_archived_episodes_are_filtered_per_check_in_all_planner_arms(
+    frozen_pair, tmp_path, monkeypatch
+):
+    from copy import deepcopy
+    from scenesmith.scene_expert.global_planner import _format_memory_for_prompt
+    from scenesmith.scene_expert.memory import placement
+    from scenesmith.scene_expert.memory.contracts import record_content_hash
+    from scenesmith.scene_expert.memory.native_placement import passing_native_checks
+    from scenesmith.scene_expert.memory.state import state_hash
+    from tests.unit.test_placement_execution_evidence import (
+        _prepare_execution_replay,
+        _select_anchor,
+    )
+
+    ctl, auth, source, entry, good, _, inputs, ref = _prepare_execution_replay(tmp_path)
+    historic = deepcopy(entry)
+    derived = historic["verify_report"]["hard_check_report"]["constraint_evidence"][0]
+    _select_anchor(derived["observations"], "table_2")
+    with monkeypatch.context() as writer:
+        writer.setattr(placement, "unverified_check", lambda row: row)
+        raw = placement.collect_placement_episodes(
+            tmp_path / "scene_000",
+            "furniture",
+            historic,
+            native_passes=passing_native_checks(
+                json.loads((tmp_path / ref["path"]).read_bytes())
+            ),
+        )
+    bad = next(item for item in raw["episodes"] if item["native_checks"])
+    assert (
+        bad["anchor"]["object_id"] == "table_2" and bad.get("source_execution") is None
+    )
+    assert bad["native_checks"][0]["status"] == "verified_pass"
+    activity_ref = auth["sources"][0]["memory_activity"]
+    activity_path = tmp_path / activity_ref["path"]
+    activity = json.loads(activity_path.read_bytes())
+    activity["stages"]["furniture"]["placement_episodes"]["episodes"].append(bad)
+    auth["sources"][0]["memory_activity"] = _ref(
+        tmp_path, _save_json(activity_path, activity)
+    )
+
+    bank_path = tmp_path / ctl["memory_dir"]
+    (record,) = FastMemoryStore(str(bank_path), read_only=True).success_cases
+    experience = record.placement_experience
+    experience.episodes.append(PlacementEpisode.model_validate(bad))
+    step = experience.method_steps[0]
+    step.episode_ids.append(bad["episode_id"])
+    step.relation_bindings.append(
+        step.relation_bindings[0].model_copy(
+            update={
+                "episode_id": bad["episode_id"],
+                "anchor_id": "table_2",
+            }
+        )
+    )
+    (bank_path / "success_cases.jsonl").write_bytes(
+        (record.model_dump_json() + "\n").encode()
+    )
+    binding = auth["records"][0]
+    binding["content_hash"] = record_content_hash(record)
+    binding["witnesses"].append(
+        {
+            "episode_id": bad["episode_id"],
+            "native_check_sha256": state_hash(bad["native_checks"][0]),
+            "source": source,
+        }
+    )
+
+    plan = json.loads(frozen_pair[0].read_bytes())
+    bank = tmp_path / plan["memory_dir"]
+    for name in BANK_FILES:
+        (bank / name).write_bytes((bank_path / name).read_bytes())
+    plan.update(
+        source_roster=ctl["source_roster"],
+        source_authorization=_ref(
+            tmp_path, _save_json(tmp_path / "mixed_auth.json", auth)
+        ),
+        memory_sha256={
+            name: _ref(tmp_path, bank / name)["sha256"] for name in BANK_FILES
+        },
+    )
+    admitted = json.loads(policy_pair._read_plan(plan, tmp_path)["bank_admission"])[
+        "records"
+    ]
+    for mode in ("priority", "coverage_greedy", "coverage_exact"):
+        retriever = BudgetedMemoryRetriever(
+            _Delegate(MemoryPack.model_validate(inputs["recall"])),
+            store=FastMemoryStore(str(bank), read_only=True),
+            policy=MemoryInjectionPolicy(mode=mode, **ctl["budget"]),
+            admitted_records=admitted,
+        )
+        pack = retriever.retrieve(
+            SceneTaskSpec.model_validate(inputs["task_spec"]),
+            "furniture",
+            StageRelationContext.model_validate(inputs["relation_context"]),
+            inputs["observation"],
+        )
+        (payload,) = json.loads(_format_memory_for_prompt(pack))
+        assert payload["content_hash"] == binding["content_hash"]
+        assert payload["advice"].count("near:verified_pass") == 1
+        first, second = payload["placement_experience"]["episodes"]
+        assert (first["episode_id"], first["native_checks"][0]["status"]) == (
+            good.episode_id,
+            "verified_pass",
+        )
+        assert (second["episode_id"], second["native_checks"][0]["status"]) == (
+            bad["episode_id"],
+            "unverified",
+        )
+        assert second["measurements"] == bad["measurements"]
+        if mode != "priority":
+            assert pack.selection_policy["coverage"]["objective"] == 1
+
+
+def test_inspect_batch_keeps_missing_arm_admission_in_four_family_denominator(
+    frozen_pair, run_policy_pair, tmp_path, capsys
+):
+    plan_path, _ = frozen_pair
+    plan = json.loads(plan_path.read_bytes())
+    cohort_path = tmp_path / plan["cohort_manifest"]["path"]
+    cohort = json.loads(cohort_path.read_bytes())
+    registry = tmp_path / plan["registry_csv"]["path"]
+    annotation = tmp_path / plan["original_csv"]["path"]
+    with annotation.open(encoding="utf8", newline="") as stream:
+        rows = {row["ID"]: row for row in csv.DictReader(stream)}
+    with registry.open("a", encoding="utf8", newline="") as stream:
+        writer = csv.DictWriter(stream, [*rows["370"], "SceneScope"])
+        for identifier in ("406", "424", "442"):
+            row = rows[identifier]
+            writer.writerow(dict(row, SceneScope="single_room"))
+            digest = hashlib.sha256(
+                json.dumps(
+                    row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+            cohort["cases"].append(
+                {
+                    **cohort["cases"][0],
+                    "id": identifier,
+                    "family": f"family-{identifier}",
+                    "raw_row_sha256": digest,
+                }
+            )
+    plan.update(
+        registry_csv=_ref(tmp_path, registry),
+        cohort_manifest=_ref(tmp_path, _save_json(cohort_path, cohort)),
+    )
+    _save_json(plan_path, plan)
+    run_policy_pair()
+    review = _blind_review(tmp_path, plan_path, {"greedy": False, "exact": True})
+    assignments = []
+    for member in cohort["cases"]:
+        key = member["id"]
+        completed = key == "370"
+        member_plan = (
+            plan_path
+            if completed
+            else _save_json(
+                tmp_path / f"{key}.json",
+                {
+                    **plan,
+                    "pair_id": f"waiting-{key}",
+                    "cases": [
+                        {k: member[k] for k in ("id", "family", "raw_row_sha256")}
+                    ],
+                },
+            )
+        )
+        allocations = (
+            {
+                arm: {
+                    k: json.loads((tmp_path / f"allocation_{arm}.json").read_bytes())[k]
+                    for k in ("job_uid", "worker_uid")
+                }
+                for arm in plan["arm_order"]
+            }
+            if completed
+            else {}
+        )
+        assignments.append(
+            {
+                "family": member["family"],
+                "plan": _ref(tmp_path, member_plan),
+                "blinded_review": _ref(tmp_path, review) if completed else None,
+                "allocations": allocations,
+            }
+        )
+    batch = _save_json(
+        tmp_path / "batch.json",
+        {
+            "schema_version": "sceneexpert.policy_pair_batch.v1",
+            "cohort_manifest": plan["cohort_manifest"],
+            "contrast": plan["contrast"],
+            "pairs": assignments,
+        },
+    )
+    args = ["--inspect-batch", str(batch)]
+    capsys.readouterr()
+    assert policy_pair.main(args) == 3
+    known = json.loads(capsys.readouterr().out)
+    assert (known["assigned_families"], known["rescues"], known["unknown_pairs"]) == (
+        4,
+        1,
+        3,
+    )
+    receipt = tmp_path / "outputs/critic_probe/synthetic_exact/bank_admission.json"
+    original = receipt.read_bytes()
+    receipt.rename(receipt.with_suffix(".held"))
+    assert policy_pair.main(args) == 3
+    missing = json.loads(capsys.readouterr().out)
+    assert (
+        missing["assigned_families"],
+        missing["rescues"],
+        missing["unknown_pairs"],
+    ) == (4, 0, 4)
+    receipt.write_bytes(original + b" ")
+    assert policy_pair.main(args) == 2
+    capsys.readouterr()
+    receipt.write_bytes(original)
+    assert policy_pair.main(args) == 3
+    assert json.loads(capsys.readouterr().out) == known

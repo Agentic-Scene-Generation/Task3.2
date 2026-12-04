@@ -217,8 +217,19 @@ class BudgetedMemoryRetriever:
                     reasons.append("empty_record_identity")
                 canonical = None
                 if record is not None:
+                    approved = (
+                        (self._admitted_records or {})
+                        .get(memory_type, {})
+                        .get(memory_id)
+                    )
+                    layouts = (
+                        {tuple(key) for key in (approved or {}).get("layouts", [])}
+                        if self._admitted_records is not None
+                        else None
+                    )
                     canonical = selection_from_record(
                         record,
+                        layouts=layouts,
                         rank=row.rank if row is not None else 1,
                         memory_dir=self._store.memory_dir,
                         bank_id=self._store.bank_id,
@@ -228,11 +239,7 @@ class BudgetedMemoryRetriever:
                             row.score_components if row is not None else {}
                         ),
                     )
-                    approved = None
                     if self._admitted_records is not None:
-                        approved = self._admitted_records.get(memory_type, {}).get(
-                            memory_id
-                        )
                         if (
                             not approved
                             or approved["content_hash"] != canonical.content_hash
@@ -302,7 +309,10 @@ class BudgetedMemoryRetriever:
                             {
                                 cert.obligation_id
                                 for cert in coverage_certificates(
-                                    record, obligations, layout_only=True
+                                    record,
+                                    obligations,
+                                    layout_only=True,
+                                    layouts=layouts,
                                 )
                             }
                         ),

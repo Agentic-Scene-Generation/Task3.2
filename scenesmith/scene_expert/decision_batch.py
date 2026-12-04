@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from scenesmith.scene_expert.bank_admission import certified_plan_bytes
 from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
@@ -30,6 +31,8 @@ def replay_development_batch(
     ):
         raise ValueError("batch replay requires a frozen official development cohort")
     _, assigned = _assigned_cases(plan, root)
+    receipt = certified_plan_bytes(root, plan, assigned)
+    approved = json.loads(receipt)["records"]
     assignments = {case["id"]: case for case in plan["cases"]}
     cohort_by_id = {case["id"]: case for case in cohort["cases"]}
     targets = batch["targets"]
@@ -72,13 +75,11 @@ def replay_development_batch(
         bound_file(root, checkpoint, "decision-time checkpoint")
         replay_file = bound_file(root, row["replay"], "frozen decision")
         frozen = json.loads(replay_file.read_bytes())
-        if (
-            not plan.get("source_roster")
-            or frozen.get("source_roster") != plan["source_roster"]
-        ):
-            raise ValueError(
-                "decision source roster differs from the frozen cohort plan"
-            )
+        for field in ("source_roster", "source_authorization", "memory_sha256"):
+            if frozen.get(field) != plan[field]:
+                raise ValueError(
+                    f"{case_id}: {field} differs from the frozen cohort plan"
+                )
         target = {
             "namespace": "sceneeval500",
             "split": "development",
@@ -150,7 +151,9 @@ def replay_development_batch(
                 "development families must share one frozen bank and policy budget"
             )
         bank = fixed_controls
-        result = replay_decision(root, replay_file, target=target)
+        result = replay_decision(
+            root, replay_file, target=target, certified_records=approved
+        )
         if result["manifest_sha256"] != row["replay"]["sha256"]:
             raise ValueError(f"{case_id}: replay manifest changed during verification")
         assessed = review_rows.get(case_id)
@@ -178,7 +181,12 @@ def replay_development_batch(
             and invalid == 0
             and wins >= 2,
         }
-    return {"batch_sha256": digest, "cases": rows, "comparisons": comparisons}
+    return {
+        "batch_sha256": digest,
+        "bank_admission_sha256": hashlib.sha256(receipt).hexdigest(),
+        "cases": rows,
+        "comparisons": comparisons,
+    }
 
 
 def _opportunities(

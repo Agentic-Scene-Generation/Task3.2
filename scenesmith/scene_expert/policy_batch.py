@@ -95,6 +95,7 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
         pair = primary["case_outcomes"][member["id"]]
         row["outcomes"] = {arm: pair[arm]["passed"] for arm in (left, right)}
         row["native_evidence"] = pair
+        row["bank_admission"] = result.get("bank_admission")
         row["conflicts"] = primary["conflicts"]
         row["inference_ready"] = primary["inference_ready"]
         outcomes.append((row["outcomes"][left], row["outcomes"][right]))

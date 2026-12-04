@@ -8,7 +8,7 @@ import io
 import json
 from pathlib import Path
 
-from scenesmith.scene_expert.memory.evidence import native_check_identity
+from scenesmith.scene_expert.memory.evidence import evidence_hash, native_check_identity
 from scenesmith.scene_expert.memory.native_placement import passing_native_checks
 from scenesmith.scene_expert.memory.placement_checkpoint import verify_checkpoint
 from scenesmith.scene_expert.memory.placement import collect_placement_episodes
@@ -58,15 +58,15 @@ def _activity_entries(activity: dict) -> list[tuple[str, dict]]:
     ]
 
 
-def _executed_witnesses(
+def _native_witnesses(
     root: Path,
     row: dict,
     evidence: dict,
     activity: dict | None,
-) -> set[tuple[str, str, str]]:
-    """Rebuild execution from the scoped source audit and independent report."""
+) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+    """Verify layout from the native report and execution from the checkpoint audit."""
     if activity is None or not row.get("native_relation_reports"):
-        return set()
+        return set(), set()
     scene = inside(root, row["memory_activity"]["path"]).parent.parent
     activity_path = scene / "scene_expert" / "memory_activity.json"
     if inside(
@@ -96,8 +96,8 @@ def _executed_witnesses(
     originals = {
         item.episode_id: item
         for item in episode_catalog(evidence)
-        if item.source_execution is not None
     }
+    layouts = set()
     verified = set()
     entries = _activity_entries(activity)
     latest_by_room = {
@@ -118,7 +118,26 @@ def _executed_witnesses(
             != (entry.get("post_scene_state") or {}).get("fingerprint")
         ):
             continue
-        if stage != "furniture":
+        expected_report = f"scene_expert/placement_evidence/furniture-{report_ref['state_fingerprint']}-{report_sha}.json"
+        if stage != "furniture" or report_ref["path"] != expected_report:
+            continue
+        matched = [
+            item
+            for item in episode_catalog(
+                {"placement_experience_catalog": {"episodes": episodes}}
+            )
+            if item == originals.get(item.episode_id)
+            and item.stage == stage
+            and item.state_fingerprint == report_ref["state_fingerprint"]
+        ]
+        for item in matched:
+            for check in local_passes(item):
+                identity = native_check_identity(
+                    item.subject["object_id"], item.anchor["object_id"], check["check"]
+                )
+                if identity in results and check["check"].get("constraint_hash") == evidence_hash(check["constraint"]):
+                    layouts.add((item.episode_id, state_hash(check)))
+        if not any(item.source_execution is not None for item in matched):
             continue
         verify_checkpoint(
             scene,
@@ -133,23 +152,15 @@ def _executed_witnesses(
                 continue
             execution = execution_identity(episode)
             for check in local_passes(episode):
-                stored = check["check"]
-                if (
-                    execution
-                    and native_check_identity(
-                        episode.subject["object_id"],
-                        episode.anchor["object_id"],
-                        stored,
-                    )
-                    in results
-                ):
-                    verified.add((episode.episode_id, state_hash(check), execution))
-    return verified
+                key = episode.episode_id, state_hash(check)
+                if execution and key in layouts:
+                    verified.add((*key, execution))
+    return layouts, verified
 
 
 def _source_witnesses(
     root: Path, row: dict
-) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str, str]]]:
     """Match the TRAIN annotation to the original writer payload at its run."""
     ref = row["annotation_csv"]
     data = _bound_bytes(inside(root, ref["path"]), ref["sha256"], "TRAIN annotation")
@@ -246,9 +257,12 @@ def _source_witnesses(
         {
             (episode.episode_id, state_hash(check))
             for episode in episode_catalog(evidence)
-            for check in local_passes(episode)
+            for check in (
+                local_passes(episode)
+                + [r for r in episode.native_checks if r.get("status") == "unverified" and r.get("check") == {}]
+            )
         },
-        _executed_witnesses(root, row, evidence, activity),
+        *_native_witnesses(root, row, evidence, activity),
     )
 
 
@@ -320,6 +334,7 @@ class TrainSources:
             )
         self.sources = {}
         self.witnesses = {}
+        self.layouts = {}
         self.executions = {}
         self.records = {}
         strict = target is not None or any(
@@ -386,8 +401,8 @@ class TrainSources:
                     raise ValueError(
                         "TRAIN case has conflicting raw rows or families within its namespace"
                     )
-                self.witnesses[pair], self.executions[pair] = _source_witnesses(
-                    root, row
+                self.witnesses[pair], self.layouts[pair], self.executions[pair] = (
+                    _source_witnesses(root, row)
                 )
         if self.modern:
             for row in authorization["records"]:
@@ -407,7 +422,12 @@ class TrainSources:
             pair = next(iter(tasks)), next(iter(runs))
             if pair not in self.sources or declared - {pair}:
                 raise ValueError(f"recall record has unapproved provenance: {key}")
-            return {"sources": [self.sources[pair]], "witnesses": {}, "executions": {}}
+            return {
+                "sources": [self.sources[pair]],
+                "witnesses": {},
+                "layouts": {},
+                "executions": {},
+            }
         binding = self.records.get(key) or {}
         refs = binding.get("sources") or []
         pairs = {(ref["task_id"], ref["run_id"]) for ref in refs}
@@ -424,6 +444,7 @@ class TrainSources:
         ):
             raise ValueError(f"recall record has unapproved provenance: {key}")
         witnesses = {}
+        layouts = {}
         executions = {}
         linked = set(declared)
         for row in binding.get("witnesses", []):
@@ -440,6 +461,8 @@ class TrainSources:
                     f"recall record witness lacks a joint TRAIN original: {key}"
                 )
             witnesses[identity] = source
+            if identity in self.layouts[pair]:
+                layouts[identity] = source
             if "source_execution_sha256" in row:
                 executed = (*identity, row["source_execution_sha256"])
                 if executed not in self.executions[pair]:
@@ -452,4 +475,9 @@ class TrainSources:
             raise ValueError(
                 f"recall record has unresolved aggregated provenance: {key}"
             )
-        return {"sources": refs, "witnesses": witnesses, "executions": executions}
+        return {
+            "sources": refs,
+            "witnesses": witnesses,
+            "layouts": layouts,
+            "executions": executions,
+        }

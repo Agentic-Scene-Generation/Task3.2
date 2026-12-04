@@ -62,8 +62,8 @@ def test_training_finalization_preserves_failures_and_verifies_package(
     if not bash:
         pytest.skip("Bash is required")
 
-    def shell_path(path):
-        value = path.resolve().as_posix()
+    def shell_path(path, *, interpreter=False):
+        value = (path.absolute() if interpreter else path.resolve()).as_posix()
         return f"/{value[0].lower()}{value[2:]}" if os.name == "nt" else value
 
     for name in ("scripts/package_sceneexpert_results.py", "scenesmith/scene_expert/review_package.py",
@@ -99,7 +99,7 @@ def test_training_finalization_preserves_failures_and_verifies_package(
         [bash, shell_path(ROOT / "tmp/acp/acp_qwen38_dpo_train.sh")],
         env={**os.environ,
              "PROJECT_ROOT": shell_path(tmp_path),
-             "TRAIN_PYTHON": shell_path(Path(sys.executable)),
+             "TRAIN_PYTHON": shell_path(Path(sys.executable), interpreter=True),
              "BASE_MODEL": shell_path(model), "RUN_ID": "pilot",
              "PACKAGE_PATH": shell_path(archive),
              "PREFLIGHT_EXIT": str(preflight_exit), "TRAIN_EXIT": str(training_exit),

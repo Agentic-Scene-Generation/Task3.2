@@ -11,7 +11,7 @@ import json
 
 from pathlib import Path
 
-from scenesmith.scene_expert.memory.placement import experience_text
+from scenesmith.scene_expert.memory.placement import experience_text, visible_checks
 from scenesmith.scene_expert.memory.placement_methods import methods_valid
 from scenesmith.scene_expert.memory.schemas import FailureCase, Skill, SuccessCase
 from scenesmith.scene_expert.schemas import RetrievedMemorySelection
@@ -52,6 +52,7 @@ def selection_from_record(
     bank_revision: int = 0,
     score: float | None = None,
     score_components: dict[str, float] | None = None,
+    layouts: set[tuple[str, str]] | None = None,
 ) -> RetrievedMemorySelection:
     """Render one identity-bound payload with conservative legacy evidence."""
     if isinstance(record, SuccessCase):
@@ -76,8 +77,16 @@ def selection_from_record(
         if not any(step.strip() for step in record.procedure):
             text = ""
     warnings = []
+    structured = {}
     if record.placement_experience is not None:
-        text, layout = experience_text(record.placement_experience), ""
+        experience = record.placement_experience
+        text, layout = experience_text(experience, layouts), ""
+        structured = experience.model_dump(mode="json")
+        if layouts is not None:
+            for item, episode in zip(
+                structured["episodes"], experience.episodes, strict=True
+            ):
+                item["native_checks"] = visible_checks(episode, layouts)
         if (
             not record.placement_experience.method_steps
             and record.placement_experience.schema_version != "placement-experience.v2"
@@ -127,9 +136,5 @@ def selection_from_record(
             if isinstance(record, Skill)
             else {}
         ),
-        placement_experience=(
-            record.placement_experience.model_dump(mode="json")
-            if record.placement_experience is not None
-            else {}
-        ),
+        placement_experience=structured,
     )

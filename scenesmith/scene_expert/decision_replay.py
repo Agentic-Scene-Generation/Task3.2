@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 from itertools import combinations
 from pathlib import Path
 
-from scenesmith.scene_expert.bank_admission import verify_bank_bytes
+from scenesmith.scene_expert.bank_admission import record_admission, verify_bank_bytes
 from scenesmith.scene_expert.memory.contracts import selection_from_record
 from scenesmith.scene_expert.memory.coverage import (
     CoverCandidate,
@@ -35,7 +35,13 @@ from scenesmith.scene_expert.schemas import (
 )
 
 
-def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -> dict:
+def replay_decision(
+    root: Path,
+    manifest: Path,
+    *,
+    target: dict | None = None,
+    certified_records: dict | None = None,
+) -> dict:
     """Reconstruct the decision matrix and evaluate five policies without requests."""
     data = manifest.read_bytes()
     control = json.loads(data)
@@ -109,10 +115,13 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             bank_revision=store.revision,
         )
         sources[key] = provenance.check_record(key, record, selected)
-        admitted.setdefault(key[0], {})[key[1]] = {
-            "content_hash": selected.content_hash,
-            "executions": sources[key]["executions"],
-        }
+        entry = record_admission(selected.content_hash, sources[key])
+        admitted.setdefault(key[0], {})[key[1]] = entry
+        if certified_records is not None:
+            if certified_records.get(key[0], {}).get(key[1]) != entry:
+                raise ValueError(
+                    f"offline record differs from certified online bank: {key}"
+                )
 
     obligations, omissions = decision_obligations(task, context, state)
     certificates = {}
@@ -129,7 +138,10 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         layout_coverage[key] = frozenset(
             cert.obligation_id
             for cert in coverage_certificates(
-                records[key], obligations, layout_only=True
+                records[key],
+                obligations,
+                layout_only=True,
+                layouts=set(source["layouts"]),
             )
         )
         for cert in coverage_certificates(records[key], obligations):
@@ -228,6 +240,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             return [
                 selection_from_record(
                     records[item.key],
+                    layouts=set(sources[item.key]["layouts"]),
                     rank=item.rank,
                     memory_dir=bank,
                     bank_id=store.bank_id,

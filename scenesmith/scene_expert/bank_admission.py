@@ -35,6 +35,15 @@ def verify_bank_bytes(bank: Path, expected: dict) -> None:
                 raise ValueError(f"frozen bank file changed: {name}")
 
 
+def record_admission(content_hash: str, approval: dict) -> dict:
+    """Canonical JSON identity shared by the worker receipt and offline replay."""
+    return {
+        "content_hash": content_hash,
+        "layouts": [list(key) for key in sorted(approval["layouts"])],
+        "executions": [list(key) for key in sorted(approval["executions"])],
+    }
+
+
 def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
     """Resolve every active record and its approved executions against independent originals."""
     roster = bound_json(root, plan["source_roster"], "source roster")
@@ -76,12 +85,9 @@ def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
             bank_revision=store.revision,
         )
         approved = sources.check_record((kind, identifier), record, selected)
-        records.setdefault(kind, {})[identifier] = {
-            "content_hash": selected.content_hash,
-            "executions": sorted(approved["executions"]),
-        }
+        records.setdefault(kind, {})[identifier] = record_admission(selected.content_hash, approved)
     return {
-        "schema_version": "sceneexpert.online_bank_admission.v1",
+        "schema_version": "sceneexpert.online_bank_admission.v2",
         "pair_id": plan["pair_id"],
         "targets": targets,
         "source_roster": plan["source_roster"],
@@ -89,6 +95,17 @@ def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
         "memory_sha256": plan["memory_sha256"],
         "records": records,
     }
+
+
+def certified_plan_bytes(root: Path, plan: dict, assigned: dict) -> bytes:
+    """Reconstruct the online contract from its pinned files and all assigned targets."""
+    from scenesmith.scene_expert.replay_provenance import inside
+
+    bank = inside(root, plan["memory_dir"])
+    if bank.name != "ablation_4c":
+        raise ValueError("memory_dir must designate the exact ablation_4c bank")
+    verify_bank_bytes(bank, plan["memory_sha256"])
+    return admission_bytes(certify_bank(root, plan, bank, assigned))
 
 
 def admission_bytes(receipt: dict) -> bytes:
@@ -107,7 +124,7 @@ def load_admitted_records(
         raise ValueError("online bank admission receipt changed")
     receipt = json.loads(data)
     if (
-        receipt["schema_version"] != "sceneexpert.online_bank_admission.v1"
+        receipt["schema_version"] != "sceneexpert.online_bank_admission.v2"
         or receipt["pair_id"] != pair_id
         or hashlib.sha256(prompt.encode()).hexdigest()
         not in {target["prompt_sha256"] for target in receipt["targets"]}

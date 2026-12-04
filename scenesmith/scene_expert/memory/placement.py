@@ -221,6 +221,7 @@ def collect_placement_episodes(
     entry: dict,
     *,
     native_passes: set[tuple[str, str, str]] | None = None,
+    allow_execution: bool = True,
 ) -> dict:
     """Collect bounded layout evidence and exact source tool witnesses."""
     from scenesmith.scene_expert.memory.usage import related_mutations
@@ -236,7 +237,7 @@ def collect_placement_episodes(
         warnings.append("designer_tool_trace_unavailable; native_pair_evidence_only")
     before_by_payload = {}
     mutations = defaultdict(list)
-    capture_execution = bool(native_passes)
+    capture_execution = allow_execution and bool(native_passes)
     complete = (
         capture_execution
         and stage == "furniture"
@@ -367,7 +368,20 @@ def collect_placement_episodes(
                 before_measurements=previous,
                 actions=actions[:12],
                 source_execution=witness,
-                native_checks=checks,
+                native_checks=[
+                    (
+                        unverified_check(item)
+                        if stage == "furniture"
+                        and native_passes is not None
+                        and item.get("status") == "verified_pass"
+                        and native_check_identity(
+                            subject["object_id"], anchor["object_id"], item["check"]
+                        )
+                        not in native_passes
+                        else item
+                    )
+                    for item in checks
+                ],
                 stage_passed=(entry.get("verify_report") or {}).get("pass_stage"),
                 stage_scores=(entry.get("verify_report") or {}).get("visual_scores")
                 or (entry.get("verify_report") or {}).get("scores")
@@ -400,7 +414,30 @@ def collect_placement_episodes(
     }
 
 
-def experience_text(experience: PlacementExperience) -> str:
+def unverified_check(row: dict) -> dict:
+    """Keep the relation under discussion without forwarding an unsupported result."""
+    return {"constraint": row["constraint"], "status": "unverified", "check": {}}
+
+
+def visible_checks(
+    episode: PlacementEpisode, layouts: set[tuple[str, str]] | None
+) -> list[dict]:
+    """Project a certified view without changing the immutable episode identity."""
+    return [
+        (
+            unverified_check(row)
+            if layouts is not None
+            and row.get("status") == "verified_pass"
+            and (episode.episode_id, state_hash(row)) not in layouts
+            else row
+        )
+        for row in episode.native_checks
+    ]
+
+
+def experience_text(
+    experience: PlacementExperience, layouts: set[tuple[str, str]] | None = None
+) -> str:
     """Render transferable procedure and measured precedents, without source IDs."""
     from scenesmith.scene_expert.memory.placement_methods import methods_valid
 
@@ -449,7 +486,7 @@ def experience_text(experience: PlacementExperience) -> str:
                 str((row.get("constraint") or {}).get("relation", "unknown"))
                 + ":"
                 + row["status"]
-                for row in episode.native_checks
+                for row in visible_checks(episode, layouts)
                 if set(selected_pair(row.get("check") or {}) or ())
                 == {episode.subject["object_id"], episode.anchor["object_id"]}
             }

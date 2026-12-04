@@ -317,12 +317,12 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
     if memory.name != "ablation_4c":
         raise ValueError("memory_dir must designate the exact ablation_4c bank")
     from scenesmith.scene_expert.bank_admission import (
-        admission_bytes,
-        certify_bank,
+        certified_plan_bytes,
         verify_bank_bytes,
     )
 
-    verify_bank_bytes(memory, plan["memory_sha256"])
+    if plan["dataset_namespace"] != "sceneeval500":
+        verify_bank_bytes(memory, plan["memory_sha256"])
     base = None
     checkpoint_fingerprints = {}
     if start_mode == "checkpoint":
@@ -388,7 +388,7 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
         )
     admission = None
     if plan["dataset_namespace"] == "sceneeval500":
-        admission = admission_bytes(certify_bank(root, plan, memory, assigned))
+        admission = certified_plan_bytes(root, plan, assigned)
     return {
         "bank_admission": admission,
         "pair_id": plan["pair_id"],
@@ -808,6 +808,7 @@ def _reviewed_primary(
     assigned: dict[str, AssignedCase],
     native: dict[tuple[str, str], NativeCase],
     terminals: dict[str, dict],
+    source_gaps: dict[str, str],
 ) -> dict:
     review = _load(manifest) if manifest is not None else {"cases": []}
     version = review.get("schema_version")
@@ -967,6 +968,9 @@ def _reviewed_primary(
         ):
             values = checks.values()
             pairs[key] = False if False in values else True if all(values) else None
+    for arm in source_gaps:
+        for case_id in assigned:
+            pairs[case_id, arm] = None
     result = summarize_binary(
         [
             (pairs.get((case["id"], arms[0])), pairs.get((case["id"], arms[1])))
@@ -1007,6 +1011,44 @@ class InspectedPair:
     report: dict
 
 
+def _inspect_bank_receipt(
+    output: Path, launch: dict, plan: dict, expected: bytes | None
+) -> tuple[str, bool]:
+    """Tie the retained arm file to the launch and independently rebuilt plan."""
+    from scenesmith.scene_expert.bank_admission import admission_bytes
+
+    actual = (output / "bank_admission.json").read_bytes()
+    digest = hashlib.sha256(actual).hexdigest()
+    arm = launch["arm"]
+    if digest != launch.get("bank_admission_sha256"):
+        raise ValueError(f"{arm}: bank admission differs from launch receipt")
+    receipt = json.loads(actual)
+    if any(
+        receipt.get(k) != plan[k]
+        for k in ("pair_id", "source_roster", "source_authorization", "memory_sha256")
+    ):
+        raise ValueError(f"{arm}: bank admission differs from frozen plan")
+    historical = receipt.get("schema_version") == "sceneexpert.online_bank_admission.v1"
+    if (
+        not historical
+        and receipt.get("schema_version") != "sceneexpert.online_bank_admission.v2"
+    ):
+        raise ValueError(f"{arm}: unknown bank admission schema")
+    if expected is not None:
+        if historical:
+            previous = json.loads(expected)
+            previous["schema_version"] = receipt["schema_version"]
+            for records in previous["records"].values():
+                for record in records.values():
+                    del record["layouts"]
+            expected = admission_bytes(previous)
+        if actual != expected:
+            raise ValueError(
+                f"{arm}: bank admission differs from recomputed TRAIN evidence"
+            )
+    return digest, historical
+
+
 def inspect_policy_pair(
     root: Path, plan_path: Path, review: Path | None
 ) -> InspectedPair:
@@ -1025,8 +1067,27 @@ def inspect_policy_pair(
     native = {}
     route_errors = {}
     evidence_gaps = {}
+    source_gaps = {}
+    receipt_digests = {}
+    expected_bank = None
+    has_contract = "source_roster" in plan or "source_authorization" in plan
+    if has_contract:
+        from scenesmith.scene_expert.bank_admission import certified_plan_bytes
+
+        if not plan.get("source_roster") or not plan.get("source_authorization"):
+            raise ValueError("incomplete pair plan source contract")
+        try:
+            expected_bank = certified_plan_bytes(root, plan, assigned)
+        except FileNotFoundError:
+            source_gaps.update(dict.fromkeys((left, right), "source_original_missing"))
+    elif plan["dataset_namespace"] == "sceneeval500":
+        source_gaps.update(
+            dict.fromkeys((left, right), "historical_source_contract_unavailable")
+        )
     for arm in (left, right):
         output = _arm_output(root, plan["pair_id"], arm)
+        if has_contract and not (output / "bank_admission.json").is_file():
+            source_gaps[arm] = "bank_admission_missing"
         terminal_path = output / "policy_exit.json"
         if not terminal_path.is_file():
             evidence_gaps[arm] = "native_terminal_receipt_missing"
@@ -1051,6 +1112,13 @@ def inspect_policy_pair(
             raise ValueError(
                 f"{arm}: native launch model identities differ from the frozen runtime"
             )
+        if has_contract and (output / "bank_admission.json").is_file():
+            digest, historical = _inspect_bank_receipt(
+                output, launch, plan, expected_bank
+            )
+            receipt_digests[arm] = digest
+            if historical:
+                source_gaps[arm] = "historical_layout_witnesses_unavailable"
         launches[arm] = {key: launch[key] for key in ("job_uid", "worker_uid")}
         if arm in evidence_gaps:
             continue
@@ -1133,7 +1201,20 @@ def inspect_policy_pair(
         report["application_dispatch"] = {
             arm: run.get("application_dispatch", {}) for arm, run in runs.items()
         }
-    report["native_evidence_gaps"] = evidence_gaps
+    if len(set(receipt_digests.values())) > 1:
+        raise ValueError("paired arms have different bank admissions")
+    if source_gaps:
+        report["outcome_comparison_ready"] = False
+    report["bank_admission"] = {
+        "sha256_by_arm": receipt_digests,
+        "gaps": source_gaps,
+        "status": (
+            "incomplete"
+            if source_gaps
+            else "verified" if has_contract else "legacy_unverified"
+        ),
+    }
+    report["native_evidence_gaps"] = {**source_gaps, **evidence_gaps}
     report["native_launch_receipts"] = launches
     report["native_conflicts"] = [
         {
@@ -1158,7 +1239,15 @@ def inspect_policy_pair(
         for arm, terminal in terminals.items()
     }
     reviewed = _reviewed_primary(
-        root, review, plan_sha, plan, (left, right), assigned, native, terminals
+        root,
+        review,
+        plan_sha,
+        plan,
+        (left, right),
+        assigned,
+        native,
+        terminals,
+        source_gaps,
     )
     reviewed["inference_ready"] = (
         report["outcome_comparison_ready"]

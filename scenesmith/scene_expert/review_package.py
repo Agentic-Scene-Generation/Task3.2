@@ -77,6 +77,7 @@ SUMMARY_FILES = {
     "final_package_verification.json",
     "policy_exit.json",
     "policy_run_receipt.json",
+    "bank_admission.json",
     "scene_status.json",
 }
 
@@ -469,6 +470,18 @@ def package_results(
                             ),
                         }
                     )
+            if (
+                "policy_run_receipt.json" in files
+                and "bank_admission.json" not in files
+            ):
+                manifest["omitted"].append(
+                    {
+                        "path": (directory / "bank_admission.json")
+                        .relative_to(project_root)
+                        .as_posix(),
+                        "reason": "bank_admission_absent_at_source",
+                    }
+                )
             for name in sorted(files):
                 path = directory / name
                 relative = path.relative_to(project_root)
