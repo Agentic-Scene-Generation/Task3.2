@@ -613,3 +613,15 @@ def test_delivery_is_bound_to_the_planned_case(tmp_path, condition, required, st
         plan_path.write_text(json.dumps(plan))
         with pytest.raises(ValueError, match="differs from frozen plan"):
             verify_package(archive, plan=plan_path, project_root=tmp_path)
+
+
+def test_unbound_arm_cannot_claim_failed_or_complete_delivery(tmp_path):
+    root = tmp_path / "outputs/critic_probe/unbound"
+    _write(root, "scene_000/scene_status.json", b'{"status":"failed"}')
+    archive = tmp_path / "delivery.tar.gz"
+    packed = package_results(
+        project_root=tmp_path, run_id="unbound", collection_root=root, output=archive
+    )
+    verified = verify_package(archive, project_root=tmp_path)
+    assert packed["visual_delivery"] == verified["visual_delivery"]
+    assert verified["visual_delivery"]["state"] == "incomplete"

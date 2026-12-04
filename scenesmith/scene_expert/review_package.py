@@ -546,7 +546,6 @@ def package_results(
                 visual["state"] = "incomplete"
             if (
                 not assignment
-                and require_final_views
                 and roots[0].is_relative_to(project_root / "outputs/critic_probe")
             ):
                 visual["state"] = "incomplete"
@@ -692,7 +691,7 @@ def package_results(
                 f"{prefix}/_package/manifest.json",
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode(),
             )
-        verify_package(output)
+        checked = verify_package(output, plan=plan, project_root=project_root)
         with checksum_path.open("x", encoding="utf-8") as handle:
             handle.write(f"{_sha(output)}  {output.name}\n")
     except BaseException:
@@ -709,7 +708,7 @@ def package_results(
         "omitted_count": len(manifest["omitted"]),
         "warnings": manifest["warnings"],
         "finalization": manifest["finalization"],
-        "visual_delivery": manifest["visual_delivery"],
+        "visual_delivery": checked["visual_delivery"],
     }
 
 
@@ -814,7 +813,6 @@ def _verify_visual_delivery(
         incomplete |= any(row["state"] == "unassessed" for row in visual["scenes"])
     elif (
         manifest["schema_version"] == PACKAGE_SCHEMA
-        and visual["required"]
         and PurePosixPath(manifest["source_roots"][0]).is_relative_to(
             "outputs/critic_probe"
         )
