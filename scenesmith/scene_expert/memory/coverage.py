@@ -87,6 +87,10 @@ class CoverageCertificate:
     action: str
     source_execution_sha256: str | None
 
+    @property
+    def execution_key(self) -> tuple[str, str, str | None]:
+        return self.episode_id, self.native_check_sha256, self.source_execution_sha256
+
 
 @dataclass(frozen=True)
 class CoverCandidate:

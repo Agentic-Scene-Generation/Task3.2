@@ -3380,6 +3380,17 @@ def build_hook_runner(
         "dir",
         cfg_dict.get("paths", {}).get("memory_dir", "outputs/scene_expert_memory"),
     )
+    admitted_records = None
+    if evaluation_requested:
+        from scenesmith.scene_expert.bank_admission import load_admitted_records
+
+        receipt_path = os.environ.get("SCENEEXPERT_BANK_ADMISSION_PATH")
+        digest = os.environ.get("SCENEEXPERT_BANK_ADMISSION_SHA256")
+        if not receipt_path or not digest:
+            raise ValueError("Paired evaluation requires a certified frozen bank")
+        admitted_records = load_admitted_records(
+            Path(receipt_path), digest, Path(memory_dir), evaluation_pair_id, prompt
+        )
     exclude_source_task_id = ""
     ret_cfg = memory_cfg.get("retrieval", {}) or {}
     if _cfg_bool(ret_cfg.get("exclude_same_task"), True):
@@ -3463,6 +3474,7 @@ def build_hook_runner(
         retriever = BudgetedMemoryRetriever(
             retriever,
             store=memory_store,
+            admitted_records=admitted_records,
             policy=MemoryInjectionPolicy(
                 mode=selection_mode,
                 max_total_records=_cfg_int(injection_cfg.get("max_total_records"), 3),

@@ -15,6 +15,7 @@ from scenesmith.scene_expert.native_completion import (
     FINAL_VIEW_SCHEMA,
     inspect_final_views,
     png_stream_evidence,
+    safe_run_component,
 )
 
 MIB = 1024**2
@@ -382,12 +383,9 @@ def package_results(
     plan: Path | None = None,
 ) -> dict[str, Any]:
     """Copy selected result bytes without changing files or experiment verdicts."""
-    if not run_id or any(
-        c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
-        for c in run_id
-    ):
+    if not safe_run_component(run_id):
         raise ValueError(
-            "run_id must contain only letters, digits, underscores or hyphens"
+            "run_id must be a filename with letters, digits, dots, underscores or hyphens"
         )
     if max_file_bytes <= 0 or max_total_bytes <= 0:
         raise ValueError("package size limits must be positive")

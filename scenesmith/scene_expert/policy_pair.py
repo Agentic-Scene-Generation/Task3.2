@@ -33,7 +33,10 @@ from scenesmith.scene_expert.model_routing import (
     attach_routing_review,
     is_sha256,
 )
-from scenesmith.scene_expert.native_completion import inspect_final_views
+from scenesmith.scene_expert.native_completion import (
+    inspect_final_views,
+    safe_run_component,
+)
 from scenesmith.scene_expert.paired_inference import summarize_binary
 from scenesmith.scene_expert.paired_metrics import compare_run_metrics
 from scenesmith.scene_expert.routing_dispatch import (
@@ -45,14 +48,6 @@ SCHEMA = "sceneexpert.policy_pair.v1"
 H1_PROTOCOL = "sceneexpert.h1_sceneeval500.v1"
 SCENEEVAL_SOURCE = "scripts/assets/annotations.csv"
 SCENEEVAL_SHA256 = "1cee1fb5ee2e62b60a56de46fa2366f45d101d54668862c0a114f5200b838303"
-_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
-_MEMORY_FILES = (
-    "manifest.json",
-    "success_cases.jsonl",
-    "failure_cases.jsonl",
-    "skills.jsonl",
-    "events.jsonl",
-)
 _REQUIRED_SOURCES = (
     "main.py",
     "scripts/run_sceneexpert_policy_pair.sh",
@@ -79,8 +74,14 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/memory/adaptation.py",
     "scenesmith/scene_expert/memory/activity.py",
     "scenesmith/scene_expert/memory/coverage.py",
+    "scenesmith/scene_expert/memory/contracts.py",
+    "scenesmith/scene_expert/memory/store.py",
     "scenesmith/scene_expert/memory/evidence.py",
     "scenesmith/scene_expert/memory/placement.py",
+    "scenesmith/scene_expert/memory/native_placement.py",
+    "scenesmith/scene_expert/memory/placement_checkpoint.py",
+    "scenesmith/scene_expert/replay_provenance.py",
+    "scenesmith/scene_expert/bank_admission.py",
     "scenesmith/scene_expert/memory/placement_execution.py",
     "scenesmith/scene_expert/memory/placement_outcomes.py",
     "scenesmith/scene_expert/memory/selection_policy.py",
@@ -103,7 +104,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 
 def _safe_id(value: Any) -> bool:
-    return isinstance(value, str) and _SAFE_ID.fullmatch(value) is not None
+    return safe_run_component(value) and len(value) <= 96 and value[0].isalnum()
 
 
 def _path(root: Path, value: str) -> Path:
@@ -315,14 +316,13 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
     memory = _path(root, plan["memory_dir"])
     if memory.name != "ablation_4c":
         raise ValueError("memory_dir must designate the exact ablation_4c bank")
-    for name in _MEMORY_FILES:
-        _verified_file(
-            root,
-            {
-                "path": (memory / name).relative_to(root).as_posix(),
-                "sha256": plan["memory_sha256"][name],
-            },
-        )
+    from scenesmith.scene_expert.bank_admission import (
+        admission_bytes,
+        certify_bank,
+        verify_bank_bytes,
+    )
+
+    verify_bank_bytes(memory, plan["memory_sha256"])
     base = None
     checkpoint_fingerprints = {}
     if start_mode == "checkpoint":
@@ -386,7 +386,11 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
         raise ValueError(
             "plan does not bind the required launcher, control, and selector sources"
         )
+    admission = None
+    if plan["dataset_namespace"] == "sceneeval500":
+        admission = admission_bytes(certify_bank(root, plan, memory, assigned))
     return {
+        "bank_admission": admission,
         "pair_id": plan["pair_id"],
         "dimension": dimension,
         "arms": [left, right],
@@ -492,6 +496,11 @@ def _command(
         "SCENEEVAL_AFTER_RUN": "false",
         "DRY_RUN": "false",
     }
+    if frozen["bank_admission"] is not None:
+        env["SCENEEXPERT_BANK_ADMISSION_PATH"] = str(output / "bank_admission.json")
+        env["SCENEEXPERT_BANK_ADMISSION_SHA256"] = hashlib.sha256(
+            frozen["bank_admission"]
+        ).hexdigest()
     return cmd, env, output
 
 
@@ -1404,7 +1413,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("second arm must use a distinct job and worker UID")
         cmd, env, output = _command(root, frozen, args.arm, plan_sha)
         output.mkdir(parents=True, exist_ok=False)
+        Path(env["SCENEEXPERT_BANK_ADMISSION_PATH"]).write_bytes(
+            frozen["bank_admission"]
+        )
         receipt = {
+            "bank_admission_sha256": env["SCENEEXPERT_BANK_ADMISSION_SHA256"],
             "plan_sha256": plan_sha,
             "arm": args.arm,
             "allocation_receipt_sha256": _sha(args.allocation_receipt),

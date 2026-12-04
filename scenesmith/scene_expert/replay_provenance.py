@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 
+from scenesmith.scene_expert.memory.evidence import native_check_identity
 from scenesmith.scene_expert.memory.native_placement import passing_native_checks
 from scenesmith.scene_expert.memory.placement_checkpoint import verify_checkpoint
 from scenesmith.scene_expert.memory.placement import collect_placement_episodes
@@ -135,7 +136,12 @@ def _executed_witnesses(
                 stored = check["check"]
                 if (
                     execution
-                    and (stored["constraint_hash"], stored["result_hash"]) in results
+                    and native_check_identity(
+                        episode.subject["object_id"],
+                        episode.anchor["object_id"],
+                        stored,
+                    )
+                    in results
                 ):
                     verified.add((episode.episode_id, state_hash(check), execution))
     return verified
@@ -274,6 +280,20 @@ def _roster_tasks(root: Path, roster: dict) -> dict:
     return indexed
 
 
+def overlaps_target(row: dict, family: str, target: dict | None) -> bool:
+    """Check source-family, prompt, annotation, and namespaced case isolation."""
+    return (
+        row.get("family") == family
+        or target is not None
+        and (
+            row["raw_row_sha256"] == target["raw_row_sha256"]
+            or row["task_id"] == f"task_{target['prompt_sha256'][:16]}"
+            or (row["namespace"], str(row["case_id"]))
+            == (target.get("namespace"), str(target.get("case_id")))
+        )
+    )
+
+
 class TrainSources:
     """Resolve joint approvals and actual episode/check witnesses, including merges."""
 
@@ -316,17 +336,12 @@ class TrainSources:
         for row in authorization["sources"]:
             if (
                 row.get("split") != "train"
-                or row.get("family") == family
+                or overlaps_target(row, family, target)
                 or not all(
                     isinstance(row.get(key), str) and row[key].strip()
                     for key in ("family", "namespace", "task_id", "run_id")
                 )
                 or not is_sha256(row.get("raw_row_sha256"))
-                or target is not None
-                and (
-                    row["raw_row_sha256"] == target["raw_row_sha256"]
-                    or row["task_id"] == f"task_{target['prompt_sha256'][:16]}"
-                )
             ):
                 raise ValueError(
                     "frozen memory crosses the training or review family boundary"
@@ -345,8 +360,6 @@ class TrainSources:
                     or expected[:4] != key
                     or row["task_id"]
                     != ("task_" + hashlib.sha256(expected[4].encode()).hexdigest()[:16])
-                    or target is not None
-                    and case == (target.get("namespace"), str(target.get("case_id")))
                 ):
                     raise ValueError(
                         "source disagrees with the independent frozen TRAIN roster"

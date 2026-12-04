@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import zlib
 from collections.abc import Iterable
@@ -12,6 +13,15 @@ from typing import Any, BinaryIO
 
 FINAL_VIEW_NAMES = {"0_top": "00_top.png", "0_side": "01_side.png"}
 FINAL_VIEW_SCHEMA = "sceneexpert.final_view_manifest.v2"
+
+
+def safe_run_component(value: object) -> bool:
+    """Allow a single ASCII identifier in an assigned result path."""
+    return (
+        isinstance(value, str)
+        and value not in {".", ".."}
+        and re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None
+    )
 
 
 def artifact_sha256(path: Path) -> str:

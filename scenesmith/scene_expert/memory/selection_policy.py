@@ -80,6 +80,22 @@ def _relation_types(context: StageRelationContext | None) -> set[str]:
     return values
 
 
+def active_record_index(
+    store: FastMemoryStore,
+) -> dict[tuple[str, str], SuccessCase | FailureCase | Skill | None]:
+    """Index selectable records, marking ambiguous typed identities explicitly."""
+    output: dict[tuple[str, str], SuccessCase | FailureCase | Skill | None] = {}
+    for kind, field, records in (
+        ("success", "case_id", store.active_success_cases),
+        ("failure", "failure_id", store.active_failure_cases),
+        ("skill", "skill_name", store.active_skills),
+    ):
+        for record in records:
+            key = (kind, getattr(record, field))
+            output[key] = None if key in output else record
+    return output
+
+
 class BudgetedMemoryRetriever:
     """Wrap either retriever with one deterministic, inspectable admission gate."""
 
@@ -93,7 +109,9 @@ class BudgetedMemoryRetriever:
         *,
         store: FastMemoryStore,
         policy: MemoryInjectionPolicy,
+        admitted_records: dict | None = None,
     ) -> None:
+        self._admitted_records = admitted_records
         self._delegate = delegate
         self._store = store
         self.policy = policy
@@ -138,7 +156,7 @@ class BudgetedMemoryRetriever:
         stage: str,
         relation_context: StageRelationContext | None,
     ) -> MemoryPack:
-        records = self._record_index()
+        records = active_record_index(self._store)
         selections_by_id = {
             (row.memory_type, row.memory_id): row for row in pack.selections
         }
@@ -210,6 +228,18 @@ class BudgetedMemoryRetriever:
                             row.score_components if row is not None else {}
                         ),
                     )
+                    approved = None
+                    if self._admitted_records is not None:
+                        approved = self._admitted_records.get(memory_type, {}).get(
+                            memory_id
+                        )
+                        if (
+                            not approved
+                            or approved["content_hash"] != canonical.content_hash
+                        ):
+                            raise ValueError(
+                                f"record absent from certified frozen bank or changed: {memory_id}"
+                            )
                     reasons.extend(source_conflicts(canonical, relation_context))
                     if (
                         row is not None
@@ -251,6 +281,13 @@ class BudgetedMemoryRetriever:
                     key = (memory_type, memory_id)
                     candidates[key] = canonical
                     certificates = coverage_certificates(record, obligations)
+                    if self._admitted_records is not None:
+                        allowed = {tuple(key) for key in approved["executions"]}
+                        certificates = [
+                            cert
+                            for cert in certificates
+                            if cert.execution_key in allowed
+                        ]
                     coverage_rows[key] = {
                         "certificates": [asdict(cert) for cert in certificates],
                         "previous_covers": sorted(
@@ -509,20 +546,6 @@ class BudgetedMemoryRetriever:
                 "relation_mismatch" if record_relations else "object_mismatch"
             )
         return reasons
-
-    def _record_index(
-        self,
-    ) -> dict[tuple[str, str], SuccessCase | FailureCase | Skill | None]:
-        output: dict[tuple[str, str], SuccessCase | FailureCase | Skill | None] = {}
-        for kind, field, records in (
-            ("success", "case_id", self._store.active_success_cases),
-            ("failure", "failure_id", self._store.active_failure_cases),
-            ("skill", "skill_name", self._store.active_skills),
-        ):
-            for record in records:
-                key = (kind, getattr(record, field))
-                output[key] = None if key in output else record
-        return output
 
     @staticmethod
     def _decision(

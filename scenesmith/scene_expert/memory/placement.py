@@ -22,6 +22,7 @@ from scenesmith.scene_expert.evaluation_io import (
     read_rows,
 )
 from scenesmith.scene_expert.memory.evidence import (
+    native_check_identity,
     resolve_constraint_evidence,
     selected_pair,
 )
@@ -219,7 +220,7 @@ def collect_placement_episodes(
     stage: str,
     entry: dict,
     *,
-    native_passes: set[tuple[str, str]] | None = None,
+    native_passes: set[tuple[str, str, str]] | None = None,
 ) -> dict:
     """Collect bounded layout evidence and exact source tool witnesses."""
     from scenesmith.scene_expert.memory.usage import related_mutations
@@ -339,7 +340,10 @@ def collect_placement_episodes(
                 if complete
                 and positive_checks
                 and all(
-                    (check["constraint_hash"], check["result_hash"]) in native_passes
+                    native_check_identity(
+                        subject["object_id"], anchor["object_id"], check
+                    )
+                    in native_passes
                     for check in positive_checks
                 )
                 else None

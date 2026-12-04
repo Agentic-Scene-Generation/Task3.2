@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from itertools import combinations
 from pathlib import Path
 
+from scenesmith.scene_expert.bank_admission import verify_bank_bytes
 from scenesmith.scene_expert.memory.contracts import selection_from_record
 from scenesmith.scene_expert.memory.coverage import (
     CoverCandidate,
@@ -21,11 +22,11 @@ from scenesmith.scene_expert.memory.coverage import (
 )
 from scenesmith.scene_expert.memory.selection_policy import (
     BudgetedMemoryRetriever,
+    active_record_index,
     MemoryInjectionPolicy,
 )
 from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.memory.store import FastMemoryStore
-from scenesmith.scene_expert.native_completion import artifact_sha256
 from scenesmith.scene_expert.replay_provenance import TrainSources, bound_json, inside
 from scenesmith.scene_expert.schemas import (
     MemoryPack,
@@ -54,20 +55,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         return bound_json(root, control[key], key)
 
     bank = inside(root, control["memory_dir"])
-    names = {
-        "manifest.json",
-        "events.jsonl",
-        "success_cases.jsonl",
-        "failure_cases.jsonl",
-        "skills.jsonl",
-    }
-    expected = control["memory_sha256"]
-    if expected.keys() != names or any(
-        not (bank / name).resolve().is_relative_to(bank)
-        or artifact_sha256(bank / name) != expected[name]
-        for name in names
-    ):
-        raise ValueError("decision replay requires the intact frozen memory bank")
+    verify_bank_bytes(bank, control["memory_sha256"])
     store = FastMemoryStore(str(bank), read_only=True)
     task = SceneTaskSpec.model_validate(load_input("task_spec"))
     context = StageRelationContext.model_validate(load_input("relation_context"))
@@ -87,10 +75,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         raise ValueError(
             "decision replay requires a fixed budget and typed random controls"
         )
-    exact = BudgetedMemoryRetriever(
-        None, store=store, policy=MemoryInjectionPolicy(**budget, mode="coverage_exact")
-    )
-    records = exact._record_index()
+    records = active_record_index(store)
     authorization = load_input("source_authorization")
     family = control["review_family"]
     if target is not None and (family != target["family"] or stage != target["stage"]):
@@ -111,6 +96,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
         for identifier in ids
     }
     sources = {}
+    admitted = {}
     for key in sorted(recall_keys):
         record = records.get(key)
         if record is None:
@@ -123,6 +109,10 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             bank_revision=store.revision,
         )
         sources[key] = provenance.check_record(key, record, selected)
+        admitted.setdefault(key[0], {})[key[1]] = {
+            "content_hash": selected.content_hash,
+            "executions": sources[key]["executions"],
+        }
 
     obligations, omissions = decision_obligations(task, context, state)
     certificates = {}
@@ -143,17 +133,9 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             )
         )
         for cert in coverage_certificates(records[key], obligations):
-            witness = source["executions"].get(
-                (
-                    cert.episode_id,
-                    cert.native_check_sha256,
-                    cert.source_execution_sha256,
-                )
-            )
+            witness = source["executions"].get(cert.execution_key)
             if witness is None:
-                raise ValueError(
-                    f"coverage certificate lacks an approved TRAIN execution witness: {key}"
-                )
+                continue
             certificates[key].append({**asdict(cert), "source": witness})
 
     def summarize(rows) -> dict:
@@ -200,12 +182,11 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
 
     outputs = {}
     for mode in ("priority", "coverage_greedy", "coverage_exact"):
-        selector = (
-            exact
-            if mode == "coverage_exact"
-            else BudgetedMemoryRetriever(
-                None, store=store, policy=MemoryInjectionPolicy(**budget, mode=mode)
-            )
+        selector = BudgetedMemoryRetriever(
+            None,
+            store=store,
+            policy=MemoryInjectionPolicy(**budget, mode=mode),
+            admitted_records=admitted,
         )
         outputs[mode] = selector.select_recalled(pack, task, stage, context, state)
     audit = outputs["coverage_exact"].selection_policy["coverage"]
@@ -228,7 +209,7 @@ def replay_decision(root: Path, manifest: Path, *, target: dict | None = None) -
             )
             for row in audit["pool"]
         ]
-        policy = exact.policy
+        policy = MemoryInjectionPolicy(**budget, mode="coverage_exact")
         limits = {
             "success": policy.max_success_cases,
             "failure": policy.max_failure_cases,

@@ -26,6 +26,14 @@ def evidence_hash(value: Any) -> str:
     ).hexdigest()
 
 
+def native_check_identity(
+    subject_id: str, anchor_id: str, check: dict
+) -> tuple[str, str, str]:
+    """Identify the native directed judgement, excluding only the local storage path."""
+    native = {key: value for key, value in check.items() if key != "scene_state_path"}
+    return subject_id, anchor_id, evidence_hash(native)
+
+
 def constraint_observation(result: dict, constraint: dict, stage: str) -> dict:
     """Preserve a native result as an auditable observation, not a new score."""
     diagnostics = result.get("diagnostics")

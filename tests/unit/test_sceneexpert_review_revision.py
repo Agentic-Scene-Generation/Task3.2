@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from scenesmith.scene_expert import policy_pair
+from scenesmith.scene_expert.bank_admission import BANK_FILES
 from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.experiment_identity import stable_control_signature
 from scenesmith.scene_expert.memory.coverage import (
@@ -775,16 +776,34 @@ def frozen_pair(tmp_path, monkeypatch):
         "memory_dir": "data/ablation_4c",
         "runtime_receipt": runtime,
         "source_files": files,
-        "memory_sha256": {
-            name: create("data/ablation_4c/" + name, "{}\n")["sha256"]
-            for name in (
-                "manifest.json",
-                "success_cases.jsonl",
-                "failure_cases.jsonl",
-                "skills.jsonl",
-                "events.jsonl",
-            )
-        },
+        "source_roster": create(
+            "roster.json",
+            json.dumps(
+                {
+                    "task_source": {
+                        "namespace": "fixture-train",
+                        "original_csv": source,
+                    },
+                    "tasks": [],
+                }
+            ),
+        ),
+        "source_authorization": create(
+            "auth.json",
+            json.dumps(
+                {
+                    "schema_version": "sceneexpert.replay_train_sources.v2",
+                    "reviewer": "fixture-pi",
+                    "sources": [],
+                    "records": [],
+                }
+            ),
+        ),
+    }
+    bank = tmp_path / plan["memory_dir"]
+    FastMemoryStore(str(bank))
+    plan["memory_sha256"] = {
+        name: _ref(tmp_path, bank / name)["sha256"] for name in BANK_FILES
     }
     plan_ref = create("plan.json", json.dumps(plan))
     return tmp_path / plan_ref["path"], plan_ref["sha256"]
@@ -2105,3 +2124,198 @@ def test_count_conflict_abstains_before_using_execution_summary():
         ],
     }
     assert obligation_audit(report) == ({}, "pareto_native_execution_conflicts")
+
+
+@pytest.mark.parametrize("module", ["native_placement.py", "placement_checkpoint.py"])
+def test_native_modules_must_be_frozen(frozen_pair, tmp_path, module):
+    plan_path = frozen_pair[0]
+    plan = json.loads(plan_path.read_bytes())
+    ref = next(
+        row for row in plan["source_files"] if row["path"].endswith("/" + module)
+    )
+    args = ["--dry-run", "--plan", str(plan_path)]
+    plan["source_files"].remove(ref)
+    _save_json(plan_path, plan)
+    assert policy_pair.main(args) == 2
+    plan["source_files"].append(ref)
+    _save_json(plan_path, plan)
+    assert policy_pair.main(args) == 0
+    source = tmp_path / ref["path"]
+    original = source.read_bytes()
+    source.write_bytes(original + b"\n")
+    assert policy_pair.main(args) == 2
+    source.write_bytes(original)
+    assert policy_pair.main(args) == 0
+
+
+def test_online_admission_and_strict_replay_agree(frozen_pair, tmp_path):
+    from shutil import copyfile
+
+    from scenesmith.scene_expert.bank_admission import load_admitted_records
+    from tests.unit.test_placement_execution_evidence import _prepare_execution_replay
+
+    replay, auth, _, _, _, _, inputs, _ = _prepare_execution_replay(tmp_path)
+    path = frozen_pair[0]
+    plan = json.loads(path.read_bytes())
+    bank = tmp_path / plan["memory_dir"]
+    for name in replay["memory_sha256"]:
+        copyfile(tmp_path / replay["memory_dir"] / name, bank / name)
+    plan.update(
+        {
+            k: replay[k]
+            for k in ("memory_sha256", "source_roster", "source_authorization")
+        }
+    )
+    _, assigned = policy_pair._assigned_cases(plan, tmp_path)
+    target = dict(
+        family=plan["cases"][0]["family"],
+        stage="furniture",
+        namespace="sceneeval500",
+        case_id="370",
+        raw_row_sha256=plan["cases"][0]["raw_row_sha256"],
+        prompt_sha256=hashlib.sha256(assigned["370"].prompt.encode()).hexdigest(),
+    )
+    replay.update(
+        schema_version="sceneexpert.frozen_decision_replay.v2",
+        target=target,
+        review_family=target["family"],
+    )
+    replay_path = tmp_path / "replay.json"
+
+    def bind(key, value):
+        ref = _ref(tmp_path, _save_json(tmp_path / (key + ".json"), value))
+        replay[key] = plan[key] = ref
+        _save_json(path, plan)
+        _save_json(replay_path, replay)
+
+    store = FastMemoryStore(str(bank), read_only=True)
+    task = SceneTaskSpec.model_validate(inputs["task_spec"])
+    relations = StageRelationContext.model_validate(inputs["relation_context"])
+    delegate = _Delegate(MemoryPack.model_validate(inputs["recall"]))
+    roster = inputs["source_roster"]
+    dry_args = ["--dry-run", "--plan", str(path)]
+    for split, credit in [("train", 1), ("val", None), ("train", 1), ("train", 0)]:
+        roster["tasks"][0]["split"] = split
+        if credit == 0:
+            del auth["records"][0]["witnesses"][0]["source_execution_sha256"]
+            bind("source_authorization", auth)
+        bind("source_roster", roster)
+        if credit is None:
+            assert policy_pair.main(dry_args) == 2
+            with pytest.raises(ValueError, match="TRAIN roster"):
+                replay_decision(tmp_path, replay_path, target=target)
+            continue
+        assert policy_pair.main(dry_args) == 0
+        frozen = policy_pair._read_plan(plan, tmp_path)
+        _, env, _ = policy_pair._command(
+            tmp_path, frozen, "exact", _ref(tmp_path, path)["sha256"]
+        )
+        receipt = tmp_path / "worker_receipt.json"
+        receipt.write_bytes(frozen["bank_admission"])
+
+        def handoff(prompt):
+            return load_admitted_records(
+                receipt,
+                env["SCENEEXPERT_BANK_ADMISSION_SHA256"],
+                bank,
+                plan["pair_id"],
+                prompt,
+            )
+
+        with pytest.raises(ValueError, match="assigned pair or prompt"):
+            handoff("different prompt")
+        online = BudgetedMemoryRetriever(
+            delegate,
+            store=store,
+            policy=MemoryInjectionPolicy(mode="coverage_exact", **replay["budget"]),
+            admitted_records=handoff(assigned["370"].prompt),
+        )
+        audit = online.retrieve(
+            task, "furniture", relations, inputs["observation"]
+        ).selection_policy["coverage"]
+        offline = replay_decision(tmp_path, replay_path, target=target)["arms"][
+            "coverage_exact"
+        ]
+        assert offline["objective"] == audit["objective"] == credit
+        assert audit["pool"][0]["layout_covers"] == ["target"]
+        assert len(audit["pool"][0]["certificates"]) == credit
+
+    writable = FastMemoryStore(str(bank))
+    original_ids = set(delegate.pack.success_case_ids)
+    writable.add_success_case(
+        SuccessCase(
+            case_id="never-recalled",
+            room_type="kitchen",
+            stage="furniture",
+            required_objects=["island"],
+            positive_guidance=["Leave clearance around the kitchen island."],
+        )
+    )
+    [unseen] = {case.case_id for case in writable.active_success_cases} - original_ids
+    assert unseen not in original_ids
+    plan["memory_sha256"] = {
+        name: _ref(tmp_path, bank / name)["sha256"] for name in replay["memory_sha256"]
+    }
+    _save_json(path, plan)
+    assert policy_pair.main(dry_args) == 2
+    with pytest.raises(ValueError, match=unseen):
+        policy_pair._read_plan(plan, tmp_path)
+
+
+@pytest.mark.parametrize("pair_id", ["v6_1", "v6.1"])
+def test_assigned_run_identifier_roundtrip(frozen_pair, tmp_path, pair_id, monkeypatch):
+    import sys
+    from scripts import package_sceneexpert_results as packaging
+
+    path = frozen_pair[0]
+    plan = json.loads(path.read_bytes())
+    plan["pair_id"] = pair_id
+    _save_json(path, plan)
+    assert policy_pair.main(["--dry-run", "--plan", str(path)]) == 0
+    _, cases = policy_pair._assigned_cases(plan, tmp_path)
+    run_id = pair_id + "_exact"
+    output = tmp_path / "outputs/critic_probe" / run_id
+    scene = cases["370"].artifacts(output)["status"].parent
+    scene.mkdir(parents=True)
+    _final_view_fixture(scene, 1536)
+    archive = tmp_path / (run_id + ".tar.gz")
+    common = [
+        "pack",
+        "--project-root",
+        str(tmp_path),
+        "--plan",
+        str(path),
+        "--require-final-views",
+    ]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        common
+        + [
+            "--run-id",
+            run_id,
+            "--collection-root",
+            str(output),
+            "--output",
+            str(archive),
+        ],
+    )
+    assert packaging.main() == 0
+    monkeypatch.setattr(sys, "argv", common + ["--verify", str(archive)])
+    assert packaging.main() == 0
+
+
+@pytest.mark.parametrize("key", ["source_authorization", "source_roster"])
+def test_launch_refuses_missing_and_changed_eligibility(frozen_pair, tmp_path, key):
+    path = frozen_pair[0]
+    plan = json.loads(path.read_bytes())
+    ref = plan.pop(key)
+    _save_json(path, plan)
+    args = ["--dry-run", "--plan", str(path)]
+    assert policy_pair.main(args) == 2
+    plan[key] = ref
+    _save_json(path, plan)
+    original = tmp_path / ref["path"]
+    original.write_bytes(original.read_bytes() + b"\n")
+    assert policy_pair.main(args) == 2
+    assert not (tmp_path / "outputs").exists()

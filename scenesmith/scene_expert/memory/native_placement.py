@@ -4,6 +4,7 @@ from collections import Counter
 
 from scenesmith.scene_expert.memory.evidence import (
     constraint_observation,
+    native_check_identity,
     selected_pair,
 )
 from scenesmith.scene_expert.memory.placement import _pair_check_index
@@ -73,12 +74,12 @@ def native_projection(report: dict) -> tuple:
     return eligible, verdicts, checks, projection
 
 
-def passing_native_checks(report: dict) -> set[tuple[str, str]]:
+def passing_native_checks(report: dict) -> set[tuple[str, str, str]]:
     """Return exact constraint/result fingerprints with unambiguous native support."""
     _, _, _, projection = native_projection(report)
     return {
-        (row["check"]["constraint_hash"], row["check"]["result_hash"])
-        for rows in projection.values()
+        native_check_identity(subject, anchor, row["check"])
+        for (subject, anchor), rows in projection.items()
         for row in rows
         if row["status"] == "verified_pass"
     }
