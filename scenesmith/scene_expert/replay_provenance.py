@@ -476,6 +476,18 @@ class TrainSources:
                     )
                 executions[executed] = source
             linked.add(pair)
+        # Older authorizations bind the whole failure record but list no individual
+        # checks. Recover a negative observation only from its unique native source.
+        experience = record.placement_experience
+        if key[0] == "failure" and experience and len(pairs) == 1:
+            pair = next(iter(pairs))
+            for episode in experience.episodes:
+                if episode.episode_id != episode.content_hash():
+                    continue
+                for check in episode.native_checks:
+                    identity = episode.episode_id, state_hash(check)
+                    if check.get("status") == "verified_fail" and identity in self.layouts[pair]:
+                        layouts[identity] = self.sources[pair]
         if linked != pairs:
             raise ValueError(
                 f"recall record has unresolved aggregated provenance: {key}"

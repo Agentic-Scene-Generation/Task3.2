@@ -1123,6 +1123,32 @@ def run_policy_pair(frozen_pair, tmp_path, monkeypatch):
     return run
 
 
+def test_both_arms_reporting_the_same_wrong_backbone_are_rejected(
+    run_policy_pair, capsys
+):
+    def replace_model(metrics):
+        metrics["experiment_identity"]["models"] = ["different-base"]
+
+    inspect_args = run_policy_pair(replace_model)
+    assert policy_pair.main(inspect_args) == 2
+    assert "observed model differs from frozen service alias" in capsys.readouterr().err
+
+
+def test_runtime_and_plan_cannot_replace_the_frozen_cohort_backbone(
+    frozen_pair, tmp_path, capsys
+):
+    path, _ = frozen_pair
+    plan = json.loads(path.read_bytes())
+    runtime_path = tmp_path / plan["runtime_receipt"]["path"]
+    runtime = json.loads(runtime_path.read_bytes())
+    runtime["base_model_alias"] = "replacement-base"
+    _save_json(runtime_path, runtime)
+    plan["runtime_receipt"] = _ref(tmp_path, runtime_path)
+    _save_json(path, plan)
+    assert policy_pair.main(["--dry-run", "--plan", str(path)]) == 2
+    assert "frozen cohort backbone differs" in capsys.readouterr().err
+
+
 def test_check_matches_saved_metrics_and_native_location(
     run_policy_pair, tmp_path, capsys
 ):
