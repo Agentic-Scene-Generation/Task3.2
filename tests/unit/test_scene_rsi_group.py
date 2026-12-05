@@ -347,6 +347,7 @@ def test_full_scene_keeps_failure_and_unreached_intervention(tmp_path):
         "recertify",
         "eight_duplicates",
         "nine_duplicates",
+        "nine_distinct",
     ],
 )
 def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, case):
@@ -486,7 +487,7 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, c
     )
     w = write(tmp_path, base / "window.json", record)
     window_refs = [w]
-    if case in {"eight_duplicates", "nine_duplicates"}:
+    if case in {"eight_duplicates", "nine_duplicates", "nine_distinct"}:
         for i in range(1, 8 if case == "eight_duplicates" else 9):
             from shutil import copytree
 
@@ -496,6 +497,35 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, c
                 json.dumps(record).replace("/windows/op/", f"/windows/{wd.name}/")
             )
             duplicate = copy.deepcopy(payload)
+            if case == "nine_distinct":
+                state = json.loads((wd / "before_state.json").read_bytes())
+                report = json.loads((wd / "before_report.json").read_bytes())
+                proof = json.loads((wd / "before_proof.json").read_bytes())
+                box = state["objects"]["a"]["bbox_world"]
+                for field in ("min", "max", "center"):
+                    box[field][0] += i * 0.04
+                pack = report["case_pack"]
+                items = pack["scene_geometry"]["objects"]
+                next(o for o in items if o["id"] == "a")["bbox_world"] = box
+                pack["physics_evidence"].update(
+                    raw_state_sha256=digest(state), scene_hash=digest(items)
+                )
+                proof.update(
+                    report_sha256=digest(report),
+                    raw_state_sha256=digest(state),
+                    evaluation_state_sha256=digest(state),
+                    scene_content_hash=digest(items),
+                    physics_sha256=digest(pack["physics_evidence"]),
+                )
+                duplicate["group_window"]["before"] = digest(state)
+                for key, value in (
+                    ("state", state),
+                    ("report", report),
+                    ("proof", proof),
+                ):
+                    record_copy["before"][key] = write(
+                        tmp_path, wd / f"before_{key}.json", value
+                    )
             for call, reply in zip(
                 duplicate["agent_trace"]["tool_calls"],
                 duplicate["agent_trace"]["tool_results"],
@@ -523,7 +553,9 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, c
     dest = tmp_path / "inputs/frozen.json"
     with ThreadPoolExecutor(max_workers=2) as workers:
         copies = list(workers.map(lambda _: freeze(tmp_path, manifest, dest), range(2)))
-    assert copies[0] == copies[1] and len(copies[0]["entries"]) == 1
+    assert copies[0] == copies[1] and len(copies[0]["entries"]) == (
+        9 if case == "nine_distinct" else 1
+    )
     assert len(copies[0]["windows"]) == len(window_refs)
     p = copy.deepcopy(p)
     if case in {"stale_policy", "recertify"}:
@@ -531,6 +563,12 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, c
     visible = select_hints(
         tmp_path, p, copies[0]["entries"], "verified", objects, {tool}
     )
+    if case == "nine_distinct":
+        assert visible["eligible_count"] == 9 and len(visible["pool_keys"]) == 8
+        reverse = select_hints(
+            tmp_path, p, copies[0]["entries"][::-1], "verified", objects, {tool}
+        )
+        assert reverse["selected"] == visible["selected"]
     if case in {"wrong_member", "stale_policy"}:
         assert not visible["selected"]
     else:
@@ -665,3 +703,27 @@ def test_missing_seating_policy_is_unknown():
             state,
             dict(spec, distance_exemption="decorative", use_purpose="seating"),
         )
+
+
+def test_budget_stop_requires_proof_before_dispatch(tmp_path):
+    from scenesmith.scene_expert.group_decision import verified_budget_stop
+
+    remaining = dict(tokens=3, model_calls=1, tool_calls=2)
+    budget = dict(model_context_tokens=8)
+    receipt = dict(
+        reason="budget_exhausted",
+        remaining=remaining,
+        index=4,
+        elapsed_sec=1,
+        wall_limit=30,
+    )
+    write_json(tmp_path / "slot.json", receipt)
+
+    def check(r):
+        return verified_budget_stop(tmp_path, r, 4, remaining, budget, 30, 2)
+
+    assert check(receipt)
+    assert not check(dict(receipt, wall_limit=1))
+    assert not check(dict(receipt, remaining=dict(remaining, tokens=30)))
+    write_json(tmp_path / "reservation.json", remaining)
+    assert not check(receipt)

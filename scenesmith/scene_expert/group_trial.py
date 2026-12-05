@@ -394,10 +394,11 @@ def preflight(root, plan, *, live=True):
             raise ValueError(
                 "scene must follow a registered primary decision and batch"
             )
-        if (
-            not batch(root, root / batch_ref["path"])
-            .get("primary", {})
-            .get("resource_gate")
+        reviewed = batch(root, root / batch_ref["path"])
+        if not (
+            reviewed["ready"]
+            and reviewed.get("primary", {}).get("resource_gate")
+            and reviewed.get("matched_hint_controls")
         ):
             raise ValueError(
                 "development primary comparison has not cleared the resource gate"
@@ -683,7 +684,10 @@ def inspect(root, plan, sha, blind=None):
                 r["captured"]
                 if plan["kind"] == "checkpoint"
                 else r["decision"]["accounted"]
-                and None not in r["decision"]["labels"]
+                and all(
+                    r["decision"]["labels"][i] is not None
+                    for i in r["decision"]["execution_set"]
+                )
                 and r["decision"]["choice"]["index"] is not None
             )
         )
@@ -739,14 +743,43 @@ def batch(root, path):
 
         contracts, pairs, times = [], [], {"verified": 0.0, "resample": 0.0}
         primary_families = set()
+        controls, primary_inputs = {}, {}
         all_known = True
         for ref in manifest["plans"]:
             plan = bound_json(root, ref, "development comparison")
+            family = plan["task"]["family"]
+            matched_inputs = {
+                k: plan.get(k)
+                for k in (
+                    "task",
+                    "spec",
+                    "snapshot",
+                    "checkpoint_plan",
+                    "request",
+                    "observation",
+                    "boundary",
+                    "bank",
+                    "calibration",
+                    "backbone",
+                    "budget",
+                    "source_files",
+                )
+            }
+            if plan["arm_order"] == ["verified", "generic", "erased"]:
+                if family in controls:
+                    raise ValueError("repeated hint control family")
+                decisions = plans[plan["pair_id"]]["arms"]
+                if all(
+                    (v.get("decision") or {}).get("hint_delivered")
+                    for v in decisions.values()
+                ):
+                    controls[family] = matched_inputs
             if plan["arm_order"] != ["verified", "resample"]:
                 continue
             if plan["task"]["family"] in primary_families:
                 raise ValueError("repeated primary family")
-            primary_families.add(plan["task"]["family"])
+            primary_families.add(family)
+            primary_inputs[family] = matched_inputs
             contracts.append(
                 [
                     plan["backbone"],
@@ -789,6 +822,7 @@ def batch(root, path):
                 "primary families used incompatible bank, backbone, source, calibration or budget"
             )
         if pairs:
+            result["matched_hint_controls"] = controls == primary_inputs
             summary = summarize_binary(pairs)
             ratio = (
                 times["verified"] / times["resample"]

@@ -284,6 +284,29 @@ def decision_run(
     )
 
 
+def verified_budget_stop(
+    folder, receipt, index, remaining, budget, wall_limit, total_elapsed
+):
+    """Prove the budget prevented a dispatch using reconstructed balance and slot files."""
+    elapsed = receipt.get("elapsed_sec")
+    if (
+        receipt.get("reason") != "budget_exhausted"
+        or "exit_code" in receipt
+        or receipt.get("index") != index
+        or receipt.get("remaining") != remaining
+        or receipt.get("wall_limit") != wall_limit
+        or type(elapsed) not in (int, float)
+        or not 0 <= elapsed <= total_elapsed
+    ):
+        return False
+    exhausted = (
+        remaining["tokens"] < budget["model_context_tokens"]
+        or min(remaining.values()) <= 0
+        or elapsed >= wall_limit
+    )
+    return exhausted and {v.name for v in folder.iterdir()} == {"slot.json"}
+
+
 def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     """Read native slot originals, including unexecuted and failed attempts."""
     from scenesmith.scene_expert.slow_memory.paired_scoring import (
@@ -293,6 +316,10 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     choice = read_json(output / "choice.json")
     labels, costs, protections, executed = [], [], [], []
     arm = read_json(output / "launch.json")["arm"]
+    wall_limit = min(
+        plan["budget"]["wall_seconds"],
+        read_json(output / "allocation.json")["hard_limit_sec"],
+    )
     n = plan["budget"]["resample_slots"] if arm == "resample" else 4
     if choice["slots"] != n:
         raise ValueError("candidate schedule differs from the allocated arm")
@@ -334,6 +361,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         folder = output / f"slot_{i:02}"
         receipt = read_json(folder / "slot.json")
         costs.append(receipt)
+        not_started = False
         label, protection = None, "unknown"
         if receipt.get("exit_code") == 0:
             dest = folder / "B"
@@ -433,32 +461,23 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 else True if all(x == "pass" for x in terms) else None
             )
         elif receipt.get("reason") == "budget_exhausted":
-            budget = plan["budget"]
-            elapsed, limit = receipt.get("elapsed_sec"), receipt.get("wall_limit")
-            stopped = (
-                remaining["tokens"] < budget["model_context_tokens"]
-                or min(remaining.values()) <= 0
+            not_started = verified_budget_stop(
+                folder,
+                receipt,
+                i,
+                remaining,
+                plan["budget"],
+                wall_limit,
+                choice["elapsed_sec"],
             )
-            clock_ok = (
-                type(elapsed) in (int, float)
-                and 0 <= elapsed <= choice["elapsed_sec"]
-                and type(limit) in (int, float)
-                and 0 < limit <= budget["wall_seconds"]
-            )
-            if (
-                receipt.get("index") == i
-                and receipt.get("remaining") == remaining
-                and clock_ok
-                and (stopped or elapsed >= limit)
-                and {v.name for v in folder.iterdir()} == {"slot.json"}
-            ):
+            if not_started:
                 costs[-1] = dict(receipt, dispatch="not_started", service_sec=0)
             else:
                 accounted = False
         else:
             accounted = False
             remaining["tokens"] = 0
-        if costs[-1].get("dispatch") != "not_started":
+        if not not_started:
             executed.append(i)
         labels.append(label)
         protections.append(protection)
@@ -476,7 +495,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         accounted=accounted,
         costs=costs,
         choice=choice,
-        hint_delivered=bool(prefix and selection["selected"] and selection["text"]),
+        hint_delivered=bool(prefix and selection["text"]),
         prefix_sha256=prefix,
         planned_slots=n,
         execution_set=executed,
