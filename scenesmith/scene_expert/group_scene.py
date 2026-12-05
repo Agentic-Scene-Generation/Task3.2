@@ -302,7 +302,12 @@ def official_relation(root, plan, arm, terminal, ref):
         or type(entries[0].get("satisfied")) is not bool
     ):
         return dict(state="skipped_or_unscored", value=None, source=ref)
-    return dict(state="scored", value=entries[0]["satisfied"], source=ref)
+    official = entries[0]["satisfied"]
+    if entries[0].get("mapped_relationship_types") == "Skipped":
+        return dict(
+            state="mapping_skipped", official_value=official, value=None, source=ref
+        )
+    return dict(state="scored", official_value=official, value=official, source=ref)
 
 
 def reviewed_scene(root, plan, sha, arms, blind):

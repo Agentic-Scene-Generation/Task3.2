@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-import math
 
 from scenesmith.scene_expert.memory.coverage import CoverCandidate, choose_cover
+from scenesmith.scene_expert.group_geometry import use_policy
 from scenesmith.scene_expert.group_evidence import read_experience
 
 
@@ -27,21 +27,20 @@ def describe(row: dict) -> str:
     tools = Counter(action["tool"] for action in row["actions"])
     group = f"{count} {member}" + (f" and {extra} {secondary}" if secondary else "")
     operation = ", ".join(f"{n} × {name}" for name, n in sorted(tools.items()))
-    gaps = row["before"]["geometry"].get("angular_gaps_deg", [])
-    after = row["after"]["geometry"].get("angular_gaps_deg", [])
-    changed = sum(
-        not math.isclose(value, row["after"]["bearings"].get(k, value), abs_tol=1e-8)
-        for k, value in row["before"]["bearings"].items()
-    )
-    measured = (
-        f"The bearings of {changed} members changed and the largest empty sector shrank. "
-        if gaps and after and max(after) < max(gaps)
-        else ""
-    )
+    before, after = row["before"], row["after"]
+    instructions = []
+    if before["geometry"]["label"] == "fail" and after["geometry"]["label"] == "pass":
+        instructions.append(
+            "Close the largest empty angular sector around the bound anchor."
+        )
+    if before["use_distance"] == "fail" and after["use_distance"] == "pass":
+        instructions.append(
+            "Move distant members radially closer until the measured box gaps meet the use limit."
+        )
     return (
-        f"For {group} surrounding one {anchor}, a recorded furniture intervention used {operation}. "
-        f"{measured}Inspect the open angular sector relative to the current anchor, redistribute the members "
-        "and recheck the full group, collisions and protected constraints after the operation."
+        f"For {group} surrounding one {anchor}, the verified window used {operation}. "
+        + " ".join(instructions)
+        + " Recheck all members, collisions and protected constraints."
     )
 
 
@@ -65,12 +64,35 @@ def select_hints(root, plan, bank, arm, objects, available_tools) -> dict:
     observed = selected_ids(rule["subjects"], objects)
     if observed and not members:
         return dict(audit, reason="partial_or_ambiguous_binding")
-    if len(bank) > 8:
-        return dict(audit, reason="pool_overflow", pool_size=len(bank))
+    if arm in {"generic", "erased"}:
+        # Same eligibility and cost ceiling. Only the erased arm binds the selected record.
+        verified = select_hints(root, plan, bank, "verified", objects, available_tools)
+        if not verified["selected"]:
+            return verified
+        instruction = (
+            (
+                "Inspect the spacing and angular coverage of the entire group. "
+                "Check collisions and preserve protected constraints."
+            )
+            if arm == "generic"
+            else (
+                "A prior intervention was retrieved. Recheck the full group and protected constraints."
+            )
+        )
+        if len(instruction) > plan["budget"]["hint_chars"]:
+            return dict(audit, reason="control_exceeds_budget")
+        return dict(
+            verified,
+            text=instruction,
+            selected=verified["selected"] if arm == "erased" else [],
+            reason=arm,
+        )
     rows, texts, candidates = {}, {}, []
-    for rank, entry in enumerate(bank):
+    for entry in bank:
         task = entry["task"]
-        report = read_experience(root, entry["window"], entry["spec"], task)
+        report = read_experience(
+            root, entry["window"], entry["spec"], task, criteria=entry.get("criteria")
+        )
         key = report["key"]
         if key in rows:
             raise ValueError("duplicate source experience in frozen recall")
@@ -108,6 +130,8 @@ def select_hints(root, plan, bank, arm, objects, available_tools) -> dict:
         )
         if (
             report["status"] != "positive"
+            or arm != "unrelated"
+            and report["policy"] != use_policy(plan["spec"])
             or any(a["tool"] not in available_tools for a in report["actions"])
             or not members
             and not creates
@@ -124,11 +148,15 @@ def select_hints(root, plan, bank, arm, objects, available_tools) -> dict:
             CoverCandidate(
                 ("group", key),
                 len(text),
-                rank,
+                0,
                 frozenset({rule["constraint_id"]}),
                 text,
             )
         )
+    candidates.sort(key=lambda item: (item.rank, item.key))
+    audit["eligible_count"] = len(candidates)
+    candidates = candidates[:8]
+    audit["pool_keys"] = [c.key[1] for c in candidates]
     if arm in {"similarity", "unrelated"}:
         fits = [c for c in candidates if c.cost <= plan["budget"]["hint_chars"]]
         chosen = sorted(fits, key=lambda item: (item.rank, item.key))[:1]

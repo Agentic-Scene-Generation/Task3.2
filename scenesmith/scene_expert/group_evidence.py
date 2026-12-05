@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import math
+
+from scenesmith.scene_expert.group_geometry import (
+    explained_moves,
+    geometry_id,
+    poses,
+    use_policy,
+)
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.placement_execution import (
@@ -94,7 +101,19 @@ def endpoint(report: dict, raw: dict, spec: dict) -> dict:
         and isinstance(physics.get("collisions"), list)
     ):
         physical = "fail" if physics["collisions"] else "pass"
-    use = "pass"
+    use = "unknown"
+    exemption = spec.get("distance_exemption")
+    if exemption:
+        member = rule["subjects"]["category"]
+        if (
+            not isinstance(exemption, str)
+            or not exemption.strip()
+            or not spec.get("use_purpose")
+            or spec.get("max_horizontal_aabb_gap_m") is not None
+            or any(word in member for word in ("chair", "stool", "seat", "cushion"))
+        ):
+            raise ValueError("invalid purpose-specific distance exemption")
+        use = "pass"
     limit = spec.get("max_horizontal_aabb_gap_m")
     if limit is not None:
         if type(limit) not in (float, int) or not math.isfinite(limit) or limit <= 0:
@@ -160,7 +179,9 @@ def endpoint(report: dict, raw: dict, spec: dict) -> dict:
     )
 
 
-def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
+def read_experience(
+    project: Path, ref: dict, spec: dict, task: dict, *, criteria: dict | None = None
+) -> dict:
     """Read native originals again on admission, preserving the whole action window."""
     record = bound_json(project, ref, "signed source window")
     if (
@@ -224,7 +245,23 @@ def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
         for w in requests
     ):
         raise ValueError("missing or mismatched native designer requests")
-    endpoints = []
+    evaluation = dict(spec)
+    if criteria is not None:
+        if set(criteria) - {
+            "max_horizontal_aabb_gap_m",
+            "distance_exemption",
+            "use_purpose",
+            "protected_checks",
+        }:
+            raise ValueError(
+                "recertification can only bind the use measurement and safeguards"
+            )
+        if not set(spec["protected_checks"]) <= set(
+            criteria.get("protected_checks", spec["protected_checks"])
+        ):
+            raise ValueError("recertification removed a source safeguard")
+        evaluation.update(criteria)
+    snapshots, endpoints = [], []
     for side in ("before", "after"):
         state = original(record[side]["state"], side + "_state.json")
         report = original(record[side]["report"], side + "_report.json")
@@ -250,7 +287,11 @@ def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
         prompt = case.get("original_task_instruction") or case.get("task_instruction")
         if prompt != task["prompt"] or case.get("stage") != "furniture":
             raise ValueError("report is from another prompt or stage")
-        endpoints.append(endpoint(report, state, spec))
+        result = endpoint(report, state, evaluation)
+        snapshot = poses(report, state, result["geometry"])
+        result["geometry_id"] = geometry_id(snapshot, result["geometry"])
+        snapshots.append(snapshot)
+        endpoints.append(result)
     before, after = endpoints
     payload = original(record["payload"], "payload.json")
     if payload.get("group_window") != {
@@ -281,13 +322,15 @@ def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
         )
         for m in mutations
     ]
+    moved = explained_moves(*snapshots, ids, mutations) if complete and stable else None
     status = "unknown"
     if complete and not actions:
         status = "no_successful_mutation"
-    elif complete and stable and any(m.objects & ids for m in mutations):
+    elif moved:
         guards = [
             *before["protected"].values(),
             *after["protected"].values(),
+            before["physics"],
             after["physics"],
         ]
         if all(g in {"pass", "fail"} for g in guards) and "unknown" not in (
@@ -308,10 +351,19 @@ def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
     key = digest(
         [
             task,
-            before["raw_state_sha256"],
-            actions,
-            after["raw_state_sha256"],
-            spec,
+            before["geometry_id"] or before["raw_state_sha256"],
+            [(m.tool_name, m.arguments, m.response) for m in mutations],
+            after["geometry_id"] or after["raw_state_sha256"],
+            [
+                before["target"],
+                after["target"],
+                before["protected"],
+                after["protected"],
+                before["physics"],
+                after["physics"],
+                status,
+                use_policy(evaluation),
+            ],
             RULE,
         ]
     )
@@ -322,6 +374,8 @@ def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
         after=after,
         actions=actions,
         source=ref,
+        explained_ids=moved or [],
+        policy=use_policy(evaluation),
         source_family=task["family"],
         spec=spec,
     )

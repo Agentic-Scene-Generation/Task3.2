@@ -337,7 +337,19 @@ def test_full_scene_keeps_failure_and_unreached_intervention(tmp_path):
     assert scores["resample"]["passed"] is None and not r["ready"]
 
 
-def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "aligned",
+        "wrong_member",
+        "anchor_only",
+        "stale_policy",
+        "recertify",
+        "eight_duplicates",
+        "nine_duplicates",
+    ],
+)
+def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path, case):
     """Construct software fixtures only, then exercise the same readers used on native runs."""
     from concurrent.futures import ThreadPoolExecutor
     from scenesmith.scene_expert.group_bank import freeze
@@ -345,6 +357,8 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
 
     p, _ = ready_source(tmp_path)
     task, spec = p["task"], p["spec"]
+    if case == "recertify":
+        spec.pop("max_horizontal_aabb_gap_m")
     out = trial.output_dir(tmp_path, p, "collect")
     ref = write(tmp_path, "inputs/allocation_plan.json", p)
     write_json(out / "plan.json", p)
@@ -405,7 +419,9 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
                 "armchair" if o["id"] != "table" else "coffee_table"
             )
         if side == "before":
-            for j, o in enumerate(objects[1:], 1):
+            subset = objects[:1] if case == "anchor_only" else objects[1:]
+            for j, o in enumerate(subset, 1):
+                j += 4
                 o["bbox_world"] = dict(
                     center=[j, 0, 0], min=[j - 0.4, -0.4, 0], max=[j + 0.4, 0.4, 1]
                 )
@@ -416,9 +432,9 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
         )
         raw["objects"] = {o["id"]: o for o in objects}
         hashes[side] = digest(raw)
-        case = report["case_pack"]
-        case.update(original_task_instruction=task["prompt"], stage="furniture")
-        physics = case["physics_evidence"]
+        case_pack = report["case_pack"]
+        case_pack.update(original_task_instruction=task["prompt"], stage="furniture")
+        physics = case_pack["physics_evidence"]
         physics.update(
             source_phase="sceneexpert_raw_candidate",
             raw_state_sha256=digest(raw),
@@ -436,17 +452,22 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
             for name, data in (("state", raw), ("proof", proof), ("report", report))
         }
     tool = "move_furniture_tool"
-    fn = dict(name=tool, arguments={"object_id": "a", "position": [0, 1]})
+    calls, replies = [], []
+    affected = objects[:1] if case == "anchor_only" else objects[1:]
+    for o in affected[:1] if case == "wrong_member" else affected:
+        key = o["id"]
+        x, y = o["bbox_world"]["center"][:2]
+        fn = dict(name=tool, arguments=dict(object_id=key, x=x, y=y))
+        calls.append(dict(id=key, function=fn))
+        replies.append(dict(tool_call_id=key, output=dict(success=True, object_id=key)))
     payload = dict(
         stage="furniture",
         agent_role="designer",
         event="request_design_change",
         group_window=dict(**hashes, run_id=out.name, task=task["raw_row_sha256"]),
         agent_trace=dict(
-            tool_calls=[dict(id="c", function=fn)],
-            tool_results=[
-                dict(tool_call_id="c", output={"success": True, "object_id": "a"})
-            ],
+            tool_calls=calls,
+            tool_results=replies,
         ),
     )
     record.update(
@@ -464,7 +485,26 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
         ],
     )
     w = write(tmp_path, base / "window.json", record)
-    write_json(out / "terminal.json", dict(**launch, windows=[w], exit_code=0))
+    window_refs = [w]
+    if case in {"eight_duplicates", "nine_duplicates"}:
+        for i in range(1, 8 if case == "eight_duplicates" else 9):
+            from shutil import copytree
+
+            wd = base.with_name(f"op_copy_{i}")
+            copytree(base, wd)
+            record_copy = json.loads(
+                json.dumps(record).replace("/windows/op/", f"/windows/{wd.name}/")
+            )
+            duplicate = copy.deepcopy(payload)
+            for call, reply in zip(
+                duplicate["agent_trace"]["tool_calls"],
+                duplicate["agent_trace"]["tool_results"],
+            ):
+                call["id"] += str(i)
+                reply["tool_call_id"] = call["id"]
+            record_copy["payload"] = write(tmp_path, wd / "payload.json", duplicate)
+            window_refs.append(write(tmp_path, wd / "window.json", record_copy))
+    write_json(out / "terminal.json", dict(**launch, windows=window_refs, exit_code=0))
     manifest = tmp_path / "inputs/batch.json"
     write_json(
         manifest,
@@ -472,14 +512,29 @@ def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
             schema_version=trial.BATCH, kind="source", cohort=p["cohort"], plans=[ref]
         ),
     )
+    if case == "recertify":
+        batch = json.loads(manifest.read_bytes())
+        batch["use_policies"] = write(
+            tmp_path,
+            "inputs/policies.json",
+            {task["family"]: {"max_horizontal_aabb_gap_m": 0.5}},
+        )
+        write_json(manifest, batch)
     dest = tmp_path / "inputs/frozen.json"
     with ThreadPoolExecutor(max_workers=2) as workers:
         copies = list(workers.map(lambda _: freeze(tmp_path, manifest, dest), range(2)))
     assert copies[0] == copies[1] and len(copies[0]["entries"]) == 1
+    assert len(copies[0]["windows"]) == len(window_refs)
+    p = copy.deepcopy(p)
+    if case in {"stale_policy", "recertify"}:
+        p["spec"]["max_horizontal_aabb_gap_m"] = 0.5 if case == "recertify" else 0.1
     visible = select_hints(
         tmp_path, p, copies[0]["entries"], "verified", objects, {tool}
     )
-    assert visible["selected"] and "armchair" in visible["text"]
+    if case in {"wrong_member", "stale_policy"}:
+        assert not visible["selected"]
+    else:
+        assert visible["selected"] and "armchair" in visible["text"]
     assert not select_hints(
         tmp_path, p, copies[0]["entries"], "verified", objects, set()
     )["selected"]
@@ -547,3 +602,66 @@ def test_sdk_meter_reserves_before_dispatch(tmp_path):
     with pytest.raises(ValueError, match="insufficient"):
         asyncio.run(wrapper.get_response())
     assert model.actual_calls == 1 and service_cost(tmp_path)["tokens"] == 8
+
+
+def test_calibration_counts_reviewed_geometry_once(tmp_path):
+    task = dict(prompt="software fixture", family="fixture", split="train")
+    slices = []
+    for i, radius in enumerate([0.91, 0.94, 0.97, 1, 3, 3.1, 3.2, 3.3]):
+        report, state, spec = group_fixture(radius)
+        report["case_pack"].update(
+            stage="furniture", original_task_instruction=task["prompt"]
+        )
+        state_ref = write(tmp_path, f"state{i}.json", state)
+        slices.append(
+            dict(
+                task=task,
+                spec=spec,
+                state=state_ref,
+                checkpoint=state_ref,
+                report=write(tmp_path, f"report{i}.json", report),
+                origin="natural",
+                reviewer="unit-test fixture",
+                review_basis="synthetic ring and independently specified clearance",
+                pi_label="pass" if i < 4 else "fail",
+            )
+        )
+
+    def validate(rows):
+        trial.validate_calibration(
+            tmp_path, dict(tasks=[task]), spec, dict(slices=rows)
+        )
+
+    validate(slices)
+    repeated = []
+    for i, row in enumerate([slices[0]] * 4 + [slices[-1]] * 4):
+        report = json.loads((tmp_path / row["report"]["path"]).read_bytes())
+        state = json.loads((tmp_path / row["state"]["path"]).read_bytes())
+        state["log_metadata"] = dict(sequence=i)
+        (tmp_path / f"copy{i}.json").write_text(json.dumps(state, indent=i + 1))
+        report["case_pack"]["physics_evidence"]["raw_state_sha256"] = digest(state)
+        ref = reference(tmp_path, tmp_path / f"copy{i}.json")
+        repeated.append(
+            dict(
+                row,
+                state=ref,
+                checkpoint=ref,
+                report=write(tmp_path, f"copy_report{i}.json", report),
+            )
+        )
+    with pytest.raises(ValueError, match="independent calibration"):
+        validate(repeated)
+    with pytest.raises(ValueError, match="provenance"):
+        validate([dict(slices[0], reviewer=""), *slices[1:]])
+
+
+def test_missing_seating_policy_is_unknown():
+    report, state, spec = group_fixture()
+    spec.pop("max_horizontal_aabb_gap_m")
+    assert endpoint(report, state, spec)["target"] == "unknown"
+    with pytest.raises(ValueError, match="exemption"):
+        endpoint(
+            report,
+            state,
+            dict(spec, distance_exemption="decorative", use_purpose="seating"),
+        )

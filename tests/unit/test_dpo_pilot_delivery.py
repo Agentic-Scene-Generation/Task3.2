@@ -66,7 +66,7 @@ def test_training_finalization_preserves_failures_and_verifies_package(
         value = (path.absolute() if interpreter else path.resolve()).as_posix()
         return f"/{value[0].lower()}{value[2:]}" if os.name == "nt" else value
 
-    for name in ("scripts/package_sceneexpert_results.py", "scenesmith/scene_expert/review_package.py",
+    for name in ("scripts/package_sceneexpert_results.py", "scenesmith/scene_expert/review_package.py", "scenesmith/scene_expert/native_completion.py",
                  "scripts/supervise_sceneexpert_dpo.py", "scenesmith/scene_expert/slow_memory/training_lifecycle.py"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)

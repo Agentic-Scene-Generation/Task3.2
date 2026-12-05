@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from scenesmith.scene_expert.group_evidence import read_experience
 from scenesmith.scene_expert.group_trial import BATCH, batch
 from scenesmith.scene_expert.replay_provenance import bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json
@@ -21,20 +22,46 @@ def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
     audit = batch(root, batch_path)
     if not audit["ready"]:
         raise ValueError("source inventory is incomplete")
-    entries, keys = [], set()
+    entries, windows, keys = [], [], set()
+    policies = (
+        bound_json(root, manifest["use_policies"], "frozen source use policies")
+        if "use_policies" in manifest
+        else {}
+    )
     for ref in manifest["plans"]:
         plan = bound_json(root, ref, "source bank member")
         for window in audit["plans"][plan["pair_id"]]["arms"]["collect"]["windows"]:
+            criteria = policies.get(plan["task"]["family"])
+            if criteria is not None:
+                window = read_experience(
+                    root,
+                    window["source"],
+                    plan["spec"],
+                    plan["task"],
+                    criteria=criteria,
+                )
+            windows.append(
+                dict(
+                    source=window["source"], key=window["key"], status=window["status"]
+                )
+            )
             if window["key"] in keys:
                 continue
             keys.add(window["key"])
             entries.append(
-                dict(task=plan["task"], spec=plan["spec"], window=window["source"])
+                dict(
+                    task=plan["task"],
+                    spec=plan["spec"],
+                    window=window["source"],
+                    criteria=criteria,
+                )
             )
     value = dict(
         schema_version="sceneexpert.group_bank.v1",
         cohort=manifest["cohort"],
         entries=entries,
+        windows=windows,
+        use_policies=manifest.get("use_policies"),
     )
     data = (
         json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n"

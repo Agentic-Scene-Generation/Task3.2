@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from scenesmith.scene_expert.group_census import SOURCE, census
 from scenesmith.scene_expert.group_evidence import read_experience
+from scenesmith.scene_expert.group_geometry import geometry_id, poses, use_policy
 from scenesmith.scene_expert.group_capture import reference
 from scenesmith.scene_expert.model_routing import is_sha256
 from scenesmith.scene_expert.policy_pair import _safe_id
@@ -32,6 +33,7 @@ ARM_SETS = {
         ["verified", "resample"],
         ["off", "similarity", "verified"],
         ["verified", "unrelated"],
+        ["verified", "generic", "erased"],
     ),
 }
 CODE = {
@@ -53,6 +55,7 @@ CODE.update(
         "capture",
         "census",
         "evidence",
+        "geometry",
         "memory",
         "bank",
         "meter",
@@ -97,7 +100,14 @@ def check_assignment(root, plan):
     for task in cohort["tasks"]:
         row = official[task["task_id"]]
         if (
-            task["namespace"] != row["namespace"]
+            task["task_id"] == "401"
+            and task["split"] != "test"
+            or task["task_id"] in {"391", "407", "475", "477", "492"}
+            and task["split"] != "train"
+            or task["task_id"] == "406"
+            and plan["kind"] in {"decision", "scene"}
+            and task == plan["task"]
+            or task["namespace"] != row["namespace"]
             or task["prompt"] != row["description"]
             or task["raw_row_sha256"] != row["raw_row_sha256"]
             or not _safe_id(task["family"])
@@ -136,6 +146,82 @@ def check_assignment(root, plan):
     if len(source_families) > 2 or len(set(source_families)) != len(source_families):
         raise ValueError("source allocation exceeds two independent TRAIN families")
     return cohort
+
+
+def validate_calibration(root, cohort, spec, calibration):
+    """Require independent reviewed TRAIN geometry measured under the target policy."""
+    slices = calibration["slices"]
+    verdicts, identities = [], set()
+    from scenesmith.scene_expert.group_evidence import endpoint
+
+    for row in slices:
+        if row["task"] not in cohort["tasks"] or row["task"]["split"] != "train":
+            raise ValueError("calibration outside TRAIN")
+        report = bound_json(root, row["report"], "calibration report")
+        state = bound_json(root, row["state"], "calibration state")
+        case_pack = report["case_pack"]
+        prompt = case_pack.get("original_task_instruction") or case_pack.get(
+            "task_instruction"
+        )
+        if prompt != row["task"]["prompt"] or case_pack.get("stage") != "furniture":
+            raise ValueError("calibration state belongs to another TRAIN assignment")
+        actual = endpoint(report, state, row["spec"])
+        if (
+            row["spec"]["rule"] != spec["rule"]
+            or row["spec"].get("max_horizontal_aabb_gap_m")
+            != spec.get("max_horizontal_aabb_gap_m")
+            or row["pi_label"] not in {"pass", "fail"}
+            or actual["physics"] != "pass"
+            or any(v != "pass" for v in actual["protected"].values())
+            or row["pi_label"] != actual["target"]
+            or actual["raw_state_sha256"]
+            != report["case_pack"]["physics_evidence"]["raw_state_sha256"]
+        ):
+            raise ValueError("calibration geometry or PI judgement differs")
+        identity = geometry_id(
+            poses(report, state, actual["geometry"]), actual["geometry"]
+        )
+        if (
+            not identity
+            or identity in identities
+            or use_policy(row["spec"]) != use_policy(spec)
+        ):
+            raise ValueError(
+                "insufficient independent calibration slices or incompatible use policy"
+            )
+        identities.add(identity)
+        verdicts.append(row["pi_label"])
+    if (
+        len({v["state"]["sha256"] for v in slices}) != len(slices)
+        or min(verdicts.count("pass"), verdicts.count("fail")) < 4
+    ):
+        raise ValueError("insufficient independent calibration slices")
+    for row in slices:
+        if row.get("origin") not in {"natural", "controlled_perturbation"} or not all(
+            isinstance(row.get(k), str) and row[k].strip()
+            for k in ("reviewer", "review_basis")
+        ):
+            raise ValueError(
+                "missing TRAIN checkpoint or calibration review provenance"
+            )
+        checkpoint = bound_json(
+            root, row["checkpoint"], "original TRAIN calibration checkpoint"
+        )
+        if row["origin"] == "natural" and checkpoint != bound_json(
+            root, row["state"], "natural state"
+        ):
+            raise ValueError("natural state differs from the original checkpoint")
+        if row["origin"] == "controlled_perturbation":
+            recipe = bound_json(
+                root, row["derivation"], "controlled perturbation receipt"
+            )
+            if (
+                recipe.get("checkpoint") != row["checkpoint"]
+                or recipe.get("state") != row["state"]
+                or recipe.get("task") != row["task"]
+                or not recipe.get("operation")
+            ):
+                raise ValueError("unbound calibration perturbation")
 
 
 def preflight(root, plan, *, live=True):
@@ -233,13 +319,19 @@ def preflight(root, plan, *, live=True):
     ):
         raise ValueError("bank version and original roster must match")
     entries = bank["entries"]
-    if len(entries) > 8 or plan["kind"] == "source" and entries:
+    if plan["kind"] == "source" and entries:
         raise ValueError("invalid source or recall inventory")
     positive, seen = set(), set()
     for entry in entries:
         if entry["task"] not in cohort["tasks"] or entry["task"]["split"] != "train":
             raise ValueError("bank outside audited TRAIN roster")
-        outcome = read_experience(root, entry["window"], entry["spec"], entry["task"])
+        outcome = read_experience(
+            root,
+            entry["window"],
+            entry["spec"],
+            entry["task"],
+            criteria=entry.get("criteria"),
+        )
         if outcome["key"] in seen:
             raise ValueError("duplicate source evidence")
         seen.add(outcome["key"])
@@ -251,7 +343,7 @@ def preflight(root, plan, *, live=True):
             or source_plan["backbone"] != model
         ):
             raise ValueError("source bank belongs to a different roster or backbone")
-        if outcome["status"] == "positive":
+        if outcome["status"] == "positive" and outcome["policy"] == use_policy(spec):
             positive.add(outcome["source_family"])
     if plan["kind"] == "decision":
         from scenesmith.scene_expert.group_decision import context
@@ -276,39 +368,7 @@ def preflight(root, plan, *, live=True):
         calibration = bound_json(
             root, plan["calibration"], "TRAIN geometry calibration"
         )
-        slices = calibration["slices"]
-        verdicts = []
-        from scenesmith.scene_expert.group_evidence import endpoint
-
-        for row in slices:
-            if row["task"] not in cohort["tasks"] or row["task"]["split"] != "train":
-                raise ValueError("calibration outside TRAIN")
-            report = bound_json(root, row["report"], "calibration report")
-            state = bound_json(root, row["state"], "calibration state")
-            case_pack = report["case_pack"]
-            prompt = case_pack.get("original_task_instruction") or case_pack.get(
-                "task_instruction"
-            )
-            if prompt != row["task"]["prompt"] or case_pack.get("stage") != "furniture":
-                raise ValueError(
-                    "calibration state belongs to another TRAIN assignment"
-                )
-            actual = endpoint(report, state, row["spec"])
-            if (
-                row["spec"]["rule"] != spec["rule"]
-                or row["spec"].get("max_horizontal_aabb_gap_m")
-                != spec.get("max_horizontal_aabb_gap_m")
-                or row["pi_label"] != actual["target"]
-                or actual["raw_state_sha256"]
-                != report["case_pack"]["physics_evidence"]["raw_state_sha256"]
-            ):
-                raise ValueError("calibration geometry or PI judgement differs")
-            verdicts.append(row["pi_label"])
-        if (
-            len({v["state"]["sha256"] for v in slices}) != len(slices)
-            or min(verdicts.count("pass"), verdicts.count("fail")) < 4
-        ):
-            raise ValueError("insufficient independent calibration slices")
+        validate_calibration(root, cohort, spec, calibration)
         context(root, plan)
     if plan["kind"] == "scene":
         from scenesmith.scene_expert.group_scene import validate_deployment
@@ -528,9 +588,11 @@ def run(root, path, args, plan, sha, entries):
                 checkpoint=captured,
                 exit_code=rc,
                 elapsed_sec=monotonic() - started,
-                choice_sha256=reference(root, out / "choice.json")["sha256"]
-                if (out / "choice.json").is_file()
-                else None,
+                choice_sha256=(
+                    reference(root, out / "choice.json")["sha256"]
+                    if (out / "choice.json").is_file()
+                    else None
+                ),
                 windows=[
                     reference(root, p)
                     for p in sorted((out / "windows").glob("*/window.json"))
@@ -617,11 +679,13 @@ def inspect(root, plan, sha, blind=None):
         and (
             bool(r["windows"]) and not r["interrupted_windows"]
             if plan["kind"] == "source"
-            else r["captured"]
-            if plan["kind"] == "checkpoint"
-            else r["decision"]["accounted"]
-            and None not in r["decision"]["labels"]
-            and r["decision"]["choice"]["index"] is not None
+            else (
+                r["captured"]
+                if plan["kind"] == "checkpoint"
+                else r["decision"]["accounted"]
+                and None not in r["decision"]["labels"]
+                and r["decision"]["choice"]["index"] is not None
+            )
         )
         for r in arms.values()
     )
@@ -710,7 +774,12 @@ def batch(root, path):
                     all_known
                     and known
                     and row.get("state") == "completed"
-                    and None not in decision.get("labels", [])
+                    and all(
+                        decision["labels"][i] is not None
+                        for i in decision.get(
+                            "execution_set", range(len(decision.get("labels", [])))
+                        )
+                    )
                     and choice is not None
                 )
                 times[arm] += sum(c.get("service_sec") or 0 for c in costs)
@@ -757,10 +826,12 @@ def batch(root, path):
             scores = row["primary"]["case_outcomes"][p["task"]["task_id"]]
             pairs.append(
                 tuple(
-                    scores[a]["passed"]
-                    if row["primary"]["blind_identity_verified"]
-                    or scores[a]["native_complete"] is False
-                    else None
+                    (
+                        scores[a]["passed"]
+                        if row["primary"]["blind_identity_verified"]
+                        or scores[a]["native_complete"] is False
+                        else None
+                    )
                     for a in ("resample", "verified")
                 )
             )

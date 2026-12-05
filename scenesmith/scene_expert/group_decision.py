@@ -167,12 +167,22 @@ def decision_run(
     for i in range(count):
         slot = output / f"slot_{i:02}"
         slot.mkdir()
+        elapsed = monotonic() - started
         if (
             remaining["tokens"] < budget["model_context_tokens"]
             or min(remaining.values()) <= 0
-            or monotonic() - started >= wall_limit
+            or elapsed >= wall_limit
         ):
-            write_json(slot / "slot.json", dict(index=i, reason="budget_exhausted"))
+            write_json(
+                slot / "slot.json",
+                dict(
+                    index=i,
+                    reason="budget_exhausted",
+                    remaining=dict(remaining),
+                    elapsed_sec=elapsed,
+                    wall_limit=wall_limit,
+                ),
+            )
             continue
         write_json(slot / "snapshot.json", snap)
         seed = budget["seeds"][i]
@@ -281,7 +291,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     )
 
     choice = read_json(output / "choice.json")
-    labels, costs, protections = [], [], []
+    labels, costs, protections, executed = [], [], [], []
     arm = read_json(output / "launch.json")["arm"]
     n = plan["budget"]["resample_slots"] if arm == "resample" else 4
     if choice["slots"] != n:
@@ -414,20 +424,42 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
             protection = (
                 "fail"
                 if "fail" in guards
-                else "pass"
-                if all(x == "pass" for x in guards)
-                else "unknown"
+                else "pass" if all(x == "pass" for x in guards) else "unknown"
             )
             terms = [end["target"], end["physics"], *end["protected"].values()]
             label = (
                 False
                 if "fail" in terms
-                else True
-                if all(x == "pass" for x in terms)
-                else None
+                else True if all(x == "pass" for x in terms) else None
             )
-        elif receipt.get("reason") != "budget_exhausted":
+        elif receipt.get("reason") == "budget_exhausted":
+            budget = plan["budget"]
+            elapsed, limit = receipt.get("elapsed_sec"), receipt.get("wall_limit")
+            stopped = (
+                remaining["tokens"] < budget["model_context_tokens"]
+                or min(remaining.values()) <= 0
+            )
+            clock_ok = (
+                type(elapsed) in (int, float)
+                and 0 <= elapsed <= choice["elapsed_sec"]
+                and type(limit) in (int, float)
+                and 0 < limit <= budget["wall_seconds"]
+            )
+            if (
+                receipt.get("index") == i
+                and receipt.get("remaining") == remaining
+                and clock_ok
+                and (stopped or elapsed >= limit)
+                and {v.name for v in folder.iterdir()} == {"slot.json"}
+            ):
+                costs[-1] = dict(receipt, dispatch="not_started", service_sec=0)
+            else:
+                accounted = False
+        else:
             accounted = False
+            remaining["tokens"] = 0
+        if costs[-1].get("dispatch") != "not_started":
+            executed.append(i)
         labels.append(label)
         protections.append(protection)
     if actual_choice != choice["index"]:
@@ -438,13 +470,27 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     )
     return dict(
         labels=labels,
-        selected_protection=protections[actual_choice]
-        if actual_choice is not None
-        else "unknown",
+        selected_protection=(
+            protections[actual_choice] if actual_choice is not None else "unknown"
+        ),
         accounted=accounted,
         costs=costs,
         choice=choice,
         hint_delivered=bool(prefix and selection["selected"] and selection["text"]),
         prefix_sha256=prefix,
-        bounds=outcome_bounds(labels, choice["index"]),
+        planned_slots=n,
+        execution_set=executed,
+        bounds=(
+            outcome_bounds(
+                [labels[i] for i in executed],
+                executed.index(actual_choice) if actual_choice is not None else None,
+            )
+            if executed
+            else dict(
+                oracle=[0, 0],
+                selected=[0, 0],
+                no_candidate=[1, 1],
+                selection_loss=[0, 0],
+            )
+        ),
     )
