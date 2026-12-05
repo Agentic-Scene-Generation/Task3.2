@@ -56,6 +56,8 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dataset-dir", type=Path)
     parser.add_argument("--model", default="")
+    parser.add_argument("--require-group-first-action", action="store_true",
+                        help="Require v10 single-intervention evidence for every research pair")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--resume-from-checkpoint", default="")
     parser.add_argument(
@@ -523,6 +525,8 @@ def main() -> int:
     config = apply_training_profile(load_training_config(args.config), args.profile)
     data_cfg = config.setdefault("data", {})
     train_cfg = config.setdefault("training", {})
+    if args.require_group_first_action:
+        config.setdefault("data", {})["require_group_first_action"] = True
     dataset_dir = args.dataset_dir or Path(str(data_cfg.get("dataset_dir", "")))
     if args.output_dir:
         train_cfg["output_dir"] = str(args.output_dir)

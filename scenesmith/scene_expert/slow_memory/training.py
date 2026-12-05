@@ -246,6 +246,24 @@ def validate_training_request(
                     errors.append("dataset was not exported with the configured research roster")
             except (OSError, AttributeError, ValueError) as error:
                 errors.append(f"invalid research roster: {error}")
+    if data_cfg.get("require_group_first_action") or manifest.get("attribution") == "sceneexpert.single_group_action.v1":
+        if profile not in RESEARCH_PROFILES:
+            errors.append("group attribution requires a research profile")
+        from scenesmith.scene_expert.slow_memory.group_attribution import validate_attribution
+        for name in ("train","validation"):
+            source = dataset_dir / (name + ".jsonl")
+            if source.is_file():
+                for number,line in enumerate(source.read_text(encoding="utf8").splitlines(),1):
+                    if not line.strip():
+                        continue
+                    try:
+                        from scenesmith.scene_expert.replay_provenance import bound_json
+                        pair = DPOPreferencePair.model_validate_json(line)
+                        spec = bound_json(dataset_dir.resolve(), manifest["group_specs"][pair.task_id],
+                                          "frozen task-specific group criteria")
+                        validate_attribution(pair, spec)
+                    except (OSError,ValueError,TypeError,IndexError,KeyError) as exc:
+                        errors.append(f"group first-action attribution {name} line {number}: {exc}")
     validation = validate_dataset_dir(
         dataset_dir,
         expected_policy=PARETO_POLICY if research else None,
