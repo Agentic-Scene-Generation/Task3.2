@@ -3633,6 +3633,11 @@ class IndoorSceneGenerationExperiment(BaseExperiment):
                             cfg=cfg_dict, output_name=name, include_object_types=types
                         )
 
+                    if os.getenv("SCENEEXPERT_GROUP_DEPLOY") == "1" and snapshot_count == len(snapshots):
+                        from scenesmith.scene_expert.group_scene import measure_final_group
+
+                        measure_final_group(scene_dir, rooms, cfg_dict)
+
                     # Verify only after canonical artifacts exist. Deterministic
                     # quality rejection must never erase the evidence needed to
                     # diagnose or render the terminal scene.

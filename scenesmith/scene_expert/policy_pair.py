@@ -484,6 +484,7 @@ def _command(
         "RUN_ID": run_id,
         "OUTPUT_ROOT": str(output),
         "SCENEEXPERT_EXPERIMENT": "ablation_5_qwen3_full",
+        "SCENEEXPERT_GROUP_OUTPUT": "",
         "SCENEEXPERT_MEMORY_DIR": str(frozen["memory"].parent),
         "SCENEEXPERT_MEMORY_READ_ONLY": "true",
         "SCENEEXPERT_COMPONENT_MEMORY_WRITER_ENABLED": "false",
@@ -1479,6 +1480,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             return 0 if report["comparisons"]["C>B"]["opportunity_gate_met"] else 3
         if args.inspect_batch:
+            from scenesmith.scene_expert.group_trial import BATCH, batch
+            if _load(args.inspect_batch).get("schema_version") == BATCH:
+                report = batch(root, args.inspect_batch)
+                print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+                return 0 if report["ready"] else 3
             from scenesmith.scene_expert.policy_batch import inspect_policy_batch
 
             report = inspect_policy_batch(root, args.inspect_batch)
@@ -1491,6 +1497,9 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(plan, dict):
             raise ValueError("pair plan must be a JSON object")
         plan_sha = hashlib.sha256(raw_plan).hexdigest()
+        if plan.get("schema_version") == "sceneexpert.group_trial.v1":
+            from scenesmith.scene_expert.group_trial import dispatch
+            return dispatch(root, args, plan, plan_sha)
         if args.inspect:
             inspected = inspect_policy_pair(root, args.plan, args.blinded_review)
             report = inspected.report

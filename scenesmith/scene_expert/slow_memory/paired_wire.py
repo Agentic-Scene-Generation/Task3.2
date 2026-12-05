@@ -59,7 +59,12 @@ def wrap_pair_provider(provider: Any) -> Any:
 def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
     """Keep the normal SDK client unchanged when collection is disabled."""
     destination = _target.get()
-    if destination is None and not dispatch_hooks:
+    import os
+    playback = None
+    if os.getenv("SCENEEXPERT_GROUP_OUTPUT"):
+        from scenesmith.scene_expert.group_scene import transport
+        playback = transport()
+    if destination is None and not dispatch_hooks and playback is None:
         return {}
     from openai import DefaultAsyncHttpxClient
 
@@ -88,4 +93,16 @@ def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
     hooks = dict(dispatch_hooks or {})
     if destination is not None:
         hooks["request"] = [on_request, *hooks.get("request", [])]
-    return {"http_client": DefaultAsyncHttpxClient(event_hooks=hooks)}
+    if os.environ.get("SCENEEXPERT_GROUP_METER") and destination is not None:
+        from scenesmith.scene_expert.slow_memory.paired import read_json
+        path = Path(os.environ["SCENEEXPERT_GROUP_METER"]) / "http_bodies.json"
+        async def archive_response(response):
+            if not response.request.url.path.endswith("/chat/completions") or response.status_code != 200:
+                return
+            await response.aread()
+            records = read_json(path) if path.is_file() else []
+            records.append(dict(request=json.loads(response.request.content),response=response.json()))
+            write_json(path,records)
+        hooks["response"] = [*hooks.get("response",[]),archive_response]
+    options = {"transport":playback()} if playback is not None else {}
+    return {"http_client": DefaultAsyncHttpxClient(event_hooks=hooks,**options)}

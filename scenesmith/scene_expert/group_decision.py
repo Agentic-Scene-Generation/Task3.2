@@ -1,0 +1,450 @@
+"""Independent native replay slots and partially identified decision outcomes."""
+
+from __future__ import annotations
+
+from itertools import product
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+from time import monotonic
+
+from scenesmith.scene_expert.group_evidence import endpoint
+from scenesmith.scene_expert.group_memory import select_hints
+from scenesmith.scene_expert.group_meter import service_cost
+from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
+from scenesmith.scene_expert.slow_memory.paired import (
+    copy_scene_tree,
+    digest,
+    read_json,
+    tree_hashes,
+    write_json,
+)
+
+
+def outcome_bounds(labels: list, selected: int | None) -> dict:
+    """Sharp binary bounds, preserving S <= O even when the selection is unknown."""
+    if (
+        not labels
+        or len(labels) > 12
+        or any(x is not None and type(x) is not bool for x in labels)
+    ):
+        raise ValueError("invalid candidate outcome inventory")
+    if selected is not None and (
+        type(selected) is not int or not 0 <= selected < len(labels)
+    ):
+        raise ValueError("selection is outside the scheduled slots")
+    points = set()
+    for complete in product(*[(0, 1) if x is None else (int(x),) for x in labels]):
+        oracle = max(complete)
+        for s in [complete[selected]] if selected is not None else {0, *complete}:
+            points.add((oracle, s, 1 - oracle, oracle - s))
+    return {
+        key: [min(v), max(v)]
+        for key, v in zip(
+            ("oracle", "selected", "no_candidate", "selection_loss"), zip(*points)
+        )
+    }
+
+
+def context(root: Path, plan: dict) -> tuple:
+    """Verify saved native snapshot, decision-time request and initial geometry."""
+    from scenesmith.scene_expert.slow_memory.paired_provenance import (
+        verify_pair_code_provenance,
+    )
+
+    source = bound_file(root, plan["snapshot"], "native decision snapshot").parent
+    from scenesmith.scene_expert.group_trial import (
+        check_assignment,
+        inspect,
+        output_dir,
+    )
+
+    ref = plan["checkpoint_plan"]
+    parent = bound_json(root, ref, "frozen development acquisition")
+    if (
+        parent["kind"] != "checkpoint"
+        or parent["arm_order"] != ["capture"]
+        or any(
+            parent[k] != plan[k]
+            for k in ("task", "spec", "cohort", "backbone", "endpoint", "source_files")
+        )
+    ):
+        raise ValueError("native checkpoint belongs to another allocation")
+    check_assignment(root, parent)
+    reviewed = inspect(root, parent, ref["sha256"])
+    if (
+        not reviewed["ready"]
+        or source != output_dir(root, parent, "capture") / "decision_checkpoint"
+    ):
+        raise ValueError("source is outside the completed development acquisition")
+    originals = reviewed["arms"]["capture"]["terminal"]["checkpoint"]
+    if any(
+        plan[k] != originals[k]
+        for k in ("snapshot", "request", "observation", "boundary")
+    ):
+        raise ValueError("decision checkpoint refs differ from sealed acquisition")
+    snap = bound_json(root, plan["snapshot"], "native decision snapshot")
+    wire = bound_json(root, plan["request"], "native first request")
+    observation = bound_json(root, plan["observation"], "native prestate measurement")
+    boundary = bound_json(root, plan["boundary"], "native decision boundary")
+    if (
+        snap.get("decision_boundary") != "first_mutation"
+        or not isinstance(snap["input"], list)
+        or digest(snap["state"])
+        != observation["case_pack"]["physics_evidence"]["raw_state_sha256"]
+        or boundary["wire_request_sha256"] != digest(wire)
+        or boundary["sdk_input_sha256"] != digest(snap["input"])
+        or snap.get("model") != wire.get("model")
+        or wire["model"] != plan["backbone"]["base_model_alias"]
+        or not wire.get("messages")
+        or not wire.get("tools")
+        or snap.get("shadow_sampling")
+        or (
+            observation["case_pack"].get("original_task_instruction")
+            or observation["case_pack"].get("task_instruction")
+        )
+        != plan["task"]["prompt"]
+    ):
+        raise ValueError(
+            "snapshot, prompt, tools or prestate proof differs from assignment"
+        )
+    proof = bound_json(root, originals["proof"], "native checkpoint proof")
+    if (
+        proof["report_sha256"] != digest(observation)
+        or proof["raw_state_sha256"] != proof["evaluation_state_sha256"]
+        or proof["raw_state_sha256"] != digest(snap["state"])
+    ):
+        raise ValueError("checkpoint measurement is not bound to native state")
+    if tree_hashes(source / "input_scene") != snap["files"]:
+        raise ValueError("restorable scene files changed")
+    verify_pair_code_provenance(snap["code_provenance"], repo_root=root)
+    return source, snap, wire, observation
+
+
+def decision_run(
+    root: Path,
+    plan: dict,
+    output: Path,
+    arm: str,
+    bank: list,
+    *,
+    env: dict,
+    hard_limit: int,
+) -> None:
+    """Run each supported shadow in a fresh process with an independently restored scene."""
+    from scenesmith.scene_expert.slow_memory.candidate_pool import pool_policy
+
+    source, snap, wire, observation = context(root, plan)
+    tools = {
+        t["function"]["name"] for t in wire["tools"] if t.get("type") == "function"
+    }
+    hint = select_hints(
+        root,
+        plan,
+        bank,
+        arm,
+        observation["case_pack"]["scene_geometry"]["objects"],
+        tools,
+    )
+    write_json(output / "selection.json", hint)
+    # Both the SDK input and the independently checked HTTP body carry the same addition.
+    if hint["text"]:
+        message = {"role": "user", "content": hint["text"]}
+        snap = dict(snap, input=[*snap["input"], message])
+        wire = dict(wire, messages=[*wire["messages"], message])
+    snap = dict(snap, candidate_pool=pool_policy(4))
+    budget = plan["budget"]
+    count = budget["resample_slots"] if arm == "resample" else 4
+    wall_limit = min(budget["wall_seconds"], hard_limit)
+    started = monotonic()
+    remaining = dict(
+        tokens=budget["tokens"],
+        model_calls=budget["model_calls"],
+        tool_calls=budget["tool_calls"],
+    )
+    chosen = None
+    for i in range(count):
+        slot = output / f"slot_{i:02}"
+        slot.mkdir()
+        if (
+            remaining["tokens"] < budget["model_context_tokens"]
+            or min(remaining.values()) <= 0
+            or monotonic() - started >= wall_limit
+        ):
+            write_json(slot / "slot.json", dict(index=i, reason="budget_exhausted"))
+            continue
+        write_json(slot / "snapshot.json", snap)
+        seed = budget["seeds"][i]
+        write_json(
+            slot / "reservation.json",
+            dict(
+                remaining,
+                seed=seed,
+                model_context_tokens=budget["model_context_tokens"],
+            ),
+        )
+        write_json(slot / "A/first_request.json", dict(wire, seed=seed))
+        copy_scene_tree(source / "input_scene", slot / "input_scene")
+        env = dict(
+            env,
+            SCENEEXPERT_GROUP_METER=str(slot),
+            SCENEEXPERT_GROUP_OUTPUT="",
+            SCENEEXPERT_ROUTING_CAPTURE_ROOT="",
+        )
+        command = [
+            sys.executable,
+            str(root / "scripts/collect_sceneexpert_initial_pairs.py"),
+            "--worker-group",
+            str(slot),
+            "--worker-candidate",
+            "B",
+        ]
+        t = monotonic()
+        try:
+            with (slot / "worker.log").open("xb") as stream:
+                rc = subprocess.run(
+                    command,
+                    cwd=root,
+                    env=env,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    timeout=max(1, wall_limit - (t - started)),
+                ).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+        facts = dict(index=i, exit_code=rc, elapsed_sec=monotonic() - t)
+        # Commit the online choice before opening any independent endpoint report.
+        payload_path = slot / "B/candidate_payload.json"
+        if rc == 0 and payload_path.is_file():
+            payload = read_json(payload_path)
+            trace = payload["agent_trace"]
+            calls = trace["raw_responses"]
+            usage = [r.get("usage", {}).get("total_tokens") for r in calls]
+            facts["model_calls"] = len(calls)
+            facts["tool_calls"] = len(trace["tool_calls"])
+            facts["tokens"] = (
+                sum(usage)
+                if usage and all(type(x) is int and x >= 0 for x in usage)
+                else None
+            )
+            service = service_cost(slot)
+            facts["http_bodies_sha256"] = hashlib.sha256(
+                (slot / "http_bodies.json").read_bytes()
+            ).hexdigest()
+            facts["service_sec"] = service["service_sec"] if service else None
+            if not service or any(facts[k] != service[k] for k in remaining):
+                raise ValueError("slot service and SDK accounting disagree")
+            if facts["tokens"] is not None:
+                for key in remaining:
+                    remaining[key] -= facts[key]
+            else:
+                remaining["tokens"] = 0
+            from scenesmith.scene_expert.memory.placement_execution import (
+                DesignerAudit,
+                furniture_mutations,
+            )
+
+            facts["payload_sha256"] = hashlib.sha256(
+                payload_path.read_bytes()
+            ).hexdigest()
+            actions, complete = furniture_mutations(
+                DesignerAudit(str(payload_path), facts["payload_sha256"], payload)
+            )
+            if (
+                chosen is None
+                and actions
+                and complete
+                and facts["tokens"] is not None
+                and min(remaining.values()) >= 0
+            ):
+                chosen = i
+        else:
+            remaining["tokens"] = 0  # Unknown cost cannot finance further sampling.
+        write_json(slot / "slot.json", facts)
+    write_json(
+        output / "choice.json",
+        dict(
+            index=chosen,
+            slots=count,
+            selector="first_completed_with_successful_mutation_within_budget.v1",
+            remaining=remaining,
+            elapsed_sec=monotonic() - started,
+        ),
+    )
+
+
+def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
+    """Read native slot originals, including unexecuted and failed attempts."""
+    from scenesmith.scene_expert.slow_memory.paired_scoring import (
+        validate_scoring_proof,
+    )
+
+    choice = read_json(output / "choice.json")
+    labels, costs, protections = [], [], []
+    arm = read_json(output / "launch.json")["arm"]
+    n = plan["budget"]["resample_slots"] if arm == "resample" else 4
+    if choice["slots"] != n:
+        raise ValueError("candidate schedule differs from the allocated arm")
+    _, original, expected_wire, observation = context(root, plan)
+    bank = bound_json(root, plan["bank"], "frozen bank")["entries"]
+    tools = {
+        item["function"]["name"]
+        for item in expected_wire["tools"]
+        if item["type"] == "function"
+    }
+    selection = select_hints(
+        root,
+        plan,
+        bank,
+        arm,
+        observation["case_pack"]["scene_geometry"]["objects"],
+        tools,
+    )
+    if selection != read_json(output / "selection.json"):
+        raise ValueError("online hint selection differs from frozen replay")
+    if selection["text"]:
+        message = {"role": "user", "content": selection["text"]}
+        expected_wire = dict(
+            expected_wire, messages=[*expected_wire["messages"], message]
+        )
+        original = dict(original, input=[*original["input"], message])
+    from scenesmith.scene_expert.slow_memory.candidate_pool import pool_policy
+    from scenesmith.scene_expert.memory.placement_execution import (
+        DesignerAudit,
+        furniture_mutations,
+    )
+
+    original = dict(original, candidate_pool=pool_policy(4))
+    remaining = {k: plan["budget"][k] for k in ("tokens", "model_calls", "tool_calls")}
+    actual_choice = None
+    accounted = True
+    prefix = None
+    for i in range(n):
+        folder = output / f"slot_{i:02}"
+        receipt = read_json(folder / "slot.json")
+        costs.append(receipt)
+        label, protection = None, "unknown"
+        if receipt.get("exit_code") == 0:
+            dest = folder / "B"
+            wire = read_json(dest / "first_request.json")
+            seed = plan["budget"]["seeds"][i]
+            if read_json(folder / "reservation.json") != dict(
+                remaining,
+                seed=seed,
+                model_context_tokens=plan["budget"]["model_context_tokens"],
+            ):
+                raise ValueError(
+                    "slot reservation differs from remaining native budget"
+                )
+            sig = digest({k: v for k, v in wire.items() if k != "seed"})
+            if (
+                wire != dict(expected_wire, seed=seed)
+                or read_json(folder / "snapshot.json") != original
+                or wire != read_json(folder / "A/first_request.json")
+                or prefix not in (None, sig)
+            ):
+                raise ValueError("actual candidate requests differ")
+            prefix = sig
+            result = read_json(dest / "result.json")
+            raw = read_json(dest / "raw_state.json")
+            if digest(raw) != result["raw_state_hash"] or result[
+                "snapshot_hash"
+            ] != digest(read_json(folder / "snapshot.json")):
+                raise ValueError("candidate result refers to another state or snapshot")
+            payload_path = dest / "candidate_payload.json"
+            payload_sha = hashlib.sha256(payload_path.read_bytes()).hexdigest()
+            if (
+                result.get("status") != "completed"
+                or result.get("candidate_payload_sha256") != payload_sha
+                or receipt.get("payload_sha256") != payload_sha
+                or tree_hashes(dest / "raw_scene") != result["raw_files"]
+                or result["returned_state_hash"]
+                != digest(read_json(dest / "returned_state.json"))
+                or result["safety_hash"] != digest(read_json(dest / "safety.json"))
+            ):
+                raise ValueError("slot originals differ from the native result")
+            payload = read_json(payload_path)
+            trace = payload["agent_trace"]
+            usage = [
+                r.get("usage", {}).get("total_tokens") for r in trace["raw_responses"]
+            ]
+            usage_ok = bool(usage) and all(type(x) is int and x >= 0 for x in usage)
+            measured = dict(
+                model_calls=len(usage),
+                tool_calls=len(trace["tool_calls"]),
+                tokens=sum(usage) if usage_ok else None,
+            )
+            if any(receipt.get(k) != v for k, v in measured.items()):
+                raise ValueError("slot usage differs from native result")
+            records = read_json(folder / "http_bodies.json")
+            if (
+                not records
+                or records[0]["request"] != wire
+                or len(records) != len(usage)
+                or receipt.get("http_bodies_sha256")
+                != hashlib.sha256(
+                    (folder / "http_bodies.json").read_bytes()
+                ).hexdigest()
+            ):
+                raise ValueError("slot native response inventory differs")
+            service = service_cost(folder)
+            if service is None or service != dict(
+                measured, service_sec=receipt.get("service_sec")
+            ):
+                raise ValueError("missing native per-request costs")
+            accounted &= usage_ok
+            if usage_ok:
+                for key, val in measured.items():
+                    remaining[key] -= val
+            actions, complete = furniture_mutations(
+                DesignerAudit(str(payload_path), payload_sha, payload)
+            )
+            if (
+                actual_choice is None
+                and accounted
+                and min(remaining.values()) >= 0
+                and actions
+                and complete
+            ):
+                actual_choice = i
+            validate_scoring_proof(dest, result)
+            end = endpoint(read_json(dest / "report.json"), raw, plan["spec"])
+            guards = [end["physics"], *end["protected"].values()]
+            protection = (
+                "fail"
+                if "fail" in guards
+                else "pass"
+                if all(x == "pass" for x in guards)
+                else "unknown"
+            )
+            terms = [end["target"], end["physics"], *end["protected"].values()]
+            label = (
+                False
+                if "fail" in terms
+                else True
+                if all(x == "pass" for x in terms)
+                else None
+            )
+        elif receipt.get("reason") != "budget_exhausted":
+            accounted = False
+        labels.append(label)
+        protections.append(protection)
+    if actual_choice != choice["index"]:
+        raise ValueError("recorded online choice differs from frozen selector")
+    accounted &= (
+        min(remaining.values()) >= 0
+        and choice["elapsed_sec"] <= plan["budget"]["wall_seconds"]
+    )
+    return dict(
+        labels=labels,
+        selected_protection=protections[actual_choice]
+        if actual_choice is not None
+        else "unknown",
+        accounted=accounted,
+        costs=costs,
+        choice=choice,
+        hint_delivered=bool(prefix and selection["selected"] and selection["text"]),
+        prefix_sha256=prefix,
+        bounds=outcome_bounds(labels, choice["index"]),
+    )

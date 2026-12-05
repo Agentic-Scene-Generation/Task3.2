@@ -1,0 +1,549 @@
+"""Fail-closed SceneRSI controls with minimal, offline native-shaped fixtures."""
+
+import copy
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+from scenesmith.scene_expert import group_trial as trial
+from scenesmith.scene_expert.group_capture import reference
+from scenesmith.scene_expert.group_census import SOURCE, census
+from scenesmith.scene_expert.group_decision import outcome_bounds
+from scenesmith.scene_expert.group_delivery import audit_files, binding
+from scenesmith.scene_expert.group_evidence import endpoint
+from scenesmith.scene_expert.slow_memory.paired import digest, write_json
+from scenesmith.scenebenchmark_critic.core.surround import RULE
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def write(root, name, value):
+    path = root / name
+    write_json(path, value)
+    return reference(root, path)
+
+
+def test_census_keeps_source_annotation():
+    rows = census(ROOT / SOURCE)
+    assert rows["hard_six_chairs_table_ids"] == ["396", "401", "406", "407", "433"]
+    assert rows["rows"] == 500 and rows["hard_surround_rows"] == 17
+    assert rows["id_gt_100"] == dict(easy=109, medium=160, hard=130)
+
+
+def test_coupled_unknown_bounds_and_selector_loss():
+    assert outcome_bounds([True, None], 1) == dict(
+        oracle=[1, 1], selected=[0, 1], no_candidate=[0, 0], selection_loss=[0, 1]
+    )
+    assert outcome_bounds([False, True], 0)["selection_loss"] == [1, 1]
+    assert outcome_bounds([False, False], 0)["no_candidate"] == [1, 1]
+    assert outcome_bounds([None, False], 0)["selection_loss"] == [0, 0]
+    with pytest.raises(ValueError):
+        outcome_bounds([True], 1)
+
+
+def group_fixture(radius=1):
+    objects = []
+    for i, key in enumerate(["table", "a", "b", "c"]):
+        angle = math.tau * i / 3
+        x, y = (radius * math.cos(angle), radius * math.sin(angle)) if i else (0, 0)
+        category = "chair" if i else "table"
+        objects.append(
+            dict(
+                id=key,
+                category=category,
+                category_norm=category,
+                name=category,
+                bbox_world=dict(
+                    center=[x, y, 0],
+                    min=[x - 0.4, y - 0.4, 0],
+                    max=[x + 0.4, y + 0.4, 1],
+                ),
+            )
+        )
+    raw = {"objects": {o["id"]: o for o in objects}}
+    rule = dict(
+        constraint_id="ring",
+        stage="furniture",
+        relation="surround",
+        strength="hard",
+        source="explicit_prompt",
+        subjects=dict(category="chair", count=3, quantifier="exactly"),
+        targets=dict(category="table", count=1, quantifier="exactly"),
+    )
+    spec = dict(
+        rule=RULE,
+        constraint=rule,
+        constraint_id="ring",
+        protected_checks=["aisle"],
+        max_horizontal_aabb_gap_m=0.5,
+    )
+    native = dict(
+        relation_type="surround",
+        evidence=dict(intent_constraint=rule),
+        scoring_tier="core",
+        label="pass",
+        contract_state="evaluated",
+        primary_object="table",
+        related_objects=["a", "b", "c"],
+        check_id="intent_extension__ring__table",
+    )
+    report = dict(
+        case_pack=dict(
+            intent_contract=dict(constraints=[rule]),
+            scene_geometry={"objects": objects},
+            physics_evidence=dict(
+                available=True, collisions=[], raw_state_sha256=digest(raw)
+            ),
+        ),
+        results=[
+            native,
+            dict(
+                check_id="aisle",
+                scoring_tier="core",
+                label="pass",
+                contract_state="evaluated",
+            ),
+        ],
+    )
+    return report, raw, spec
+
+
+def test_scale_and_contrary_native_evidence():
+    report, raw, spec = group_fixture(radius=1)
+    assert endpoint(report, raw, spec)["target"] == "pass"
+    report, raw, spec = group_fixture(radius=10)
+    result = endpoint(report, raw, spec)
+    assert result["geometry"]["label"] == "pass" and result["target"] == "fail"
+    report["results"][0]["label"] = "fail"
+    with pytest.raises(ValueError, match="conflicts"):
+        endpoint(report, raw, spec)
+    report["results"] = []
+    assert endpoint(report, raw, spec)["target"] == "unknown"
+    assert endpoint(report, raw, spec)["protected"] == {"aisle": "unknown"}
+
+
+def source_plan(root):
+    src = root / SOURCE
+    src.parent.mkdir(parents=True)
+    src.write_bytes((ROOT / SOURCE).read_bytes())
+    item = census(src)["candidates"][0]
+    task = dict(
+        namespace="sceneeval500",
+        task_id=item["task_id"],
+        prompt=item["description"],
+        raw_row_sha256=item["raw_row_sha256"],
+        family="fixture_family",
+        split="train",
+        exposure="train",
+    )
+    roster = write(
+        root,
+        "inputs/cohort.json",
+        dict(tasks=[task], assignments={"s1": ["source", task["family"], ["collect"]]}),
+    )
+    return dict(
+        schema_version=trial.SCHEMA,
+        pair_id="s1",
+        kind="source",
+        arm_order=["collect"],
+        task=task,
+        cohort=roster,
+    )
+
+
+def test_cohort_identity_and_exposure(tmp_path):
+    plan = source_plan(tmp_path)
+    trial.check_assignment(tmp_path, plan)
+    bad = copy.deepcopy(plan)
+    bad["task"]["family"] = "other"
+    with pytest.raises(ValueError, match="outside"):
+        trial.check_assignment(tmp_path, bad)
+    bad["kind"] = "stream"
+    with pytest.raises(ValueError, match="unsupported"):
+        trial.check_assignment(tmp_path, bad)
+
+
+def test_assigned_package_roundtrip_and_wrong_batch(tmp_path):
+    from scenesmith.scene_expert.review_package import package_results, verify_package
+
+    p = source_plan(tmp_path)
+    ref = write(tmp_path, "inputs/p.json", p)
+    plan = tmp_path / ref["path"]
+    batch = dict(
+        schema_version=trial.BATCH, kind="source", cohort=p["cohort"], plans=[ref]
+    )
+    a = tmp_path / "tmp/sceneexpert_loop/derived/audit"
+    a.mkdir(parents=True)
+    (a / "plan.json").write_bytes(plan.read_bytes())
+    write_json(a / "batch.json", batch)
+    (a / "worker_worker.exit").write_text("3")
+    run = "s1_collect"
+    coll = tmp_path / "outputs/slow_memory" / run
+    write_json(coll / "launch.json", {"arm": "collect"})
+    archive = tmp_path / "delivery.tgz"
+    package_results(
+        project_root=tmp_path, run_id=run, output=archive, plan=plan, audit_root=a
+    )
+    assert verify_package(archive, plan=plan, project_root=tmp_path)[
+        "integrity_verified"
+    ]
+    with pytest.raises(ValueError):
+        audit_files(tmp_path, a, plan, "s1_verified")
+    batch["plans"] = []
+    with pytest.raises(ValueError, match="roster"):
+        binding(tmp_path, run, plan.read_bytes(), json.dumps(batch).encode())
+
+
+def test_scene_replays_only_the_exact_registered_wire():
+    from scenesmith.scene_expert.group_scene import Playback
+
+    wire = {
+        "model": "base",
+        "messages": [{"role": "user", "content": "place"}],
+        "tools": [{"name": "move"}],
+    }
+    hint = {"role": "user", "content": "inspect sector"}
+    follow = {"role": "tool", "content": "moved", "tool_call_id": "native-id"}
+
+    def request(*messages):
+        return dict(wire, seed=3, messages=[*wire["messages"], hint, *messages])
+
+    saved = [
+        dict(request=request(), response={"id": "first"}),
+        dict(request=request(follow), response={"id": "last"}),
+    ]
+    replay = Playback(saved, hint["content"], 3, wire)
+    assert replay.reply(dict(wire, tools=[])) is None
+    assert replay.reply(wire) == {"id": "first"}
+    with pytest.raises(ValueError, match="follow-up"):
+        replay.reply(
+            dict(wire, messages=[*wire["messages"], dict(follow, content="failed")])
+        )
+    assert replay.reply(dict(wire, messages=[*wire["messages"], follow])) == {
+        "id": "last"
+    }
+    with pytest.raises(ValueError, match="unregistered"):
+        replay.reply(wire)
+
+
+def ready_source(tmp_path):
+    from scenesmith.scene_expert.slow_memory.paired import EXPECTED_MODEL
+
+    p = source_plan(tmp_path)
+    row = census(tmp_path / SOURCE)["candidates"][0]
+    _, _, spec = group_fixture()
+    spec["constraint"]["subjects"]["category"] = "armchair"
+    spec["constraint"]["targets"]["category"] = "coffee_table"
+    spec["constraint"]["evidence_span"] = row["description"].split(".")[0]
+    spec["official_group"] = row["groups"][0]["original"]
+    refs = []
+    for filename in sorted(trial.CODE):
+        target = tmp_path / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / filename).read_bytes())
+        refs.append(reference(tmp_path, target))
+    p.update(
+        spec=spec,
+        source_files=refs,
+        backbone=dict(
+            base_model_alias=EXPECTED_MODEL,
+            base_model_sha256="1" * 64,
+            adapter_sha256=None,
+        ),
+        endpoint="http://localhost:8080/v1",
+        budget=dict(
+            tokens=10000,
+            model_calls=10,
+            tool_calls=10,
+            wall_seconds=60,
+            resample_slots=4,
+            hint_chars=512,
+            required_free_bytes=1,
+        ),
+        bank=write(
+            tmp_path,
+            "inputs/bank.json",
+            dict(
+                schema_version="sceneexpert.group_bank.v1",
+                cohort=p["cohort"],
+                entries=[],
+            ),
+        ),
+    )
+    return p, row
+
+
+def test_normally_dispatched_source_and_missing_model_receipt(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    p, row = ready_source(tmp_path)
+    original = write(tmp_path, "inputs/source.json", p)
+    args = SimpleNamespace(inspect=False, run=False, plan=tmp_path / original["path"])
+    assert trial.dispatch(tmp_path, args, p, original["sha256"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert (
+        dry["ready"]
+        and dry["runs"][0][dry["runs"][0].index("--scenes") + 1] == row["task_id"]
+    )
+    changed = copy.deepcopy(p)
+    changed["spec"]["constraint"]["subjects"]["count"] = 6
+    with pytest.raises(ValueError, match="official annotation"):
+        trial.preflight(tmp_path, changed)
+    with pytest.raises(KeyError):
+        trial.model_load(tmp_path, p, original["sha256"], "collect", {})
+    with pytest.raises(ValueError, match="authorization"):
+        trial.validate_launch(p, original["sha256"], "verified", {}, {})
+
+
+def test_full_scene_keeps_failure_and_unreached_intervention(tmp_path):
+    from scenesmith.scene_expert.group_scene import (
+        assigned_scene,
+        reviewed_scene,
+        scene_artifacts,
+    )
+
+    p = dict(
+        kind="scene",
+        scope="frozen_decision_downstream_transfer",
+        schema_version=trial.SCHEMA,
+        arm_order=["verified", "resample"],
+        pair_id="test",
+        task=dict(task_id="406", prompt="fixture"),
+    )
+    case = assigned_scene(p)
+    out = trial.output_dir(tmp_path, p, "verified")
+    out.mkdir(parents=True)
+    (out / "assigned_cases.csv").write_text(
+        "batch_id,scene_index,prompt,case_id,critic_goal\nbatch_407,406,fixture,406,test\n"
+    )
+    write_json(
+        case.artifacts(out)["status"],
+        dict(scene_id=406, prompt="fixture", status="failed"),
+    )
+    arms = {
+        "resample": dict(state="unknown"),
+        "verified": dict(
+            state="native_failure",
+            terminal=dict(exit_code=5, artifacts=scene_artifacts(tmp_path, p, out)),
+        ),
+    }
+    r = reviewed_scene(tmp_path, p, "a" * 64, arms, None)
+    scores = r["primary"]["case_outcomes"]["406"]
+    assert (
+        scores["verified"]["passed"] is False and not r["arms"]["verified"]["deployed"]
+    )
+    assert scores["resample"]["passed"] is None and not r["ready"]
+
+
+def test_fixture_from_operation_to_immutable_bank_and_live_selection(tmp_path):
+    """Construct software fixtures only, then exercise the same readers used on native runs."""
+    from concurrent.futures import ThreadPoolExecutor
+    from scenesmith.scene_expert.group_bank import freeze
+    from scenesmith.scene_expert.group_memory import select_hints
+
+    p, _ = ready_source(tmp_path)
+    task, spec = p["task"], p["spec"]
+    out = trial.output_dir(tmp_path, p, "collect")
+    ref = write(tmp_path, "inputs/allocation_plan.json", p)
+    write_json(out / "plan.json", p)
+    ids = dict(
+        arm="collect",
+        plan_sha256=ref["sha256"],
+        worker_uid="fixture-worker",
+        job_uid="fixture-job",
+    )
+    launch = dict(**ids, run_id=out.name)
+    write_json(out / "launch.json", launch)
+    write_json(
+        out / "approval.json",
+        dict(
+            approved=True,
+            scope="one_group_trial_arm_per_acp_job",
+            authorized_arms=["collect"],
+            plan_sha256=ref["sha256"],
+        ),
+    )
+    load = write(
+        tmp_path,
+        "inputs/load.json",
+        dict(
+            **ids,
+            **p["backbone"],
+            endpoint=p["endpoint"],
+            loaded=True,
+            schema_version="sceneexpert.native_model_load.v1",
+        ),
+    )
+    write_json(
+        out / "allocation.json",
+        dict(
+            **ids,
+            model_load=load,
+            gpu_count=1,
+            replicas=1,
+            restarts=0,
+            hard_limit_sec=50,
+        ),
+    )
+    base = out / "windows/op"
+    record = dict(
+        schema_version="sceneexpert.group_window.v1",
+        run_id=out.name,
+        plan_sha256=ref["sha256"],
+        task=task,
+        spec=spec,
+        rule=RULE,
+    )
+    hashes = {}
+    for side in ("before", "after"):
+        report, raw, _ = group_fixture()
+        objects = report["case_pack"]["scene_geometry"]["objects"]
+        for o in objects:
+            o["category"] = o["category_norm"] = (
+                "armchair" if o["id"] != "table" else "coffee_table"
+            )
+        if side == "before":
+            for j, o in enumerate(objects[1:], 1):
+                o["bbox_world"] = dict(
+                    center=[j, 0, 0], min=[j - 0.4, -0.4, 0], max=[j + 0.4, 0.4, 1]
+                )
+        label = "fail" if side == "before" else "pass"
+        report["case_pack"]["intent_contract"]["constraints"] = [spec["constraint"]]
+        report["results"][0].update(
+            evidence={"intent_constraint": spec["constraint"]}, label=label
+        )
+        raw["objects"] = {o["id"]: o for o in objects}
+        hashes[side] = digest(raw)
+        case = report["case_pack"]
+        case.update(original_task_instruction=task["prompt"], stage="furniture")
+        physics = case["physics_evidence"]
+        physics.update(
+            source_phase="sceneexpert_raw_candidate",
+            raw_state_sha256=digest(raw),
+            scene_hash=digest(objects),
+        )
+        proof = dict(
+            report_sha256=digest(report),
+            physics_sha256=digest(physics),
+            raw_state_sha256=digest(raw),
+            evaluation_state_sha256=digest(raw),
+            scene_content_hash=digest(objects),
+        )
+        record[side] = {
+            name: write(tmp_path, base / f"{side}_{name}.json", data)
+            for name, data in (("state", raw), ("proof", proof), ("report", report))
+        }
+    tool = "move_furniture_tool"
+    fn = dict(name=tool, arguments={"object_id": "a", "position": [0, 1]})
+    payload = dict(
+        stage="furniture",
+        agent_role="designer",
+        event="request_design_change",
+        group_window=dict(**hashes, run_id=out.name, task=task["raw_row_sha256"]),
+        agent_trace=dict(
+            tool_calls=[dict(id="c", function=fn)],
+            tool_results=[
+                dict(tool_call_id="c", output={"success": True, "object_id": "a"})
+            ],
+        ),
+    )
+    record.update(
+        payload=write(tmp_path, base / "payload.json", payload),
+        requests=[
+            write(
+                tmp_path,
+                base / "request_0000.json",
+                dict(
+                    model=p["backbone"]["base_model_alias"],
+                    messages=[{"role": "user", "content": "fixture"}],
+                    tools=[{"type": "function", "function": {"name": tool}}],
+                ),
+            )
+        ],
+    )
+    w = write(tmp_path, base / "window.json", record)
+    write_json(out / "terminal.json", dict(**launch, windows=[w], exit_code=0))
+    manifest = tmp_path / "inputs/batch.json"
+    write_json(
+        manifest,
+        dict(
+            schema_version=trial.BATCH, kind="source", cohort=p["cohort"], plans=[ref]
+        ),
+    )
+    dest = tmp_path / "inputs/frozen.json"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        copies = list(workers.map(lambda _: freeze(tmp_path, manifest, dest), range(2)))
+    assert copies[0] == copies[1] and len(copies[0]["entries"]) == 1
+    visible = select_hints(
+        tmp_path, p, copies[0]["entries"], "verified", objects, {tool}
+    )
+    assert visible["selected"] and "armchair" in visible["text"]
+    assert not select_hints(
+        tmp_path, p, copies[0]["entries"], "verified", objects, set()
+    )["selected"]
+    (base / "before_state.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed|sha|digest"):
+        select_hints(tmp_path, p, copies[0]["entries"], "verified", objects, {tool})
+
+
+def test_official_raw_group_and_wrong_house(tmp_path):
+    from scenesmith.scene_expert.group_scene import official_relation
+
+    cfg = write(tmp_path, "scorer.json", dict(metric="OORel", revision="fixture"))
+    t = dict(arm="verified", run_id="mock_verified", plan_sha256="a" * 64)
+    house = {"path": "fixture.blend", "sha256": "1" * 64}
+    bind = write(tmp_path, "binding.json", {"house": house})
+    group = "eq,1,surround,0,table,chair:0,chair:1,chair:2"
+    p = dict(
+        official_scorer=cfg, spec={"official_group": group}, task={"task_id": "fixture"}
+    )
+    data = write(tmp_path, "raw.json", {"data": {group: {"satisfied": False}}})
+    record = dict(
+        **t, task_id="fixture", house=house, raw_metric_result=data, scorer=cfg
+    )
+    terminal = dict(t, artifacts={"group_endpoint": bind})
+
+    def inspect(item):
+        return official_relation(
+            tmp_path, p, "verified", terminal, write(tmp_path, "review.json", item)
+        )
+
+    assert inspect(record)["value"] is False
+    missing = write(tmp_path, "skipped.json", {"data": {}})
+    assert inspect(dict(record, raw_metric_result=missing))["value"] is None
+    with pytest.raises(ValueError, match="house"):
+        inspect(dict(record, house=dict(house, sha256="2" * 64)))
+
+
+def test_sdk_meter_reserves_before_dispatch(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    pytest.importorskip("agents.models.interface")
+    from scenesmith.scene_expert.group_meter import metered_provider, service_cost
+
+    write_json(
+        tmp_path / "reservation.json",
+        dict(model_calls=2, tokens=16, tool_calls=2, model_context_tokens=12),
+    )
+
+    class Model:
+        actual_calls = 0
+
+        async def get_response(self):
+            self.actual_calls += 1
+            return SimpleNamespace(
+                usage=SimpleNamespace(total_tokens=8),
+                output=[SimpleNamespace(type="function_call")],
+            )
+
+    model = Model()
+    wrapper = metered_provider(
+        SimpleNamespace(get_model=lambda alias: model), tmp_path
+    ).get_model("fixture")
+    asyncio.run(wrapper.get_response())
+    with pytest.raises(ValueError, match="insufficient"):
+        asyncio.run(wrapper.get_response())
+    assert model.actual_calls == 1 and service_cost(tmp_path)["tokens"] == 8

@@ -93,7 +93,23 @@ from scenesmith.utils.openai import (
 console_logger = logging.getLogger(__name__)
 
 
-async def _run_routed_agent(
+async def _run_routed_agent(owner: "BaseStatefulAgent", *, role: str, event: str, **kwargs):
+    if (os.getenv("SCENEEXPERT_GROUP_OUTPUT") and role == "planner"
+            and owner.agent_type.value == "furniture"):
+        from scenesmith.scene_expert.group_capture import record_planner
+        return await record_planner(_invoke_routed_agent, owner, role=role, event=event, **kwargs)
+    if (os.getenv("SCENEEXPERT_GROUP_OUTPUT") and role == "designer"
+            and owner.agent_type.value == "furniture"):
+        if os.getenv("SCENEEXPERT_GROUP_DEPLOY") == "1":
+            from scenesmith.scene_expert.group_scene import deploy
+            return await deploy(_invoke_routed_agent,owner,role=role,event=event,**kwargs)
+        from scenesmith.scene_expert.group_capture import capture_designer
+
+        return await capture_designer(_invoke_routed_agent, owner, role=role, event=event, **kwargs)
+    return await _invoke_routed_agent(owner, role=role, event=event, **kwargs)
+
+
+async def _invoke_routed_agent(
     owner: "BaseStatefulAgent",
     *,
     role: str,
@@ -2124,6 +2140,8 @@ class BaseStatefulAgent(ABC):
 
     def _provider_max_retries(self) -> int:
         """Return transport retries hidden inside one typed workflow attempt."""
+        if os.environ.get("SCENEEXPERT_GROUP_METER"):
+            return 0
         timeout_cfg = _cfg_get(self.cfg, "api_timeout", None)
         value = _cfg_get(timeout_cfg, "max_retries", 2)
         if isinstance(value, bool) or (

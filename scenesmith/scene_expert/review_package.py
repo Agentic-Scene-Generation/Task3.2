@@ -84,6 +84,8 @@ SUMMARY_FILES = {
 
 def _policy(path: Path, relative: Path) -> tuple[int | None, str]:
     parts = relative.parts
+    if any(p.startswith("slot_") and p[5:].isdigit() for p in parts) and any(p in {"raw_scene","input_scene","scene"} for p in parts):
+        return None, "replay_assets_retained_on_server"
     if "paired_initial" in parts:
         pair_parts = parts[parts.index("paired_initial") + 1 :]
         if any(part in {"input_scene", "raw_scene", "scene"} for part in pair_parts):
@@ -357,11 +359,22 @@ def _assigned_visual(
 
     data = plan_path.read_bytes()
     plan = json.loads(data)
-    _pair_arms(plan)
+    if plan.get("schema_version") == "sceneexpert.group_trial.v1" and plan.get("kind") in {"source","decision","checkpoint"}:
+        if (run_id not in {plan["pair_id"] + "_" + a for a in plan["arm_order"]}
+                or result_root != root / "outputs/slow_memory" / run_id):
+            raise ValueError("group delivery differs from the assigned arm")
+        return None
+    group_scene = plan.get("schema_version") == "sceneexpert.group_trial.v1" and plan.get("kind") == "scene"
+    if not group_scene:
+        _pair_arms(plan)
     arms = [arm for arm in plan["arm_order"] if f"{plan['pair_id']}_{arm}" == run_id]
     if len(arms) != 1 or result_root != root / "outputs/critic_probe" / run_id:
         raise ValueError("visual delivery differs from the assigned arm or output root")
-    _, cases = _assigned_cases(plan, root)
+    if group_scene:
+        from scenesmith.scene_expert.group_scene import assigned_scene
+        cases = {plan["task"]["task_id"]: assigned_scene(plan)}
+    else:
+        _, cases = _assigned_cases(plan, root)
     if len(cases) != 1:
         raise ValueError(
             "single-arm visual delivery requires exactly one assigned case"
@@ -388,6 +401,7 @@ def package_results(
     max_total_bytes: int = 512 * MIB,
     require_final_views: bool = False,
     plan: Path | None = None,
+    audit_root: Path | None = None,
 ) -> dict[str, Any]:
     """Copy selected result bytes without changing files or experiment verdicts."""
     if not safe_run_component(run_id):
@@ -516,6 +530,16 @@ def package_results(
                     )
                     continue
                 candidates.append((priority, key, path, reason))
+    if plan is not None and json.loads(plan.read_bytes()).get("schema_version") == "sceneexpert.group_trial.v1" and audit_root is None:
+        raise ValueError("a group review package requires the assigned audit directory")
+    if audit_root is not None:
+        from scenesmith.scene_expert.group_delivery import audit_files
+        if plan is None:
+            raise ValueError("group audit delivery requires a frozen plan")
+        delivery, files = audit_files(project_root,audit_root,plan,run_id)
+        manifest["group_assignment"] = delivery
+        for path in files.values():
+            candidates.append((-1,path.relative_to(project_root).as_posix(),path,"assigned_group_audit"))
     if not candidates and not visual_scenes and not require_final_views:
         raise ValueError("no review files found; check RUN_ID and source paths")
     prefix = f"{run_id}_review"
@@ -892,6 +916,21 @@ def verify_package(
             )
             if assignment != independent:
                 raise ValueError("archived visual assignment differs from frozen plan")
+        group = manifest.get("group_assignment")
+        if group or (plan is not None and json.loads(plan.read_bytes()).get("schema_version") == "sceneexpert.group_trial.v1"):
+            from scenesmith.scene_expert.group_delivery import binding
+            if not group or plan is None:
+                raise ValueError("frozen group plan and assigned audit files are required")
+            directory = group["directory"]
+            def audit_bytes(name):
+                member = prefix + "/" + directory + "/" + name
+                if member not in expected or expected[member].get("source_size_bytes",expected[member]["size_bytes"]) != expected[member]["size_bytes"]:
+                    raise ValueError("required group assignment omitted or truncated")
+                with archive.extractfile(member) as reader:
+                    return reader.read()
+            original = plan.read_bytes()
+            if audit_bytes("plan.json") != original or group != dict(binding(root,manifest["run_id"],original,audit_bytes("batch.json")),directory=directory):
+                raise ValueError("archived group assignment conflict")
         if assignment and [
             row["scene"] for row in manifest["visual_delivery"]["scenes"]
         ] != [assignment["scene"]]:

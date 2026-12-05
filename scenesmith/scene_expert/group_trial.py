@@ -1,0 +1,793 @@
+"""Frozen SceneRSI allocation, execution and read-only inspection."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from time import monotonic
+from urllib.parse import urlsplit
+
+from scenesmith.scene_expert.group_census import SOURCE, census
+from scenesmith.scene_expert.group_evidence import read_experience
+from scenesmith.scene_expert.group_capture import reference
+from scenesmith.scene_expert.model_routing import is_sha256
+from scenesmith.scene_expert.policy_pair import _safe_id
+from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
+from scenesmith.scene_expert.slow_memory.paired import (
+    EXPECTED_MODEL,
+    read_json,
+    write_json,
+)
+from scenesmith.scenebenchmark_critic.core.surround import RULE
+
+SCHEMA = "sceneexpert.group_trial.v1"
+BATCH = "sceneexpert.group_batch.v1"
+ARM_SETS = {
+    "checkpoint": (["capture"],),
+    "scene": (["verified", "resample"],),
+    "source": (["collect"],),
+    "decision": (
+        ["verified", "resample"],
+        ["off", "similarity", "verified"],
+        ["verified", "unrelated"],
+    ),
+}
+CODE = {
+    "scenesmith/experiments/indoor_scene_generation.py",
+    "scripts/run_parallel_critic_on.sh",
+    "scripts/run_sceneexpert_policy_pair.sh",
+    "scripts/collect_sceneexpert_initial_pairs.py",
+    "scenesmith/agent_utils/base_stateful_agent.py",
+    "scenesmith/scenebenchmark_critic/core/surround.py",
+    "scenesmith/scene_expert/hooks.py",
+    "scenesmith/scene_expert/policy_pair.py",
+    "scenesmith/scene_expert/slow_memory/paired_runtime.py",
+}
+CODE.update(
+    "scenesmith/scene_expert/group_" + name + ".py"
+    for name in (
+        "trial",
+        "decision",
+        "capture",
+        "census",
+        "evidence",
+        "memory",
+        "bank",
+        "meter",
+        "checkpoint",
+        "scene",
+        "delivery",
+    )
+)
+
+
+CODE.update(
+    {
+        "scenesmith/scene_expert/slow_memory/paired_wire.py",
+        "scenesmith/scene_expert/slow_memory/paired_scoring.py",
+        "scenesmith/scene_expert/slow_memory/paired.py",
+        "scenesmith/scene_expert/memory/coverage.py",
+        "scenesmith/scene_expert/memory/placement_execution.py",
+        "scenesmith/scene_expert/native_completion.py",
+        "scenesmith/scenebenchmark_critic/intent_contract.py",
+        "scripts/render_critic_final_views.py",
+    }
+)
+
+
+def output_dir(root, plan, arm):
+    return (
+        root
+        / ("outputs/critic_probe" if plan["kind"] == "scene" else "outputs/slow_memory")
+        / (plan["pair_id"] + "_" + arm)
+    )
+
+
+def check_assignment(root, plan):
+    kind = plan["kind"]
+    if plan["schema_version"] != SCHEMA or kind not in ARM_SETS:
+        raise ValueError(f"unsupported group trial driver: {kind}")
+    if not _safe_id(plan["pair_id"]) or plan["arm_order"] not in ARM_SETS[kind]:
+        raise ValueError("invalid allocation identity or comparison")
+    cohort = bound_json(root, plan["cohort"], "frozen semantic families")
+    official = {r["task_id"]: r for r in census(root / SOURCE)["candidates"]}
+    families, tasks, ids = set(), [], set()
+    for task in cohort["tasks"]:
+        row = official[task["task_id"]]
+        if (
+            task["namespace"] != row["namespace"]
+            or task["prompt"] != row["description"]
+            or task["raw_row_sha256"] != row["raw_row_sha256"]
+            or not _safe_id(task["family"])
+            or task["family"] in families
+            or task["task_id"] in ids
+            or task["split"] not in {"train", "development", "test"}
+            or task["exposure"] not in {"reviewed_unseen", "development", "train"}
+            or row["exposure"] == "development"
+            and task["split"] != "development"
+            or task["exposure"] == "development"
+            and task["split"] != "development"
+            or task["split"] == "test"
+            and task["exposure"] != "reviewed_unseen"
+            or task["exposure"] == "train"
+            and task["split"] != "train"
+        ):
+            raise ValueError(
+                "unverified or repeated semantic family, exposure or official row"
+            )
+        tasks.append(task)
+        ids.add(task["task_id"])
+        families.add(task["family"])
+    if plan["task"] not in tasks or plan["task"]["split"] != (
+        "train" if kind == "source" else "development"
+    ):
+        raise ValueError("assignment outside the frozen split")
+    if cohort["assignments"].get(plan["pair_id"]) != [
+        kind,
+        plan["task"]["family"],
+        plan["arm_order"],
+    ]:
+        raise ValueError("allocation differs from frozen roster")
+    source_families = [v[1] for v in cohort["assignments"].values() if v[0] == "source"]
+    if any(a not in families for a in source_families):
+        raise ValueError("unreviewed source family")
+    if len(source_families) > 2 or len(set(source_families)) != len(source_families):
+        raise ValueError("source allocation exceeds two independent TRAIN families")
+    return cohort
+
+
+def preflight(root, plan, *, live=True):
+    cohort = check_assignment(root, plan)
+    spec = plan["spec"]
+    constraint = spec["constraint"]
+    if (
+        spec["rule"] != RULE
+        or constraint["constraint_id"] != spec["constraint_id"]
+        or [constraint.get(k) for k in ("relation", "stage", "source", "strength")]
+        != ["surround", "furniture", "explicit_prompt", "hard"]
+        or not isinstance(spec["protected_checks"], list)
+        or not all(isinstance(k, str) and k for k in spec["protected_checks"])
+        or len(spec["protected_checks"]) != len(set(spec["protected_checks"]))
+    ):
+        raise ValueError("invalid signed furniture requirement")
+    from collections import Counter
+
+    row = next(
+        r
+        for r in census(root / SOURCE)["candidates"]
+        if r["task_id"] == plan["task"]["task_id"]
+    )
+    groups = [
+        g
+        for g in row["groups"]
+        if g["original"].strip() == spec["official_group"].strip()
+    ]
+
+    def category(value):
+        return value.strip().casefold().replace(" ", "_")
+
+    members = constraint["subjects"]
+    counts = Counter({category(members["category"]): members["count"]})
+    if members.get("secondary_category"):
+        counts[category(members["secondary_category"])] += members["secondary_count"]
+    if (
+        not constraint.get("evidence_span")
+        or constraint["evidence_span"] not in row["description"]
+        or len(groups) != 1
+        or row["scene_scope"] != "single_room"
+        or category(groups[0]["anchor"].partition(":")[0])
+        != category(constraint["targets"]["category"])
+        or len(set(groups[0]["members"])) != len(groups[0]["members"])
+        or counts
+        != Counter(category(v.partition(":")[0]) for v in groups[0]["members"])
+    ):
+        raise ValueError(
+            "group roles or counts differ from original official annotation"
+        )
+    if not spec["protected_checks"]:
+        raise ValueError("a furniture group requires preregistered protection checks")
+    if plan["kind"] == "checkpoint" and plan.get("capture_checkpoint") is not True:
+        raise ValueError("checkpoint assignment must capture a native decision")
+    refs = plan["source_files"]
+    if not CODE.issubset({r["path"] for r in refs}):
+        raise ValueError("missing code fingerprints")
+    for ref in refs:
+        bound_file(root, ref, "allocated source")
+    model = plan["backbone"]
+    host = urlsplit(plan["endpoint"])
+    if (
+        model.get("base_model_alias") != EXPECTED_MODEL
+        or not is_sha256(model["base_model_sha256"])
+        or model.get("adapter_sha256") is not None
+        or host.scheme != "http"
+        or host.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or host.path.rstrip("/") != "/v1"
+        or host.username
+        or host.password
+        or host.query
+        or host.fragment
+    ):
+        raise ValueError("unsupported model or local service")
+    b = plan["budget"]
+    for key in (
+        "tokens",
+        "model_calls",
+        "tool_calls",
+        "wall_seconds",
+        "resample_slots",
+        "hint_chars",
+        "required_free_bytes",
+    ):
+        if type(b[key]) is not int or b[key] <= 0:
+            raise ValueError("invalid budget: " + key)
+    if b["wall_seconds"] > 14400 or not 4 <= b["resample_slots"] <= 12:
+        raise ValueError("invalid wall or candidate ceiling")
+    if live and shutil.disk_usage(root).free < b["required_free_bytes"]:
+        raise ValueError("insufficient persistent storage")
+    bank = bound_json(root, plan["bank"], "frozen TRAIN bank")
+    if (
+        bank.get("schema_version") != "sceneexpert.group_bank.v1"
+        or bank["cohort"]["sha256"] != plan["cohort"]["sha256"]
+    ):
+        raise ValueError("bank version and original roster must match")
+    entries = bank["entries"]
+    if len(entries) > 8 or plan["kind"] == "source" and entries:
+        raise ValueError("invalid source or recall inventory")
+    positive, seen = set(), set()
+    for entry in entries:
+        if entry["task"] not in cohort["tasks"] or entry["task"]["split"] != "train":
+            raise ValueError("bank outside audited TRAIN roster")
+        outcome = read_experience(root, entry["window"], entry["spec"], entry["task"])
+        if outcome["key"] in seen:
+            raise ValueError("duplicate source evidence")
+        seen.add(outcome["key"])
+        source_plan = read_json(
+            (root / entry["window"]["path"]).parent.parent.parent / "plan.json"
+        )
+        if (
+            source_plan["cohort"]["sha256"] != plan["cohort"]["sha256"]
+            or source_plan["backbone"] != model
+        ):
+            raise ValueError("source bank belongs to a different roster or backbone")
+        if outcome["status"] == "positive":
+            positive.add(outcome["source_family"])
+    if plan["kind"] == "decision":
+        from scenesmith.scene_expert.group_decision import context
+
+        seeds = b["seeds"]
+        if (
+            len(seeds) != b["resample_slots"]
+            or any(type(s) is not int or not 0 <= s < 2**31 for s in seeds)
+            or len(set(seeds)) != len(seeds)
+            or type(b["model_context_tokens"]) is not int
+            or not 0 < b["model_context_tokens"] <= b["tokens"]
+        ):
+            raise ValueError("invalid preregistered sampling or token reservation")
+        if len(positive) < 2:
+            raise ValueError("fewer than two independent positive TRAIN families")
+        if (
+            constraint["targets"].get("category") == "table"
+            and constraint["subjects"].get("category") == "chair"
+            and not spec.get("max_horizontal_aabb_gap_m")
+        ):
+            raise ValueError("table seating requires calibrated use distance")
+        calibration = bound_json(
+            root, plan["calibration"], "TRAIN geometry calibration"
+        )
+        slices = calibration["slices"]
+        verdicts = []
+        from scenesmith.scene_expert.group_evidence import endpoint
+
+        for row in slices:
+            if row["task"] not in cohort["tasks"] or row["task"]["split"] != "train":
+                raise ValueError("calibration outside TRAIN")
+            report = bound_json(root, row["report"], "calibration report")
+            state = bound_json(root, row["state"], "calibration state")
+            case_pack = report["case_pack"]
+            prompt = case_pack.get("original_task_instruction") or case_pack.get(
+                "task_instruction"
+            )
+            if prompt != row["task"]["prompt"] or case_pack.get("stage") != "furniture":
+                raise ValueError(
+                    "calibration state belongs to another TRAIN assignment"
+                )
+            actual = endpoint(report, state, row["spec"])
+            if (
+                row["spec"]["rule"] != spec["rule"]
+                or row["spec"].get("max_horizontal_aabb_gap_m")
+                != spec.get("max_horizontal_aabb_gap_m")
+                or row["pi_label"] != actual["target"]
+                or actual["raw_state_sha256"]
+                != report["case_pack"]["physics_evidence"]["raw_state_sha256"]
+            ):
+                raise ValueError("calibration geometry or PI judgement differs")
+            verdicts.append(row["pi_label"])
+        if (
+            len({v["state"]["sha256"] for v in slices}) != len(slices)
+            or min(verdicts.count("pass"), verdicts.count("fail")) < 4
+        ):
+            raise ValueError("insufficient independent calibration slices")
+        context(root, plan)
+    if plan["kind"] == "scene":
+        from scenesmith.scene_expert.group_scene import validate_deployment
+
+        scorer = bound_json(
+            root, plan["official_scorer"], "official scorer configuration"
+        )
+        if (
+            scorer.get("revision") != "116881e7945dcf7dbc58f7c64590a4c0b99c5cf5"
+            or scorer.get("metric") != "OORel"
+        ):
+            raise ValueError(
+                "scene plan requires the registered official evaluation version"
+            )
+        batch_ref = plan["decision_batch"]
+        frozen = bound_json(root, batch_ref, "decision batch for scene expansion")
+        if (
+            frozen.get("kind") != "decision"
+            or frozen.get("schema_version") != BATCH
+            or plan["decision_plan"] not in frozen["plans"]
+            or plan["scope"] != "frozen_decision_downstream_transfer"
+        ):
+            raise ValueError(
+                "scene must follow a registered primary decision and batch"
+            )
+        if (
+            not batch(root, root / batch_ref["path"])
+            .get("primary", {})
+            .get("resource_gate")
+        ):
+            raise ValueError(
+                "development primary comparison has not cleared the resource gate"
+            )
+        validate_deployment(root, plan, "verified")
+    return entries
+
+
+def command(root, plan, arm):
+    if plan["kind"] == "decision":
+        return ["native_decision_replay", arm, plan["snapshot"]["sha256"]]
+    return [
+        "bash",
+        "scripts/run_parallel_critic_on.sh",
+        "--scene-eval",
+        "500",
+        "--scenes",
+        str(plan["task"]["task_id"]),
+        "--parallelism",
+        "1",
+        "--output-root",
+        str(
+            output_dir(root, plan, arm)
+            if plan["kind"] == "scene"
+            else output_dir(root, plan, arm) / "native"
+        ),
+    ]
+
+
+def validate_launch(plan, sha, arm, approval, allocation):
+    if (
+        arm not in plan["arm_order"]
+        or approval.get("approved") is not True
+        or approval.get("scope") != "one_group_trial_arm_per_acp_job"
+        or arm not in approval["authorized_arms"]
+        or approval.get("plan_sha256") != sha
+    ):
+        raise ValueError("missing PI authorization for group assignment")
+    if (
+        allocation.get("plan_sha256") != sha
+        or allocation.get("arm") != arm
+        or not all(_safe_id(allocation.get(k)) for k in ("job_uid", "worker_uid"))
+        or any(
+            type(allocation.get(k)) is not int or allocation[k] != v
+            for k, v in (("gpu_count", 1), ("replicas", 1), ("restarts", 0))
+        )
+        or type(allocation["hard_limit_sec"]) is not int
+        or not 0 < allocation["hard_limit_sec"] <= plan["budget"]["wall_seconds"]
+    ):
+        raise ValueError("allocation differs from grant or budget")
+
+
+def model_load(root, plan, sha, arm, allocation):
+    loaded = bound_json(root, allocation["model_load"], "allocation service load")
+    expected = dict(
+        schema_version="sceneexpert.native_model_load.v1",
+        loaded=True,
+        **plan["backbone"],
+        arm=arm,
+        plan_sha256=sha,
+        endpoint=plan["endpoint"],
+        job_uid=allocation["job_uid"],
+        worker_uid=allocation["worker_uid"],
+    )
+    if plan["kind"] in {"scene", "decision"}:
+        expected["max_model_len"] = plan["budget"]["model_context_tokens"]
+    if (
+        any(loaded.get(key) != val for key, val in expected.items())
+        or loaded.get("adapter_sha256") is not None
+    ):
+        raise ValueError("allocation service identity conflict")
+    return loaded
+
+
+def run(root, path, args, plan, sha, entries):
+    if args.approval is None or args.allocation_receipt is None:
+        raise ValueError("missing approval or allocation")
+    arm = args.arm
+    approval, allocation = map(read_json, (args.approval, args.allocation_receipt))
+    validate_launch(plan, sha, arm, approval, allocation)
+    model_load(root, plan, sha, arm, allocation)
+    out = output_dir(root, plan, arm)
+    for predecessor in plan["arm_order"][: plan["arm_order"].index(arm)]:
+        previous = output_dir(root, plan, predecessor)
+        if not (previous / "terminal.json").is_file():
+            raise ValueError("prior arm has no terminal receipt")
+        old = read_json(previous / "allocation.json")
+        if any(old[k] == allocation[k] for k in ("job_uid", "worker_uid")):
+            raise ValueError("reused Worker or job UID")
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "plan.json").write_bytes(path.read_bytes())
+    for name, src in (
+        ("approval", args.approval),
+        ("allocation", args.allocation_receipt),
+    ):
+        (out / (name + ".json")).write_bytes(src.read_bytes())
+    launch = dict(
+        plan_sha256=sha,
+        run_id=out.name,
+        arm=arm,
+        job_uid=allocation["job_uid"],
+        worker_uid=allocation["worker_uid"],
+    )
+    write_json(out / "launch.json", launch)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SCENEEXPERT_", "SCENEEVAL_", "SCENE_"))
+    }
+    env.update(
+        PROJECT_ROOT=str(root),
+        SCENEEXPERT_GROUP_OUTPUT=str(out),
+        OPENAI_BASE_URL=plan["endpoint"],
+        MODEL_NAME=EXPECTED_MODEL,
+        SCENEEXPERT_COMPONENT_FAST_MEMORY_RETRIEVAL_ENABLED="false",
+        SCENEEXPERT_COMPONENT_MEMORY_WRITER_ENABLED="false",
+        SCENEEXPERT_CODE_PROVENANCE_GIT_ENABLED="false",
+        RUN_ID=out.name,
+        SCENEEXPERT_MEMORY_READ_ONLY="true",
+        SCENE_RETRY_ATTEMPTS="0",
+        MAX_CASES="0",
+        PIPELINE_STOP_STAGE="furniture",
+        BRANCH_FROM_SHARED_BASE="false",
+        GENERATE_SHARED_BASE="false",
+        REPLAY_FROM_PATH="",
+        DRY_RUN="false",
+        CASE_FILTER="",
+        SCENEEVAL_AFTER_RUN="false",
+        CRITIC_PROBE_RENDER_FINAL_VIEWS="false",
+        CRITIC_PROBE_SCRIPT_SNAPSHOT="false",
+        SHARED_BASE_BATCH_RETRIES="0",
+        SCENEEXPERT_EXPERIMENT="ablation_3_qwen3_harness",
+    )
+    env.update(
+        SCENEEVAL_ANNOTATIONS=str(root / SOURCE),
+        SCENE_BATCH_SIZE="1",
+        PYTHON_BIN=os.sys.executable,
+        PROMPT_CSV="",
+        DIFFICULTY_SELECTION="hard",
+    )
+    if plan["kind"] == "scene":
+        env.update(
+            SCENEEXPERT_GROUP_DEPLOY="1",
+            PIPELINE_STOP_STAGE="manipuland",
+            CRITIC_PROBE_RENDER_FINAL_VIEWS="true",
+            CRITIC_PROBE_FINAL_VIEW_ENGINE="eevee",
+            CRITIC_PROBE_FINAL_VIEW_RESOLUTION="1536",
+            CRITIC_PROBE_FINAL_VIEW_SAMPLES="4",
+        )
+    started = monotonic()
+    rc = 2
+    try:
+        if plan["kind"] == "decision":
+            from scenesmith.scene_expert.group_decision import decision_run
+
+            decision_run(
+                root,
+                plan,
+                out,
+                arm,
+                entries,
+                env=env,
+                hard_limit=allocation["hard_limit_sec"],
+            )
+            rc = 0
+        else:
+            with (out / "native_worker.log").open("xb") as log:
+                rc = subprocess.run(
+                    command(root, plan, arm),
+                    cwd=root,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=allocation["hard_limit_sec"],
+                ).returncode
+    except subprocess.TimeoutExpired:
+        rc = 124
+    finally:
+        from scenesmith.scene_expert.group_scene import scene_artifacts, checkpoint_refs
+
+        artifacts = scene_artifacts(root, plan, out) if plan["kind"] == "scene" else {}
+        captured = checkpoint_refs(root, out) if plan["kind"] == "checkpoint" else {}
+        write_json(
+            out / "terminal.json",
+            dict(
+                **launch,
+                artifacts=artifacts,
+                checkpoint=captured,
+                exit_code=rc,
+                elapsed_sec=monotonic() - started,
+                choice_sha256=reference(root, out / "choice.json")["sha256"]
+                if (out / "choice.json").is_file()
+                else None,
+                windows=[
+                    reference(root, p)
+                    for p in sorted((out / "windows").glob("*/window.json"))
+                ],
+            ),
+        )
+    return rc
+
+
+def inspect(root, plan, sha, blind=None):
+    check_assignment(root, plan)
+    arms = {}
+    for arm in plan["arm_order"]:
+        out = output_dir(root, plan, arm)
+        if not (out / "terminal.json").is_file():
+            arms[arm] = dict(state="unknown", reason="missing_terminal")
+            continue
+        terminal = read_json(out / "terminal.json")
+        launch = read_json(out / "launch.json")
+        approval, allocation = (
+            read_json(out / (key + ".json")) for key in ("approval", "allocation")
+        )
+        validate_launch(plan, sha, arm, approval, allocation)
+        model_load(root, plan, sha, arm, allocation)
+        expected = dict(
+            arm=arm,
+            run_id=out.name,
+            plan_sha256=sha,
+            job_uid=allocation["job_uid"],
+            worker_uid=allocation["worker_uid"],
+        )
+        if (
+            reference(root, out / "plan.json")["sha256"] != sha
+            or launch != expected
+            or any(terminal[k] != v for k, v in launch.items())
+        ):
+            raise ValueError("terminal identity differs from assigned Worker")
+        row = arms[arm] = dict(
+            state="completed" if terminal["exit_code"] == 0 else "native_failure",
+            terminal=terminal,
+        )
+        if plan["kind"] == "source":
+            actual = [
+                reference(root, p)
+                for p in sorted((out / "windows").glob("*/window.json"))
+            ]
+            if actual != terminal["windows"]:
+                raise ValueError("source operation window inventory changed")
+            row["windows"] = [
+                read_experience(root, ref, plan["spec"], plan["task"]) for ref in actual
+            ]
+            row["interrupted_windows"] = sum(
+                not (p / "window.json").is_file()
+                for p in (out / "windows").glob("*")
+                if p.is_dir()
+            )
+        elif plan["kind"] == "checkpoint":
+            from scenesmith.scene_expert.group_scene import checkpoint_refs
+
+            refs = checkpoint_refs(root, out)
+            if refs != terminal["checkpoint"]:
+                raise ValueError("captured decision originals changed")
+            row["captured"] = len(refs) == 5
+        elif plan["kind"] == "scene":
+            from scenesmith.scene_expert.group_scene import scene_artifacts
+
+            if scene_artifacts(root, plan, out) != terminal["artifacts"]:
+                raise ValueError("scene originals differ from native termination")
+        elif terminal["exit_code"] == 0:
+            from scenesmith.scene_expert.group_decision import inspect_decision
+
+            if (
+                reference(root, out / "choice.json")["sha256"]
+                != terminal["choice_sha256"]
+            ):
+                raise ValueError("terminal choice changed")
+            row["decision"] = inspect_decision(root, out, plan)
+    if plan["kind"] == "scene":
+        from scenesmith.scene_expert.group_scene import reviewed_scene
+
+        return reviewed_scene(root, plan, sha, arms, blind)
+    ready = all(
+        r["state"] == "completed"
+        and (
+            bool(r["windows"]) and not r["interrupted_windows"]
+            if plan["kind"] == "source"
+            else r["captured"]
+            if plan["kind"] == "checkpoint"
+            else r["decision"]["accounted"]
+            and None not in r["decision"]["labels"]
+            and r["decision"]["choice"]["index"] is not None
+        )
+        for r in arms.values()
+    )
+    return dict(
+        schema_version=SCHEMA,
+        plan_sha256=sha,
+        kind=plan["kind"],
+        arm_order=plan["arm_order"],
+        arms=arms,
+        ready=ready,
+    )
+
+
+def batch(root, path):
+    manifest = read_json(path)
+    cohort = bound_json(root, manifest["cohort"], "batch roster")
+    plans = {}
+    uids, workers = set(), set()
+    for ref in manifest["plans"]:
+        p = bound_json(root, ref, "batch plan")
+        if (
+            p["pair_id"] in plans
+            or p["cohort"]["sha256"] != manifest["cohort"]["sha256"]
+        ):
+            raise ValueError("duplicate allocation or incompatible cohort")
+        preflight(root, p, live=False)
+        if p["kind"] != manifest["kind"]:
+            raise ValueError("batch kind differs from allocation")
+        review_ref = manifest.get("blinded_reviews", {}).get(p["pair_id"])
+        review = (
+            bound_file(root, review_ref, "batch blind review") if review_ref else None
+        )
+        row = inspect(root, p, ref["sha256"], review)
+        for arm in row["arms"].values():
+            if "terminal" in arm:
+                uid, worker = (arm["terminal"][k] for k in ("job_uid", "worker_uid"))
+                if uid in uids or worker in workers:
+                    raise ValueError("reused batch job or worker")
+                uids.add(uid)
+                workers.add(worker)
+        plans[p["pair_id"]] = row
+    if not plans or set(plans) != {
+        k for k, v in cohort["assignments"].items() if v[0] == manifest["kind"]
+    }:
+        raise ValueError("batch omits or substitutes a frozen assignment")
+    result = dict(plans=plans, ready=all(row["ready"] for row in plans.values()))
+    if manifest.get("schema_version") != BATCH:
+        raise ValueError("unsupported group batch schema")
+    if manifest["kind"] == "decision":
+        from scenesmith.scene_expert.paired_inference import summarize_binary
+
+        contracts, pairs, times = [], [], {"verified": 0.0, "resample": 0.0}
+        primary_families = set()
+        all_known = True
+        for ref in manifest["plans"]:
+            plan = bound_json(root, ref, "development comparison")
+            if plan["arm_order"] != ["verified", "resample"]:
+                continue
+            if plan["task"]["family"] in primary_families:
+                raise ValueError("repeated primary family")
+            primary_families.add(plan["task"]["family"])
+            contracts.append(
+                [
+                    plan["backbone"],
+                    plan["budget"],
+                    plan["bank"]["sha256"],
+                    plan["calibration"]["sha256"],
+                    plan["source_files"],
+                ]
+            )
+            outcomes = []
+            for arm in ("resample", "verified"):
+                row = plans[plan["pair_id"]]["arms"][arm]
+                decision = row.get("decision") or {}
+                choice = decision.get("choice", {}).get("index")
+                outcomes.append(
+                    decision["labels"][choice] if choice is not None else None
+                )
+                costs = decision.get("costs", [])
+                known = (
+                    decision.get("accounted")
+                    and costs
+                    and all(c.get("service_sec") is not None for c in costs)
+                )
+                all_known = bool(
+                    all_known
+                    and known
+                    and row.get("state") == "completed"
+                    and None not in decision.get("labels", [])
+                    and choice is not None
+                )
+                times[arm] += sum(c.get("service_sec") or 0 for c in costs)
+            pairs.append(tuple(outcomes))
+        if any(c != contracts[0] for c in contracts[1:]):
+            raise ValueError(
+                "primary families used incompatible bank, backbone, source, calibration or budget"
+            )
+        if pairs:
+            summary = summarize_binary(pairs)
+            ratio = (
+                times["verified"] / times["resample"]
+                if all_known and times["resample"]
+                else None
+            )
+            result["primary"] = dict(
+                summary, service_seconds=times, service_ratio=ratio
+            )
+            result["primary"]["resource_gate"] = (
+                len(pairs) == 4
+                and summary["rescues"] >= 2
+                and summary["regressions"] == 0
+                and not summary["unknown_pairs"]
+                and ratio is not None
+                and ratio <= 1.10
+                and all(
+                    plans[p]["arms"]["verified"]["decision"]["selected_protection"]
+                    == "pass"
+                    and plans[p]["arms"]["verified"]["decision"]["hint_delivered"]
+                    for p in plans
+                    if plans[p]["arm_order"] == ["verified", "resample"]
+                )
+            )
+    if manifest["kind"] == "scene":
+        from scenesmith.scene_expert.paired_inference import summarize_binary
+
+        pairs, families = [], set()
+        for ref in manifest["plans"]:
+            p = bound_json(root, ref, "scene allocation")
+            if p["task"]["family"] in families:
+                raise ValueError("repeated scene family")
+            families.add(p["task"]["family"])
+            row = plans[p["pair_id"]]
+            scores = row["primary"]["case_outcomes"][p["task"]["task_id"]]
+            pairs.append(
+                tuple(
+                    scores[a]["passed"]
+                    if row["primary"]["blind_identity_verified"]
+                    or scores[a]["native_complete"] is False
+                    else None
+                    for a in ("resample", "verified")
+                )
+            )
+        result["primary"] = summarize_binary(pairs)
+    return result
+
+
+def dispatch(root, args, plan, sha):
+    if args.inspect:
+        preflight(root, plan, live=False)
+        report = inspect(root, plan, sha, args.blinded_review)
+    else:
+        report = dict(
+            schema_version=SCHEMA,
+            plan_sha256=sha,
+            kind=plan.get("kind"),
+            arm_order=plan.get("arm_order"),
+        )
+        try:
+            bank = preflight(root, plan)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            print(json.dumps(dict(report, ready=False, reason=str(exc))))
+            return 2
+        if args.run:
+            return run(root, args.plan, args, plan, sha, bank)
+        report.update(
+            ready=True, runs=[command(root, plan, a) for a in plan["arm_order"]]
+        )
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+    return 0 if report["ready"] else 3

@@ -162,6 +162,87 @@ def restore_random_state(state: dict[str, Any]) -> None:
     )
 
 
+def native_runtime_snapshot(agent: Any, input_message: Any, scene_dir: Path, scene_root: Path) -> dict:
+    """Capture the reconstruction contract for a native furniture Designer."""
+    from scenesmith.utils.openai import reasoning_persistence_enabled, reasoning_persistence_provider
+    attrs = {
+        key: json_value(value)
+        for key, value in vars(agent.scene).items()
+        if key.startswith("scene_expert_")
+        or key == "scenebenchmark_intent_contract"
+    }
+    ctor = {
+        name: getattr(agent, name)
+        for name in (
+            "geometry_server_host",
+            "geometry_server_port",
+            "hssd_server_host",
+            "hssd_server_port",
+        )
+    }
+    ctor["render_gpu_id"] = getattr(agent.blender_server, "_gpu_id", None)
+    for prefix, attribute in (
+        ("articulated", "articulated_client"),
+        ("materials", "materials_client"),
+    ):
+        client = getattr(agent.asset_manager, attribute, None)
+        if client is not None:
+            parsed = urlsplit(client.base_url)
+            ctor[f"{prefix}_server_host"] = parsed.hostname
+            ctor[f"{prefix}_server_port"] = parsed.port
+    snapshot = {
+        "schema_version": "sceneexpert.initial_snapshot.v2",
+        "code_provenance": verify_pair_code_provenance(repo_root=REPO),
+        "model": EXPECTED_MODEL,
+        "source_scene_root": str(scene_root),
+        "room_relative": scene_dir.relative_to(scene_root).as_posix(),
+        "room_id": agent.scene.room_id,
+        "state": json_value(agent.scene.to_state_dict()),
+        "scene_attributes": attrs,
+        "cfg": json_value(agent.cfg),
+        "constructor": ctor,
+        "input": json_value(input_message),
+        "system": json_value(agent.designer.instructions),
+        "model_settings": json_value(
+            agent.designer.model_settings, field_path="model_settings"
+        ),
+        "tools": tool_schemas(agent.designer.tools),
+        "designer_history": [],
+        "critic_history": [],
+        "active_noise_profile": json_value(
+            agent.furniture_tools.active_noise_profile
+        ),
+        "safety_controller": json_value(vars(agent.furniture_safety_controller)),
+        "renderer": {
+            name: json_value(getattr(agent.rendering_manager, name))
+            for name in (
+                "_render_counter",
+                "_render_cache",
+                "_last_render_dir",
+                "_active_render_profile",
+            )
+        },
+        "random_state": random_state(),
+        "reasoning_persistence": {
+            "enabled": reasoning_persistence_enabled(),
+            "provider": reasoning_persistence_provider(),
+        },
+        "placement_order_reference": agent._placement_order_reference,
+        "placement_style": agent.placement_style,
+        "context_image_path": (
+            str(agent.context_image_path) if agent.context_image_path else None
+        ),
+        "house_layout": (
+            agent.house_layout.to_dict(scene_dir=scene_root)
+            if agent.house_layout
+            else None
+        ),
+    }
+    # Validate all runtime values before spending time copying native assets.
+    snapshot = json_value(snapshot, field_path="snapshot")
+    return snapshot
+
+
 async def open_initial_pair(agent: Any, input_message: Any) -> "InitialPair | None":
     """Snapshot a supported first decision before canonical execution starts."""
     root_value = os.environ.get("SCENEEXPERT_INITIAL_PAIRS_DIR", "")
@@ -204,86 +285,7 @@ async def open_initial_pair(agent: Any, input_message: Any) -> "InitialPair | No
     write_json(group / "status.json", {"status": "preparing", "canonical": "A"})
     phase = "snapshot_serialization"
     try:
-        from scenesmith.utils.openai import (
-            reasoning_persistence_enabled,
-            reasoning_persistence_provider,
-        )
-
-        attrs = {
-            key: json_value(value)
-            for key, value in vars(agent.scene).items()
-            if key.startswith("scene_expert_")
-            or key == "scenebenchmark_intent_contract"
-        }
-        ctor = {
-            name: getattr(agent, name)
-            for name in (
-                "geometry_server_host",
-                "geometry_server_port",
-                "hssd_server_host",
-                "hssd_server_port",
-            )
-        }
-        ctor["render_gpu_id"] = getattr(agent.blender_server, "_gpu_id", None)
-        for prefix, attribute in (
-            ("articulated", "articulated_client"),
-            ("materials", "materials_client"),
-        ):
-            client = getattr(agent.asset_manager, attribute, None)
-            if client is not None:
-                parsed = urlsplit(client.base_url)
-                ctor[f"{prefix}_server_host"] = parsed.hostname
-                ctor[f"{prefix}_server_port"] = parsed.port
-        snapshot = {
-            "schema_version": "sceneexpert.initial_snapshot.v2",
-            "code_provenance": verify_pair_code_provenance(repo_root=REPO),
-            "model": EXPECTED_MODEL,
-            "source_scene_root": str(scene_root),
-            "room_relative": scene_dir.relative_to(scene_root).as_posix(),
-            "room_id": agent.scene.room_id,
-            "state": json_value(agent.scene.to_state_dict()),
-            "scene_attributes": attrs,
-            "cfg": json_value(agent.cfg),
-            "constructor": ctor,
-            "input": json_value(input_message),
-            "system": json_value(agent.designer.instructions),
-            "model_settings": json_value(
-                agent.designer.model_settings, field_path="model_settings"
-            ),
-            "tools": tool_schemas(agent.designer.tools),
-            "designer_history": [],
-            "critic_history": [],
-            "active_noise_profile": json_value(
-                agent.furniture_tools.active_noise_profile
-            ),
-            "safety_controller": json_value(vars(agent.furniture_safety_controller)),
-            "renderer": {
-                name: json_value(getattr(agent.rendering_manager, name))
-                for name in (
-                    "_render_counter",
-                    "_render_cache",
-                    "_last_render_dir",
-                    "_active_render_profile",
-                )
-            },
-            "random_state": random_state(),
-            "reasoning_persistence": {
-                "enabled": reasoning_persistence_enabled(),
-                "provider": reasoning_persistence_provider(),
-            },
-            "placement_order_reference": agent._placement_order_reference,
-            "placement_style": agent.placement_style,
-            "context_image_path": (
-                str(agent.context_image_path) if agent.context_image_path else None
-            ),
-            "house_layout": (
-                agent.house_layout.to_dict(scene_dir=scene_root)
-                if agent.house_layout
-                else None
-            ),
-        }
-        # Validate all runtime values before spending time copying native assets.
-        snapshot = json_value(snapshot, field_path="snapshot")
+        snapshot = native_runtime_snapshot(agent,input_message,scene_dir,scene_root)
         boundary = os.environ.get("SCENEEXPERT_PAIR_BOUNDARY", "initial")
         if boundary not in {"initial", "first_mutation"}:
             raise ValueError("unsupported pair decision boundary")
@@ -430,7 +432,7 @@ class InitialPair:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "stage": "furniture",
             "agent_role": "designer",
-            "event": "request_initial_design",
+            "event": self.snapshot.get("group_designer_event","request_initial_design"),
             "prompt": self.snapshot["input"],
             "conversation_messages": wire["messages"],
             "tools": wire.get("tools", []),
@@ -696,6 +698,12 @@ def _merge_shadow_decision_history(
 def _shadow_designer_run_config(agent: Any, snapshot: dict[str, Any]) -> Any:
     """Declare ownership of full replay history while retaining native sessions."""
     run_config = agent._create_run_config()
+    if os.environ.get("SCENEEXPERT_GROUP_METER"):
+        from scenesmith.scene_expert.group_meter import metered_provider
+        slot = Path(os.environ["SCENEEXPERT_GROUP_METER"])
+        seed = read_json(slot / "reservation.json")["seed"]
+        agent.designer.model_settings.extra_body = {**(agent.designer.model_settings.extra_body or {}),"seed":seed}
+        run_config.model_provider = metered_provider(run_config.model_provider, slot)
     if snapshot.get("decision_boundary") == "first_mutation":
         if not isinstance(snapshot["input"], list):
             raise ValueError("shadow decision requires complete native list input")
@@ -811,7 +819,8 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
             or await agent.critic_session.get_items()
         ):
             raise ValueError("shadow sessions must be empty")
-        transaction = agent._begin_furniture_design_transaction(call_kind="initial")
+        transaction = agent._begin_furniture_design_transaction(call_kind=(
+            "change" if snapshot.get("group_designer_event") == "request_design_change" else "initial"))
         restored_controller = rebase(
             json_value(vars(agent.furniture_safety_controller)),
             str(private_root),

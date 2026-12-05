@@ -22,6 +22,7 @@ def main() -> int:
     parser.add_argument("--run-id")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--collection-root", type=Path)
+    parser.add_argument("--audit-root", type=Path)
     parser.add_argument("--log-root", type=Path)
     parser.add_argument("--max-file-mib", type=int, default=32)
     parser.add_argument("--max-total-mib", type=int, default=512)
@@ -52,6 +53,7 @@ def main() -> int:
                 max_total_bytes=args.max_total_mib * MIB,
                 require_final_views=args.require_final_views,
                 plan=args.plan,
+                audit_root=args.audit_root,
             )
         )
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
