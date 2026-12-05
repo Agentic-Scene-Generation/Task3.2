@@ -60,6 +60,7 @@ def endpoint(report: dict, raw: dict, spec: dict) -> dict:
                 "label": "unknown",
                 "reason": "target_unbound",
             },
+            native_angle="unknown",
             bearings={},
             target="unknown",
             physics="unknown",
@@ -200,6 +201,7 @@ def endpoint(report: dict, raw: dict, spec: dict) -> dict:
     return dict(
         geometry=geometry,
         bearings=bearings,
+        native_angle=native_label,
         target=target,
         physics=physical,
         protected=checks,
@@ -246,6 +248,12 @@ def read_experience(
     ):
         raise ValueError("window and frozen source allocation disagree")
 
+    if spec.get("use_mode") == "477_mesh.v1" and (
+        task.get("namespace"),
+        task.get("task_id"),
+        frozen.get("start", {}).get("mode"),
+    ) != ("sceneeval500", "477", "exact_snapshot"):
+        raise ValueError("477 mesh policy requires its exact TRAIN source")
     if frozen.get("start", {}).get("mode") == "exact_snapshot":
         from scenesmith.scene_expert.group_source import effective_identity
 
@@ -290,7 +298,11 @@ def read_experience(
         raise ValueError("missing or mismatched native designer requests")
     evaluation = dict(spec)
     post_reviews = {}
-    if criteria is not None:
+    if spec.get("use_mode") == "477_mesh.v1" and criteria is not None:
+        from scenesmith.scene_expert.group_guard import outcome_reviews
+
+        post_reviews = outcome_reviews(project, criteria, launch["plan_sha256"])
+    elif criteria is not None:
         criteria = dict(criteria)
         post_reviews = criteria.pop("post_reviews", {})
         if set(criteria) - {
@@ -398,42 +410,47 @@ def read_experience(
         task["task_id"] == "477"
         and frozen.get("start", {}).get("mode") == "exact_snapshot"
     ):
-        from scenesmith.scene_expert.group_source import verify_prestate_review
-        from scenesmith.scene_expert.replay_provenance import bound_file
+        from scenesmith.scene_expert import group_guard as guard
+        from scenesmith.scene_expert.group_source import (
+            verify_prestate_review,
+            effective_identity,
+        )
 
-        verify_prestate_review(project, frozen)
-        review_ref = post_reviews.get(ref["sha256"])
-        if review_ref is None and status == "positive":
-            status = "unknown"
-        if review_ref is not None:
-            pre = bound_json(
-                project, frozen["prestate_review"], "initial safeguard rubric"
-            )
-            review = bound_json(project, review_ref, "post-action safeguard review")
-            if (
-                review.get("window") != ref
-                or review.get("rubric") != pre["rubric"]
-                or review.get("raw_state_sha256") != after["raw_state_sha256"]
-                or not review.get("reviewer")
-            ):
-                raise ValueError(
-                    "post-action safeguards refer to another outcome or rubric"
+        before["safeguards"], after["safeguards"] = guard.unknown(), guard.unknown()
+        if spec.get("use_mode") == guard.MODE:
+            pre = verify_prestate_review(project, frozen)
+            initial = json.loads((source_root / "initial_state.json").read_bytes())
+            if digest(initial) != effective_identity(frozen):
+                raise ValueError("initial state differs from the signed restored scene")
+            rule = guard.load_rubric(project, spec)
+            pose = initial["objects"][rule["altar_id"]]["transform"]
+            if before["raw_state_sha256"] == digest(initial):
+                before["safeguards"] = guard.safeguards(
+                    project, frozen, initial, before, pre, pose
                 )
-            labels = []
-            for name in ("use_region", "altar", "walkway"):
-                observation = review["observations"][name]
-                bound_file(project, observation["evidence"], name)
-                labels.append(observation["label"])
-            if status == "positive":
-                status = (
-                    "damage"
-                    if "fail" in labels
-                    else (
-                        "positive"
-                        if all(label == "pass" for label in labels)
-                        else "unknown"
+            post_ref = post_reviews.get(ref["sha256"])
+            if post_ref:
+                post = bound_json(project, post_ref, "window protection review")
+                if (
+                    post.get("window") != ref
+                    or post.get("prestate_review") != frozen["prestate_review"]
+                    or not post.get("reviewer")
+                ):
+                    raise ValueError(
+                        "post-action review has a different parent or window"
                     )
+                actual = original(record["after"]["state"], "after_state.json")
+                after["safeguards"] = guard.safeguards(
+                    project, frozen, actual, after, post, pose
                 )
+        for side in (before, after):
+            side["use_distance"] = side["safeguards"]["use_region"]
+            side["target"] = side["native_angle"]
+        status = guard.window_status(before, after, moved, complete, actions)
+        from scenesmith.scene_expert.group_capture import has_planner_wire
+
+        if status == "positive" and not has_planner_wire(source_root, frozen, launch):
+            status = "unknown"
     key = digest(
         [
             task,

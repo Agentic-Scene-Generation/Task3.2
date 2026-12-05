@@ -52,6 +52,8 @@ CODE.update(
     for name in (
         "trial",
         "source",
+        "guard",
+        "guard_mesh",
         "decision",
         "capture",
         "census",
@@ -244,11 +246,21 @@ def preflight(root, plan, *, live=True):
             from pathlib import Path
 
             with TemporaryDirectory() as workspace:
-                restore(root, plan, Path(workspace))
-            if plan["task"]["task_id"] == "477":
-                from scenesmith.scene_expert.group_source import verify_prestate_review
+                if plan["task"]["task_id"] == "477":
+                    from scenesmith.scene_expert.group_source import (
+                        observe_start,
+                        require_eligible,
+                    )
+                    from scenesmith.scene_expert.group_guard import MODE
 
-                verify_prestate_review(root, plan)
+                    if plan["spec"].get("use_mode") != MODE:
+                        raise ValueError("477 requires the frozen mesh rubric")
+                    _, _, result, _ = observe_start(root, plan, None, Path(workspace))
+                    require_eligible(result)
+                else:
+                    restore(root, plan, Path(workspace))
+        elif live and plan["task"]["task_id"] == "477":
+            raise ValueError("477 collection requires the signed exact source")
     spec = plan["spec"]
     constraint = spec["constraint"]
     if (
@@ -646,8 +658,47 @@ def inspect(root, plan, sha, blind=None):
     arms = {}
     for arm in plan["arm_order"]:
         out = output_dir(root, plan, arm)
+        counts = {}
+        if plan["kind"] == "source" and plan["spec"].get("use_mode") == "477_mesh.v1":
+            from scenesmith.scene_expert.group_capture import has_planner_wire
+
+            allocated = (out / "allocation.json").exists()
+            if allocated:
+                validate_launch(
+                    plan,
+                    sha,
+                    arm,
+                    read_json(out / "approval.json"),
+                    read_json(out / "allocation.json"),
+                )
+            wire = (
+                allocated
+                and (out / "launch.json").exists()
+                and has_planner_wire(out, plan, read_json(out / "launch.json"))
+            )
+            counts = dict(
+                allocated=int(allocated),
+                first_request=int(wire),
+                action_observed=0,
+                determinate=0,
+                safe_repaired=0,
+            )
         if not (out / "terminal.json").is_file():
-            arms[arm] = dict(state="unknown", reason="missing_terminal")
+            partial = []
+            if counts and counts["allocated"] and (out / "launch.json").exists():
+                partial = [
+                    read_experience(
+                        root, reference(root, path), plan["spec"], plan["task"]
+                    )
+                    for path in sorted((out / "windows").glob("*/window.json"))
+                ]
+                counts["action_observed"] = int(any(w["actions"] for w in partial))
+            arms[arm] = dict(
+                state="unknown",
+                reason="missing_terminal",
+                counts=counts,
+                windows=partial,
+            )
             continue
         terminal = read_json(out / "terminal.json")
         launch = read_json(out / "launch.json")
@@ -683,6 +734,14 @@ def inspect(root, plan, sha, blind=None):
             row["windows"] = [
                 read_experience(root, ref, plan["spec"], plan["task"]) for ref in actual
             ]
+            if counts:
+                counts["action_observed"] = int(
+                    any(w["actions"] for w in row["windows"])
+                )
+                counts["determinate"] = int(
+                    any(w["status"] != "unknown" for w in row["windows"])
+                )
+                row["counts"] = counts
             row["interrupted_windows"] = sum(
                 not (p / "window.json").is_file()
                 for p in (out / "windows").glob("*")

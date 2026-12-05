@@ -93,6 +93,11 @@ def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
     hooks = dict(dispatch_hooks or {})
     if destination is not None:
         hooks["request"] = [on_request, *hooks.get("request", [])]
+    if callable(getattr(observer,"observe_http_response",None)):
+        async def on_response(response):
+            if response.request.url.path.endswith("/chat/completions"):
+                await observer.observe_http_response(response)
+        hooks["response"]=[*hooks.get("response",[]),on_response]
     if os.environ.get("SCENEEXPERT_GROUP_METER") and destination is not None:
         from scenesmith.scene_expert.slow_memory.paired import read_json
         path = Path(os.environ["SCENEEXPERT_GROUP_METER"]) / "http_bodies.json"

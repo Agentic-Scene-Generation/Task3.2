@@ -271,26 +271,44 @@ def verify_prestate_review(root, plan):
     review = bound_json(root, plan["prestate_review"], "independent prestate review")
     start = plan["start"]
     if (
-        review.get("schema_version") != "sceneexpert.group_prestate_review.v1"
+        review.get("schema_version") != "sceneexpert.group_prestate_review.v2"
         or review.get("task") != plan["task"]
         or review.get("start_sha256") != digest(start)
         or review.get("contract_reconstruction") != plan.get("contract_reconstruction")
         or review.get("effective_state_sha256") != effective_identity(plan)
         or review.get("spec_sha256") != digest(plan["spec"])
         or review.get("prestate_only") is not True
+        or review.get("outcomes_unseen") is not True
         or not review.get("reviewer")
         or review.get("geometry") != "fail"
+        or review.get("rubric") != plan["spec"].get("mesh_rubric")
         or review.get("eligible") is not True
     ):
         raise ValueError(
             "missing independent review of this exact failing TRAIN prestate"
         )
-    for key in ("use_region", "altar", "walkway"):
-        item = review["observations"][key]
-        if item.get("label") != "pass":
-            raise ValueError(f"unresolved prestate protection: {key}")
-        bound_file(root, item["evidence"], key)
-    bound_file(root, review["rubric"], "frozen use and protection rubric")
+    from scenesmith.scene_expert.group_guard import load_rubric
+
+    load_rubric(root, plan["spec"])
+    return review
+
+
+def require_eligible(result):
+    if (
+        result["native_angle"] != "fail"
+        or result["use_distance"] != "pass"
+        or result["physics"] != "pass"
+        or any(
+            v != "pass"
+            for v in [
+                *result["protected"].values(),
+                *result.get("safeguards", {}).values(),
+            ]
+        )
+    ):
+        raise ValueError(
+            "source lacks a certified failing angle with passing safeguards"
+        )
 
 
 def verify_first_request(owner, output):
@@ -324,6 +342,23 @@ def observe_start(root, plan, plan_sha, out):
     if proof["raw_state_sha256"] != digest(raw):
         raise ValueError("source changed during initial evaluation")
     result = endpoint(report, raw, plan["spec"])
+    if plan["spec"].get("use_mode") == "477_mesh.v1":
+        from scenesmith.scene_expert.group_guard import load_rubric, safeguards
+
+        review = verify_prestate_review(root, plan)
+        rule = load_rubric(root, plan["spec"])
+        if scene_identity(scene) != effective_identity(plan):
+            raise ValueError("changed prestate at safeguard review")
+        result["safeguards"] = safeguards(
+            root,
+            plan,
+            raw,
+            result,
+            review,
+            raw["objects"][rule["altar_id"]]["transform"],
+        )
+        result["use_distance"] = result["safeguards"]["use_region"]
+        result["target"] = result["native_angle"]
     for name, value in (("state", raw), ("report", report), ("proof", proof)):
         write_json(out / f"initial_{name}.json", value)
     receipt = dict(
@@ -389,16 +424,7 @@ def run_worker(plan_path: Path) -> None:
         verify_prestate_review(root, plan)
     work = out / "native"
     scene, cfg, result, receipt = observe_start(root, plan, launch["plan_sha256"], out)
-    if (
-        result["geometry"]["label"] != "fail"
-        or result["target"] != "fail"
-        or result["use_distance"] != "pass"
-        or result["physics"] != "pass"
-        or any(v != "pass" for v in result["protected"].values())
-    ):
-        raise ValueError(
-            "source lacks a certified failing angle with passing safeguards"
-        )
+    require_eligible(result)
     _configure_reasoning_persistence_for_worker(cfg)
     cfg["experiment"]["output_dir"] = str(work)
     experiment = IndoorSceneGenerationExperiment(OmegaConf.create(cfg))
@@ -418,7 +444,12 @@ def run_worker(plan_path: Path) -> None:
         resources.callback(agent.cleanup)
         agent._exact_source_receipt = receipt
         asyncio.run(agent.add_furniture(scene=scene, review_existing=True))
-        if not (out / "first_state.json").is_file():
+        from scenesmith.scene_expert.group_capture import has_planner_wire
+
+        if not (out / "first_state.json").is_file() or (
+            plan["spec"].get("use_mode") == "477_mesh.v1"
+            and not has_planner_wire(out, plan, launch)
+        ):
             raise ValueError(
                 "exact source ended before its first native planner request"
             )

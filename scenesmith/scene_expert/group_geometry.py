@@ -10,18 +10,25 @@ from scenesmith.scene_expert.slow_memory.paired import digest
 def use_policy(spec: dict) -> str:
     """Identify the purpose, measurement and safeguards shared by source and target."""
     rule = spec["constraint"]
-    return digest(
-        [
-            spec["rule"],
-            rule["targets"]["category"],
-            rule["subjects"]["category"],
-            rule["subjects"].get("secondary_category"),
-            spec.get("use_purpose"),
-            spec.get("max_horizontal_aabb_gap_m"),
-            spec.get("distance_exemption"),
-            sorted(spec["protected_checks"]),
-        ]
-    )
+    fields = [
+        spec["rule"],
+        rule["targets"]["category"],
+        rule["subjects"]["category"],
+        rule["subjects"].get("secondary_category"),
+        spec.get("use_purpose"),
+        spec.get("max_horizontal_aabb_gap_m"),
+        spec.get("distance_exemption"),
+        sorted(spec["protected_checks"]),
+    ]
+    if spec.get("use_mode") or "rubric_sha256" in spec:
+        fields.extend(
+            [
+                spec.get("use_mode"),
+                spec.get("mesh_rubric", {}).get("sha256"),
+                spec.get("rubric_sha256"),
+            ]
+        )
+    return digest(fields)
 
 
 def poses(report: dict, state: dict, geometry: dict) -> dict:

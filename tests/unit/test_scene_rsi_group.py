@@ -1015,3 +1015,372 @@ def test_477_native_restore_move_and_isolated_bank(tmp_path):
     print(
         "isolated_bank", exp["status"], exp["explained_ids"], len(selected["selected"])
     )
+
+    _exercise_mesh_bank(tmp_path, plan, np, reconstruction, record, objects)
+
+
+def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objects):
+    """Native mesh/software integration. Every signature and request lives inside pytest."""
+    import shutil
+    from scenesmith.scene_expert import group_guard as guard, group_source as source
+    from scenesmith.scene_expert.group_capture import has_planner_wire
+    from scenesmith.scene_expert.group_bank import freeze
+    from scenesmith.scene_expert.group_memory import select_hints
+    from scenesmith.scene_expert.group_geometry import use_policy
+
+    project = tmp_path / "software_only"
+    p, _ = ready_source(project, "477")
+    p.update(start=start, contract_reconstruction=reconstruction)
+    rule = dict(
+        schema_version=guard.MODE,
+        reviewer="pytest fixture only",
+        split="train",
+        seat_ids=[f"floor_cushion_{i}" for i in range(4)],
+        altar_id="altar_table_0",
+        rug_id="jute_rug_0",
+        door_id="door_1",
+        support="local_mesh_contact",
+        walk_model="west_door_disk_rug_walkable",
+        edge_range=[-5.0, 5.0],
+        overlap_range=[0.0, 1.0],
+        altar_center_tol_m=0.01,
+        altar_min_overlap=0.99,
+        position_tol_m=1e-6,
+        rotation_tol_deg=1e-5,
+        gap_tol_m=0.01,
+        penetration_tol_m=0.01,
+        disk_diameter_m=0.4,
+        approach_slack_m=0.16,
+    )
+    software_control = {"scope": "synthetic guard unit test only"}
+    control_ref = write(project, "inputs/calibration_control.json", software_control)
+    calibration = dict(
+        reviewer=rule["reviewer"],
+        outcomes_unseen=True,
+        disagreement_rule="unresolved remains unknown",
+        controls=[dict(split="train", anonymous_id="fixture", source=control_ref)],
+    )
+    rule["calibration"] = write(project, "inputs/calibration.json", calibration)
+    rubric = write(project, "inputs/test_rubric.json", rule)
+    spec = p["spec"] = dict(plan["spec"], use_mode=guard.MODE, mesh_rubric=rubric)
+    del spec["max_horizontal_aabb_gap_m"]
+    assert use_policy(spec) != use_policy(
+        dict(spec, mesh_rubric=dict(rubric, sha256="f" * 64))
+    )
+
+    def read(path):
+        return json.loads(path.read_bytes())
+
+    def raw(side):
+        return read(tmp_path / old_record[side]["state"]["path"])
+
+    states = {s: raw(s) for s in ("before", "after")}
+    initial = states["before"]
+    pose = initial["objects"][rule["altar_id"]]["transform"]
+
+    def review(side, name=None):
+        data = guard.packet(project, p, states[side])
+        labels = guard.decide(rule, data["measurements"], pose)
+        assert set(labels.values()) == {"pass"}, (labels, data["measurements"]["altar"])
+        evidence = write(project, f"inputs/{name or side}_mesh.json", data)
+        return dict(
+            raw_state_sha256=digest(states[side]),
+            rubric=rubric,
+            reviewer="pytest fixture only",
+            observations={
+                k: dict(label=v, evidence=evidence) for k, v in labels.items()
+            },
+        )
+
+    pre = review("before")
+    pre.update(
+        schema_version="sceneexpert.group_prestate_review.v2",
+        task=p["task"],
+        start_sha256=digest(start),
+        contract_reconstruction=reconstruction,
+        effective_state_sha256=source.effective_identity(p),
+        spec_sha256=digest(spec),
+        prestate_only=True,
+        outcomes_unseen=True,
+        geometry="fail",
+        eligible=True,
+    )
+    p["prestate_review"] = write(project, "inputs/pre.json", pre)
+    out, base, record, plan_ref, launch = fixture_allocation(project, p)
+    shutil.copytree(
+        (tmp_path / old_record["payload"]["path"]).parent, base, dirs_exist_ok=True
+    )
+    for key in ("before", "after", "requests", "payload"):
+        record[key] = old_record[key]
+    window = write(project, base / "window.json", record)
+    write_json(out / "terminal.json", dict(**launch, windows=[window], exit_code=0))
+    assert digest(initial) == source.effective_identity(p)
+    write_json(out / "initial_state.json", initial)
+    receipt = dict(
+        plan_sha256=plan_ref["sha256"],
+        start_sha256=digest(start),
+        restored_sha256=source.effective_identity(p),
+        state=start["state"],
+    )
+    for name in ("restored_state", "first_state"):
+        write_json(out / (name + ".json"), receipt)
+    # Real Worker eligibility path, using the existing AFS root for native restoration.
+    # Only the temporaries below are written, and no model service is started.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=ROOT / "tmp/sceneexpert_loop") as scratch:
+        run = Path(scratch)
+        export = copy.deepcopy(p)
+
+        def bind(name, value):
+            return write(ROOT, run / name, value)
+
+        relocated_control = dict(
+            calibration["controls"][0], source=bind("control.json", software_control)
+        )
+        relocated_rule = dict(
+            rule,
+            calibration=bind(
+                "calibration.json", dict(calibration, controls=[relocated_control])
+            ),
+        )
+        export["spec"]["mesh_rubric"] = bind("rubric.json", relocated_rule)
+        signed = copy.deepcopy(pre)
+        signed.update(
+            rubric=export["spec"]["mesh_rubric"], spec_sha256=digest(export["spec"])
+        )
+        evidence = bind(
+            "measurement.json",
+            dict(
+                read(project / pre["observations"]["altar"]["evidence"]["path"]),
+                rubric_sha256=export["spec"]["mesh_rubric"]["sha256"],
+            ),
+        )
+        for obs in signed["observations"].values():
+            obs["evidence"] = evidence
+        export["prestate_review"] = bind("review.json", signed)
+        _, _, verdict, _ = source.observe_start(ROOT, export, None, run)
+        source.require_eligible(verdict)
+        assert verdict["safeguards"] == dict.fromkeys(guard.FIELDS, "pass")
+    assert not has_planner_wire(out, p, launch)
+    planner = out / "planner/fixture/request_0000.json"
+    write_json(
+        planner,
+        dict(
+            model=p["backbone"]["base_model_alias"],
+            messages=[{"role": "user", "content": "fixture"}],
+            tools=[{"function": {"name": "request_initial_design"}}],
+        ),
+    )
+    write_json(
+        out / "first_planner_request.json",
+        dict(launch=launch, request=reference(out, planner), state=receipt),
+    )
+    assert has_planner_wire(out, p, launch)
+    manifest = project / "inputs/batch.json"
+    parent = write(
+        project,
+        manifest,
+        dict(
+            schema_version=trial.BATCH,
+            kind="source",
+            cohort=p["cohort"],
+            plans=[plan_ref],
+        ),
+    )
+    # The test harness only creates an outcome annex after freezing the allocation.
+    post = dict(review("after"), window=window, prestate_review=p["prestate_review"])
+
+    def publish(name, change=None):
+        r = dict(post, **(change or {}))
+        ann = project / ("inputs/" + name + "_outcomes.json")
+        write_json(
+            ann,
+            dict(
+                schema_version="sceneexpert.group_outcomes.v1",
+                reviewer="pytest fixture only",
+                parent_batch_sha256=parent["sha256"],
+                post_reviews={
+                    window["sha256"]: write(project, f"inputs/{name}_post.json", r)
+                },
+            ),
+        )
+        return freeze(
+            project, manifest, project / f"inputs/{name}_bank.json", outcomes=ann
+        )
+
+    missing = freeze(project, manifest, project / "inputs/missing.json")
+    assert missing["windows"][0]["status"] == "unknown" and not missing["entries"]
+    native = missing["windows"][0]["before"]
+    source.require_eligible(native)
+    assert native["use_distance"] == "pass" and native["native_angle"] == "fail"
+    blank = write(project, "inputs/blank.json", dict(measurements=[]))
+    bad = publish(
+        "empty",
+        dict(
+            observations={k: dict(label="pass", evidence=blank) for k in guard.FIELDS}
+        ),
+    )
+
+    def selected(bank):
+        return select_hints(
+            project, p, bank["entries"], "verified", objects, {"move_furniture_tool"}
+        )["selected"]
+
+    assert not selected(bad) and bad["windows"][0]["status"] == "unknown"
+    with pytest.raises(ValueError, match="rubric|state"):
+        publish("wrong_state", dict(raw_state_sha256="1" * 64))
+    with pytest.raises(ValueError, match="rubric"):
+        publish("wrong_rubric", dict(rubric=blank))
+    bank = publish("valid")
+    assert [bank["windows"][0]["key"]] == selected(bank)
+    assert bank["counts"][p["pair_id"]] == dict(
+        allocated=1,
+        first_request=1,
+        action_observed=1,
+        determinate=1,
+        safe_repaired=1,
+        damage=0,
+    )
+    print(
+        "exact_mesh_fixture",
+        bank["counts"][p["pair_id"]],
+        "empty_selected",
+        len(selected(bad)),
+    )
+    # A real, small native translation keeps the angular failure. Its state is a different
+    # starting point for the next window even when a later native move recovers the angle.
+    from omegaconf import OmegaConf
+    from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
+    from scenesmith.scene_expert.slow_memory.paired_scoring import score_raw_candidate
+
+    scene, cfg = source.restore(ROOT, p, tmp_path / "two_step")
+    sc = OmegaConf.create(
+        dict(
+            cfg["furniture_agent"],
+            scenebenchmark_critic=cfg["experiment"]["scenebenchmark_critic"],
+        )
+    )
+    key = "floor_cushion_1"
+    loc = scene.to_state_dict()["objects"][key]["transform"]["translation"]
+    move = FurnitureTools(scene=scene, asset_manager=None, cfg=sc)._move_furniture_impl
+    response = move(
+        object_id=key, x=loc[0] + 0.02, y=loc[1], z=0.0, yaw=None, roll=0.0, pitch=0.0
+    )
+    assert json.loads(response)["success"]
+    report, proof = score_raw_candidate(scene, sc)
+    later_state = scene.to_state_dict()
+    assert (
+        digest(later_state) != digest(initial)
+        and endpoint(report, later_state, spec)["native_angle"] == "fail"
+    )
+    later_dir = base.parent / "later"
+    shutil.copytree(base, later_dir)
+    later_record = copy.deepcopy(record)
+    for side in ("before", "after"):
+        for name in ("state", "proof", "report"):
+            target = later_dir / (side + "_" + name + ".json")
+            if side == "before":
+                write_json(
+                    target,
+                    {"state": later_state, "proof": proof, "report": report}[name],
+                )
+            later_record[side][name] = reference(project, target)
+    later_payload = read(later_dir / "payload.json")
+    later_payload["group_window"]["before"] = digest(later_state)
+    # Execute the absolute second move and require the actual after state to match.
+    args = later_payload["agent_trace"]["tool_calls"][0]["function"]["arguments"]
+    response = move(**args, z=0.0, roll=0.0, pitch=0.0)
+    assert json.loads(response)["success"]
+    actual_after = scene.to_state_dict()
+    actual_report, actual_proof = score_raw_candidate(scene, sc)
+    assert endpoint(actual_report, actual_after, spec)["native_angle"] == "pass"
+    later_payload["group_window"]["after"] = digest(actual_after)
+    later_payload["agent_trace"]["tool_results"][0]["output"] = response
+    for name, value in (
+        ("state", actual_after),
+        ("report", actual_report),
+        ("proof", actual_proof),
+    ):
+        later_record["after"][name] = write(
+            project, later_dir / ("after_" + name + ".json"), value
+        )
+    later_record["payload"] = write(project, later_dir / "payload.json", later_payload)
+    later_record["requests"] = [reference(project, later_dir / "request_0000.json")]
+    second = write(project, later_dir / "window.json", later_record)
+    states["after"] = actual_after
+    signed_after = dict(
+        review("after", "later"), window=second, prestate_review=p["prestate_review"]
+    )
+    annex = write(
+        project,
+        "inputs/later_annex.json",
+        dict(
+            schema_version="sceneexpert.group_outcomes.v1",
+            reviewer="pytest fixture only",
+            parent_batch_sha256=parent["sha256"],
+            post_reviews={
+                second["sha256"]: write(project, "inputs/later_post.json", signed_after)
+            },
+        ),
+    )
+    from scenesmith.scene_expert.group_evidence import read_experience
+
+    later = read_experience(
+        project,
+        second,
+        spec,
+        p["task"],
+        criteria=dict(batch=parent, outcome_annex=annex),
+    )
+    assert (
+        later["before"]["native_angle"] == "fail"
+        and later["after"]["native_angle"] == "pass"
+    )
+    assert (
+        later["before"]["safeguards"] == guard.unknown()
+        and later["status"] == "unknown"
+    )
+    obs = read(project / pre["observations"]["use_region"]["evidence"]["path"])[
+        "measurements"
+    ]
+    assert (
+        guard.decide(dict(rule, edge_range=[0, 1]), obs, pose)["use_region"] == "fail"
+    )
+    with pytest.raises(ValueError):
+        source.require_eligible(dict(native, use_distance="fail"))
+
+
+@pytest.mark.parametrize(
+    "angle,explained", [("fail", None), ("fail", ["seat"]), ("pass", ["seat"])]
+)
+def test_mesh_damage_and_unreviewed_window(angle, explained):
+    from scenesmith.scene_expert import group_guard as guard
+
+    passed = {k: "pass" for k in guard.FIELDS}
+    before = dict(
+        native_angle="fail",
+        safeguards=passed,
+        physics="pass",
+        protected={"collision": "pass"},
+    )
+    after = dict(before, native_angle=angle, safeguards=dict(passed, walkway="fail"))
+    assert (
+        guard.window_status(before, after, explained, bool(explained), []) == "damage"
+    )
+    assert (
+        guard.window_status(
+            dict(before, safeguards=guard.unknown()), after, explained, True, ["move"]
+        )
+        == "unknown"
+    )
+    assert (
+        guard.window_status(
+            dict(before, safeguards=dict(passed, altar="fail")),
+            after,
+            explained,
+            True,
+            ["move"],
+        )
+        == "inapplicable_protection"
+    )

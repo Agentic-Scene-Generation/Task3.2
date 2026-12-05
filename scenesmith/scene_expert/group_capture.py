@@ -155,11 +155,17 @@ async def record_planner(invoke, owner, *, role, event, **kwargs):
 
     out = Path(os.environ["SCENEEXPERT_GROUP_OUTPUT"])
     from scenesmith.scene_expert.group_source import verify_first_request
+
     verify_first_request(owner, out)
     directory = out / "planner" / uuid4().hex
     directory.mkdir(parents=True)
     launch = read_json(out / "launch.json")
     receipts = []
+    plan_path = out / "plan.json"
+    is_mesh = (
+        plan_path.is_file()
+        and read_json(plan_path)["spec"].get("use_mode") == "477_mesh.v1"
+    )
 
     class Observer:
         def observe_request(self, body):
@@ -171,6 +177,18 @@ async def record_planner(invoke, owner, *, role, event, **kwargs):
                 for name in tools
             ):
                 return
+            if is_mesh:
+                path = directory / f"request_{len(receipts):04}.json"
+                write_json(path, body)
+                if not (out / "first_planner_request.json").exists():
+                    write_json(
+                        out / "first_planner_request.json",
+                        dict(
+                            launch=launch,
+                            request=reference(out.resolve(), path),
+                            state=read_json(out / "first_state.json"),
+                        ),
+                    )
             receipts.append(
                 dict(
                     ordinal=len(receipts),
@@ -185,5 +203,68 @@ async def record_planner(invoke, owner, *, role, event, **kwargs):
                 dict(**launch, role=role, event=event, requests=receipts),
             )
 
-    with capture_wire(directory, observer=Observer()):
-        return await invoke(owner, role=role, event=event, **kwargs)
+        async def observe_http_response(self, response):
+            if not is_mesh or not receipts:
+                return
+            body = json.loads(response.request.content)
+            if digest(body) != receipts[-1]["wire_sha256"]:
+                return
+            ordinal = receipts[-1]["ordinal"]
+            await response.aread()
+            write_json(
+                directory / f"response_{ordinal:04}.json",
+                dict(
+                    request_sha256=digest(body),
+                    status_code=response.status_code,
+                    body=response.text,
+                ),
+            )
+
+    try:
+        with capture_wire(directory, observer=Observer()):
+            return await invoke(owner, role=role, event=event, **kwargs)
+    except BaseException as exc:
+        if is_mesh:
+            write_json(
+                directory / "error.json",
+                dict(error_type=type(exc).__name__, requests=len(receipts)),
+            )
+        raise
+
+
+def has_planner_wire(out, plan, launch):
+    """Check the first dispatched planner body against the launch, model and room."""
+    from scenesmith.scene_expert.replay_provenance import bound_json
+    from scenesmith.scene_expert.slow_memory.paired import read_json
+    from scenesmith.scene_expert.group_source import effective_identity
+
+    path = out / "first_planner_request.json"
+    if not path.exists():
+        return False
+    receipt = read_json(path)
+    ref = receipt["request"]
+    where = (out / ref["path"]).resolve()
+    if (
+        receipt["launch"] != launch
+        or receipt["state"] != read_json(out / "first_state.json")
+        or receipt["state"]
+        != dict(
+            plan_sha256=launch["plan_sha256"],
+            start_sha256=digest(plan["start"]),
+            restored_sha256=effective_identity(plan),
+            state=plan["start"]["state"],
+        )
+        or where.parent.parent != out.resolve() / "planner"
+        or where.name != "request_0000.json"
+    ):
+        raise ValueError("planner transport differs from assigned launch or prestate")
+    body = bound_json(out, ref, "first planner wire")
+    return bool(
+        body.get("model") == plan["backbone"]["base_model_alias"]
+        and body.get("messages")
+        and any(
+            "request_initial_design" in t.get("function", {}).get("name", "")
+            or "request_design_change" in t.get("function", {}).get("name", "")
+            for t in body.get("tools", [])
+        )
+    )

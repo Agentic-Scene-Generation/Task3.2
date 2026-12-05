@@ -14,7 +14,9 @@ from scenesmith.scene_expert.replay_provenance import bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json
 
 
-def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
+def freeze(
+    root: Path, batch_path: Path, destination: Path, *, outcomes: Path | None = None
+) -> dict:
     """Repeated publication of identical bytes is idempotent; existing revisions are immutable."""
     manifest = read_json(batch_path)
     if manifest.get("schema_version") != BATCH or manifest.get("kind") != "source":
@@ -28,10 +30,38 @@ def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
         if "use_policies" in manifest
         else {}
     )
+    from scenesmith.scene_expert.group_capture import reference
+    from scenesmith.scene_expert.group_guard import MODE, outcome_reviews
+
+    annex = (
+        {
+            "batch": reference(root, batch_path),
+            "outcome_annex": reference(root, outcomes),
+        }
+        if outcomes
+        else None
+    )
+    declared, reviewed = set(), set()
+    counts = {}
     for ref in manifest["plans"]:
         plan = bound_json(root, ref, "source bank member")
-        for window in audit["plans"][plan["pair_id"]]["arms"]["collect"]["windows"]:
+        arm = audit["plans"][plan["pair_id"]]["arms"]["collect"]
+        mesh = plan["spec"].get("use_mode") == MODE
+        if mesh:
+            if policies.get(plan["task"]["family"]) is not None:
+                raise ValueError(
+                    "mesh outcomes must be separate from the parent roster"
+                )
+            if annex:
+                declared.update(outcome_reviews(root, annex, ref["sha256"]))
+            counts[plan["pair_id"]] = dict(
+                arm.get("counts", {}), determinate=0, safe_repaired=0, damage=0
+            )
+        for window in arm["windows"]:
             criteria = policies.get(plan["task"]["family"])
+            if mesh:
+                criteria = annex
+                reviewed.add(window["source"]["sha256"])
             if criteria is not None:
                 window = read_experience(
                     root,
@@ -45,6 +75,20 @@ def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
                     source=window["source"], key=window["key"], status=window["status"]
                 )
             )
+            if mesh:
+                count = counts[plan["pair_id"]]
+                status = window["status"]
+                count["determinate"] |= int(status != "unknown")
+                count["safe_repaired"] |= int(status == "positive")
+                count["damage"] |= int(status == "damage")
+                windows[-1].update(
+                    before=window["before"],
+                    after=window["after"],
+                    explained_ids=window["explained_ids"],
+                    actions=window["actions"],
+                )
+                if status != "positive":
+                    continue
             if window["key"] in keys:
                 continue
             keys.add(window["key"])
@@ -56,6 +100,8 @@ def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
                     criteria=criteria,
                 )
             )
+    if annex and (not counts or declared - reviewed):
+        raise ValueError("outcome annex contains a window outside the mesh roster")
     value = dict(
         schema_version="sceneexpert.group_bank.v1",
         cohort=manifest["cohort"],
@@ -63,6 +109,8 @@ def freeze(root: Path, batch_path: Path, destination: Path) -> dict:
         windows=windows,
         use_policies=manifest.get("use_policies"),
     )
+    if counts:
+        value.update(counts=counts, outcome_annex=annex)
     data = (
         json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     ).encode()
@@ -89,9 +137,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--outcomes", type=Path)
     args = parser.parse_args()
     print(
         json.dumps(
-            freeze(Path.cwd().resolve(), args.batch, args.output), ensure_ascii=False
+            freeze(
+                Path.cwd().resolve(), args.batch, args.output, outcomes=args.outcomes
+            ),
+            ensure_ascii=False,
         )
     )
