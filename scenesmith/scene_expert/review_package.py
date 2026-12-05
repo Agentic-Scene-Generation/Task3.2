@@ -99,7 +99,13 @@ def _policy(path: Path, relative: Path) -> tuple[int | None, str]:
         control_preflight = "acp_logs" in parts and path.name.endswith(
             ("_preflight.json", "_dry_run.json")
         )
-        if path.name in SUMMARY_FILES or "exit_status" in path.name or control_preflight:
+        worker_selector = path.name.startswith("selector_") and path.suffix == ".json"
+        if (
+            path.name in SUMMARY_FILES
+            or worker_selector
+            or "exit_status" in path.name
+            or control_preflight
+        ):
             return 0, "run_summary"
         if path.name in {"failure.json", "status.json", "tool_execution_failure.json"}:
             return 1, "failure_or_status"

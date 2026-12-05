@@ -13,8 +13,9 @@ _CHECKPOINT = Path("scene_states/scene_after_furniture/scene_state.json")
 
 def _room_path(scene: Path, entry: dict) -> Path:
     scene = scene.resolve()
-    room = Path(entry["scene_state_path"]).resolve(strict=True)
-    if not room.is_relative_to(scene) or not room.is_dir():
+    declared = Path(entry["scene_state_path"]).absolute()
+    room = declared.resolve()
+    if room != declared or not room.is_relative_to(scene) or room == scene:
         raise ValueError("furniture checkpoint room differs from its source scene")
     return room
 
@@ -85,22 +86,30 @@ def verify_checkpoint(
     if (
         not isinstance(digest, str)
         or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
         or ref != _binding(scene, room, digest, report, entry, run)
     ):
         raise ValueError(
             "missing or mismatched same-attempt furniture checkpoint binding"
         )
     path = scene / ref["path"]
-    if path.resolve() != path or not path.is_file():
-        raise ValueError("missing retained furniture checkpoint")
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("retained furniture checkpoint bytes changed")
-    original = room / _CHECKPOINT
-    if latest and (
-        original.resolve() != original
-        or not original.is_file()
-        or original.read_bytes() != data
-    ):
-        raise ValueError("latest on-disk furniture checkpoint missing or changed")
+    paths = [path, room / _CHECKPOINT] if latest else [path]
+    missing = None
+    data = None
+    for candidate in paths:
+        if candidate.resolve() != candidate or (
+            candidate.exists() and not candidate.is_file()
+        ):
+            raise ValueError("unexpected furniture checkpoint location")
+        try:
+            data = candidate.read_bytes()
+        except FileNotFoundError as exc:
+            missing = exc
+            continue
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(
+                "retained or latest on-disk furniture checkpoint bytes changed"
+            )
+    if missing is not None:
+        raise missing
     _restore(data, room, entry["post_scene_state"])

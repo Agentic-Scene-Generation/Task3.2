@@ -6,7 +6,10 @@ import hashlib
 import json
 from pathlib import Path
 
-from scenesmith.scene_expert.bank_admission import certified_plan_bytes
+from scenesmith.scene_expert.bank_admission import (
+    canonical_budget,
+    certified_plan_bytes,
+)
 from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.memory.state import state_hash
 from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
@@ -32,7 +35,9 @@ def replay_development_batch(
         raise ValueError("batch replay requires a frozen official development cohort")
     _, assigned = _assigned_cases(plan, root)
     receipt = certified_plan_bytes(root, plan, assigned)
-    approved = json.loads(receipt)["records"]
+    admission = json.loads(receipt)
+    approved = admission["records"]
+    contract = admission["selection_contract"]
     assignments = {case["id"]: case for case in plan["cases"]}
     cohort_by_id = {case["id"]: case for case in cohort["cases"]}
     targets = batch["targets"]
@@ -80,6 +85,13 @@ def replay_development_batch(
                 raise ValueError(
                     f"{case_id}: {field} differs from the frozen cohort plan"
                 )
+        if (
+            frozen.get("cohort_manifest") != plan["cohort_manifest"]
+            or canonical_budget(frozen["budget"]) != contract["budget"]
+        ):
+            raise ValueError(
+                f"{case_id}: replay cohort or budget differs from the frozen selection contract"
+            )
         target = {
             "namespace": "sceneeval500",
             "split": "development",
@@ -140,7 +152,7 @@ def replay_development_batch(
             seen[kind].add(identity)
         fixed_controls = (
             frozen["memory_sha256"],
-            frozen["budget"],
+            contract["budget"],
             frozen["source_authorization"]["sha256"],
             frozen["random_seed"],
             frozen["random_draws"],
@@ -183,6 +195,7 @@ def replay_development_batch(
         }
     return {
         "batch_sha256": digest,
+        "selection_contract": contract,
         "bank_admission_sha256": hashlib.sha256(receipt).hexdigest(),
         "cases": rows,
         "comparisons": comparisons,

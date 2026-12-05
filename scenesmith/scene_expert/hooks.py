@@ -3380,6 +3380,25 @@ def build_hook_runner(
         "dir",
         cfg_dict.get("paths", {}).get("memory_dir", "outputs/scene_expert_memory"),
     )
+    ret_cfg = memory_cfg.get("retrieval", {}) or {}
+    if evaluation_requested or component_flags["fast_memory_retrieval"]:
+        injection_policy = MemoryInjectionPolicy(
+            mode=selection_mode,
+            max_total_records=_cfg_int(injection_cfg.get("max_total_records"), 3),
+            max_success_cases=_cfg_int(injection_cfg.get("max_success_cases"), 1),
+            max_failure_cases=_cfg_int(injection_cfg.get("max_failure_cases"), 1),
+            max_skills=_cfg_int(injection_cfg.get("max_skills"), 1),
+            max_total_chars=_cfg_int(injection_cfg.get("max_total_chars"), 8000),
+            require_verified_failures=_cfg_bool(
+                injection_cfg.get("require_verified_failures"), True
+            ),
+            require_failure_grounding=_cfg_bool(
+                injection_cfg.get("require_failure_grounding"), True
+            ),
+            object_overlap_threshold=_cfg_float(
+                ret_cfg.get("object_overlap_threshold"), 0.15
+            ),
+        )
     admitted_records = None
     if evaluation_requested:
         from scenesmith.scene_expert.bank_admission import load_admitted_records
@@ -3389,10 +3408,15 @@ def build_hook_runner(
         if not receipt_path or not digest:
             raise ValueError("Paired evaluation requires a certified frozen bank")
         admitted_records = load_admitted_records(
-            Path(receipt_path), digest, Path(memory_dir), evaluation_pair_id, prompt
+            Path(receipt_path),
+            digest,
+            Path(memory_dir),
+            evaluation_pair_id,
+            prompt,
+            worker_policy=injection_policy,
+            arm=evaluation_arm,
         )
     exclude_source_task_id = ""
-    ret_cfg = memory_cfg.get("retrieval", {}) or {}
     if _cfg_bool(ret_cfg.get("exclude_same_task"), True):
         exclude_source_task_id = (
             "task_" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
@@ -3475,23 +3499,7 @@ def build_hook_runner(
             retriever,
             store=memory_store,
             admitted_records=admitted_records,
-            policy=MemoryInjectionPolicy(
-                mode=selection_mode,
-                max_total_records=_cfg_int(injection_cfg.get("max_total_records"), 3),
-                max_success_cases=_cfg_int(injection_cfg.get("max_success_cases"), 1),
-                max_failure_cases=_cfg_int(injection_cfg.get("max_failure_cases"), 1),
-                max_skills=_cfg_int(injection_cfg.get("max_skills"), 1),
-                max_total_chars=_cfg_int(injection_cfg.get("max_total_chars"), 8000),
-                require_verified_failures=_cfg_bool(
-                    injection_cfg.get("require_verified_failures"), True
-                ),
-                require_failure_grounding=_cfg_bool(
-                    injection_cfg.get("require_failure_grounding"), True
-                ),
-                object_overlap_threshold=_cfg_float(
-                    ret_cfg.get("object_overlap_threshold"), 0.15
-                ),
-            ),
+            policy=injection_policy,
         )
     if component_flags["memory_writer"]:
         writer_kwargs: dict[str, Any] = {

@@ -55,6 +55,26 @@ def selection_from_record(
     layouts: set[tuple[str, str]] | None = None,
 ) -> RetrievedMemorySelection:
     """Render one identity-bound payload with conservative legacy evidence."""
+    content_hash = record_content_hash(record)
+    if layouts is not None and record.spatial_relations:
+        # The legacy format has no directed, episode-bound native witness.
+        # Keep measurements and task requirements in the view, never mutate the bank.
+        projected = [
+            relation.model_copy(
+                update={
+                    "geometry_verified": False,
+                    "verification_status": (
+                        "requirement_only"
+                        if relation.verification_status == "requirement_only"
+                        else "unknown"
+                    ),
+                    "verification_evidence": [],
+                    "claim_hash": "",
+                }
+            )
+            for relation in record.spatial_relations
+        ]
+        record = record.model_copy(update={"spatial_relations": projected})
     if isinstance(record, SuccessCase):
         kind, memory_id, filename = "success", record.case_id, "success_cases.jsonl"
         text, layout = record.to_positive_guidance(), record.to_placement_text()
@@ -125,7 +145,7 @@ def selection_from_record(
         bank_revision=bank_revision,
         injected_text=text,
         placement_text=layout,
-        content_hash=record_content_hash(record),
+        content_hash=content_hash,
         payload_version=PAYLOAD_VERSION,
         evidence_warnings=warnings,
         spatial_relations=[

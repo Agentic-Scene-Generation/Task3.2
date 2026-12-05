@@ -490,6 +490,7 @@ class BudgetedMemoryRetriever:
                     "max_failure_cases": self.policy.max_failure_cases,
                     "max_skills": self.policy.max_skills,
                     "max_total_chars": self.policy.max_total_chars,
+                    "object_overlap_threshold": self.policy.object_overlap_threshold,
                     "require_verified_failures": self.policy.require_verified_failures,
                     "require_failure_grounding": self.policy.require_failure_grounding,
                     "selected_records": consumed_records,

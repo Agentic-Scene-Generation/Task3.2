@@ -13,7 +13,12 @@ from types import SimpleNamespace
 import pytest
 
 from scenesmith.scene_expert import policy_pair
-from scenesmith.scene_expert.bank_admission import BANK_FILES
+from scenesmith.scene_expert.bank_admission import (
+    BANK_FILES,
+    canonical_budget,
+    selection_contract,
+    worker_observation,
+)
 from scenesmith.scene_expert.decision_replay import replay_decision
 from scenesmith.scene_expert.experiment_identity import stable_control_signature
 from scenesmith.scene_expert.memory.coverage import (
@@ -684,6 +689,13 @@ def test_paired_inference_keeps_unknowns_and_reproduces_exact_sizing() -> None:
     assert exact_power(115, 0.35, 0.15) == pytest.approx(0.7483, abs=0.0001)
 
 
+def _freeze_contract(root, plan):
+    path = root / plan["cohort_manifest"]["path"]
+    cohort = json.loads(path.read_bytes())
+    cohort["selection_contract"] = selection_contract(plan)
+    plan["cohort_manifest"] = _ref(root, _save_json(path, cohort))
+
+
 @pytest.fixture
 def frozen_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(
@@ -716,7 +728,8 @@ def frozen_pair(tmp_path, monkeypatch):
     writer = csv.DictWriter(derived, fieldnames=[*row, "SceneScope"])
     writer.writeheader()
     writer.writerows(
-        dict(rows[key], SceneScope="single_room") for key in ("369", "370")
+        dict(rows[key], SceneScope="single_room")
+        for key in ("369", "370", "406", "424", "442")
     )
     registry = create("data/registry.csv", derived.getvalue())
     cohort = create(
@@ -806,6 +819,22 @@ def frozen_pair(tmp_path, monkeypatch):
     plan["memory_sha256"] = {
         name: _ref(tmp_path, bank / name)["sha256"] for name in BANK_FILES
     }
+    manifest = json.loads((tmp_path / cohort["path"]).read_bytes())
+    for identifier in ("406", "424", "442"):
+        raw = json.dumps(
+            rows[identifier], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        manifest["cases"].append(
+            {
+                **manifest["cases"][0],
+                "id": identifier,
+                "family": f"family-{identifier}",
+                "raw_row_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            }
+        )
+    _save_json(tmp_path / cohort["path"], manifest)
+    plan["budget"] = {"max_total_records": 1}
+    _freeze_contract(tmp_path, plan)
     plan_ref = create("plan.json", json.dumps(plan))
     return tmp_path / plan_ref["path"], plan_ref["sha256"]
 
@@ -1026,6 +1055,17 @@ def run_policy_pair(frozen_pair, tmp_path, monkeypatch):
             assert cmd[:2] == ["bash", "scripts/run_parallel_critic_on.sh"]
             output = Path(kwargs["env"]["OUTPUT_ROOT"])
             arm = kwargs["env"]["SCENEEXPERT_EVAL_ARM"]
+            env = kwargs["env"]
+            policy = canonical_budget(plan["budget"])
+            case.artifacts(output)["selector"].write_bytes(
+                worker_observation(
+                    env["SCENEEXPERT_BANK_ADMISSION_SHA256"],
+                    case.prompt,
+                    arm,
+                    env["SCENEEXPERT_MEMORY_SELECTION_MODE"],
+                    policy,
+                )
+            )
             metrics = _policy_metrics(arm, case.prompt)
             if replace_metrics is not None:
                 replace_metrics(metrics)
@@ -1890,7 +1930,11 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
         },
     )
     monkeypatch.setattr(
-        decision_batch, "certified_plan_bytes", lambda *args: b'{"records":{}}'
+        decision_batch,
+        "certified_plan_bytes",
+        lambda *args: json.dumps(
+            {"records": {}, "selection_contract": {"budget": canonical_budget({})}}
+        ).encode(),
     )
     for case in cases:
         identifier = case["id"]
@@ -1912,6 +1956,7 @@ def test_development_batch_distinguishes_independent_empty_observations_from_ali
         }
         frozen.update(
             source_roster=_ref(tmp_path, cohort),
+            cohort_manifest=_ref(tmp_path, cohort),
             memory_sha256={},
             budget={},
             random_seed=42,
@@ -2211,6 +2256,7 @@ def test_online_admission_and_strict_replay_agree(frozen_pair, tmp_path):
     def bind(key, value):
         ref = _ref(tmp_path, _save_json(tmp_path / (key + ".json"), value))
         replay[key] = plan[key] = ref
+        _freeze_contract(tmp_path, plan)
         _save_json(path, plan)
         _save_json(replay_path, replay)
 
@@ -2282,6 +2328,7 @@ def test_online_admission_and_strict_replay_agree(frozen_pair, tmp_path):
     plan["memory_sha256"] = {
         name: _ref(tmp_path, bank / name)["sha256"] for name in replay["memory_sha256"]
     }
+    _freeze_contract(tmp_path, plan)
     _save_json(path, plan)
     assert policy_pair.main(dry_args) == 2
     with pytest.raises(ValueError, match=unseen):
@@ -2379,6 +2426,7 @@ def test_planner_uses_native_layout_independently_of_execution(
     bank = tmp_path / plan["memory_dir"]
     for name in BANK_FILES:
         copyfile(tmp_path / ctl["memory_dir"] / name, bank / name)
+    _freeze_contract(tmp_path, plan)
     approved = json.loads(policy_pair._read_plan(plan, tmp_path)["bank_admission"])[
         "records"
     ]
@@ -2541,6 +2589,7 @@ def test_mixed_archived_episodes_are_filtered_per_check_in_all_planner_arms(
             name: _ref(tmp_path, bank / name)["sha256"] for name in BANK_FILES
         },
     )
+    _freeze_contract(tmp_path, plan)
     admitted = json.loads(policy_pair._read_plan(plan, tmp_path)["bank_admission"])[
         "records"
     ]
@@ -2581,33 +2630,6 @@ def test_inspect_batch_keeps_missing_arm_admission_in_four_family_denominator(
     plan = json.loads(plan_path.read_bytes())
     cohort_path = tmp_path / plan["cohort_manifest"]["path"]
     cohort = json.loads(cohort_path.read_bytes())
-    registry = tmp_path / plan["registry_csv"]["path"]
-    annotation = tmp_path / plan["original_csv"]["path"]
-    with annotation.open(encoding="utf8", newline="") as stream:
-        rows = {row["ID"]: row for row in csv.DictReader(stream)}
-    with registry.open("a", encoding="utf8", newline="") as stream:
-        writer = csv.DictWriter(stream, [*rows["370"], "SceneScope"])
-        for identifier in ("406", "424", "442"):
-            row = rows[identifier]
-            writer.writerow(dict(row, SceneScope="single_room"))
-            digest = hashlib.sha256(
-                json.dumps(
-                    row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-            cohort["cases"].append(
-                {
-                    **cohort["cases"][0],
-                    "id": identifier,
-                    "family": f"family-{identifier}",
-                    "raw_row_sha256": digest,
-                }
-            )
-    plan.update(
-        registry_csv=_ref(tmp_path, registry),
-        cohort_manifest=_ref(tmp_path, _save_json(cohort_path, cohort)),
-    )
-    _save_json(plan_path, plan)
     run_policy_pair()
     review = _blind_review(tmp_path, plan_path, {"greedy": False, "exact": True})
     assignments = []
@@ -2681,3 +2703,158 @@ def test_inspect_batch_keeps_missing_arm_admission_in_four_family_denominator(
     receipt.write_bytes(original)
     assert policy_pair.main(args) == 3
     assert json.loads(capsys.readouterr().out) == known
+
+
+@pytest.mark.parametrize("label", ["pass", "fail"])
+def test_paired_legacy_geometry_keeps_measurements_without_verdict(tmp_path, label):
+    from scenesmith.scene_expert.global_planner import _format_memory_for_prompt
+    from scenesmith.scene_expert.memory.contracts import (
+        record_content_hash,
+        selection_from_record,
+    )
+
+    relation = _verified_relation("near", "chair", "table", "distance")
+    relation.clearance_m = {"observed": 0.42}
+    relation.verification_status = "verified_" + label
+    relation.verification_evidence[0].label = label
+    relation.claim_hash = relation.current_claim_hash()
+    record = SuccessCase(
+        case_id="legacy",
+        room_type="study",
+        stage="furniture",
+        positive_guidance=["Allow space to pull back the chair."],
+        spatial_relations=[relation],
+    )
+    assert relation.has_verified_geometry or relation.has_verified_failure
+    before = record.model_dump_json()
+    row = selection_from_record(record, rank=1, memory_dir=tmp_path, layouts=set())
+    (payload,) = json.loads(_format_memory_for_prompt(MemoryPack(selections=[row])))
+    assert payload["spatial_relations"][0]["verification_status"] == "unverified"
+    assert payload["spatial_relations"][0]["clearance_m"] == {"observed": 0.42}
+    assert not payload["verified_spatial_reference"]
+    assert "spatial_evidence_not_verified" in row.evidence_warnings
+    assert (
+        row.content_hash == record_content_hash(record)
+        and record.model_dump_json() == before
+    )
+
+
+def test_single_family_cannot_use_another_held_out_family(
+    frozen_pair, tmp_path, monkeypatch
+):
+    from shutil import copyfile
+    from tests.unit import test_placement_execution_evidence as fixtures
+
+    path, _ = frozen_pair
+    plan = json.loads(path.read_bytes())
+    annotation = tmp_path / plan["original_csv"]["path"]
+    with annotation.open(encoding="utf8", newline="") as stream:
+        raw = next(row for row in csv.DictReader(stream) if row["ID"] == "442")
+    member = json.loads((tmp_path / plan["cohort_manifest"]["path"]).read_bytes())[
+        "cases"
+    ][-1]
+    monkeypatch.setattr(fixtures, "PROMPT", raw["Description"])
+    replay, auth, source, *_ = fixtures._prepare_execution_replay(tmp_path)
+    source.update(
+        namespace="sceneeval500",
+        family=member["family"],
+        raw_row_sha256=member["raw_row_sha256"],
+    )
+    auth["sources"][0].update(
+        source, case_id="442", annotation_csv=plan["original_csv"]
+    )
+    auth["records"][0]["sources"] = [source]
+    for witness in auth["records"][0]["witnesses"]:
+        witness["source"] = source
+    roster = {
+        "task_source": {
+            "namespace": "sceneeval500",
+            "original_csv": plan["original_csv"],
+        },
+        "tasks": [
+            {
+                "dataset_task_id": "442",
+                "raw_row_sha256": member["raw_row_sha256"],
+                "task_family": member["family"],
+                "split": "train",
+                "prompt": raw["Description"],
+            }
+        ],
+    }
+    plan.update(
+        source_roster=_ref(tmp_path, _save_json(tmp_path / "rows.json", roster)),
+        source_authorization=_ref(tmp_path, _save_json(tmp_path / "grants.json", auth)),
+        memory_sha256=replay["memory_sha256"],
+    )
+    for name in BANK_FILES:
+        copyfile(
+            tmp_path / replay["memory_dir"] / name, tmp_path / plan["memory_dir"] / name
+        )
+    _freeze_contract(tmp_path, plan)
+    assert [row["id"] for row in plan["cases"]] == ["370"]
+    with pytest.raises(ValueError, match="overlaps another assigned target"):
+        policy_pair._read_plan(plan, tmp_path)
+
+
+def test_worker_observes_plan_budget_or_refuses(frozen_pair, tmp_path, monkeypatch):
+    from scenesmith.scene_expert.bank_admission import BUDGET_ENV, load_admitted_records
+
+    plan = json.loads(frozen_pair[0].read_bytes())
+    plan["budget"] = {
+        "max_total_chars": 512,
+        "max_total_records": 2,
+        "object_overlap_threshold": 0.45,
+        "require_failure_grounding": False,
+    }
+    with pytest.raises(ValueError, match="selection contract"):
+        policy_pair._read_plan(plan, tmp_path)
+    _freeze_contract(tmp_path, plan)
+    frozen = policy_pair._read_plan(plan, tmp_path)
+    monkeypatch.setenv(BUDGET_ENV["max_total_chars"], "128")
+    for arm in plan["arm_order"]:
+        _, env, output = policy_pair._command(tmp_path, frozen, arm, "a" * 64)
+        output.mkdir(parents=True)
+        receipt = output / "bank_admission.json"
+        receipt.write_bytes(frozen["bank_admission"])
+        controls = {k: json.loads(env[name]) for k, name in BUDGET_ENV.items()}
+        assert controls == canonical_budget(plan["budget"])
+        args = (
+            receipt,
+            env["SCENEEXPERT_BANK_ADMISSION_SHA256"],
+            tmp_path / plan["memory_dir"],
+            plan["pair_id"],
+            frozen["assigned"]["370"].prompt,
+        )
+        for cap in (512, 128, 512):
+            effective = MemoryInjectionPolicy(
+                **(controls | {"max_total_chars": cap}),
+                mode=env["SCENEEXPERT_MEMORY_SELECTION_MODE"],
+            )
+            if cap == 128:
+                with pytest.raises(ValueError, match="effective Worker selector"):
+                    load_admitted_records(*args, worker_policy=effective, arm=arm)
+            else:
+                load_admitted_records(*args, worker_policy=effective, arm=arm)
+        (observed,) = output.glob("selector_*.json")
+        assert json.loads(observed.read_bytes())["budget"] == controls
+
+
+def test_worker_receipt_loss_and_conflict_preserve_review(
+    frozen_pair, run_policy_pair, tmp_path, capsys
+):
+    args = run_policy_pair()
+    review = _blind_review(tmp_path, frozen_pair[0], {"greedy": False, "exact": True})
+    args += ["--blinded-review", str(review)]
+    (receipt,) = (tmp_path / "outputs/critic_probe/synthetic_exact").glob(
+        "selector_*.json"
+    )
+    original = receipt.read_bytes()
+    receipt.unlink()
+    capsys.readouterr()
+    assert policy_pair.main(args) == 3
+    primary = json.loads(capsys.readouterr().out)["reviewed_primary"]
+    assert primary["assigned_families"] == primary["unknown_pairs"] == 1
+    receipt.write_bytes(original + b" ")
+    assert policy_pair.main(args) == 2
+    receipt.write_bytes(original)
+    assert policy_pair.main(args) == 0

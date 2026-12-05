@@ -35,6 +35,7 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
     ):
         raise ValueError("batch must cover the complete frozen family roster")
 
+    common_sources = None
     plans = set()
     plan_ids = set()
     jobs = set()
@@ -59,6 +60,22 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
             raise ValueError(
                 f"{family}: pair plan conflicts with the frozen assignment"
             )
+        # Path aliases may differ; the evidence bytes and rule must agree.
+        fields = (
+            plan.get("memory_sha256"),
+            (plan.get("source_roster") or {}).get("sha256"),
+            (plan.get("source_authorization") or {}).get("sha256"),
+        )
+        if all(value is not None for value in fields):
+            if common_sources is not None and fields != common_sources:
+                raise ValueError(
+                    f"{family}: conflicting source contracts across assigned families"
+                )
+            common_sources = fields
+        if "selection_contract" in cohort:
+            from scenesmith.scene_expert.bank_admission import checked_contract
+
+            checked_contract(plan, cohort)
         plans.add(assignment["plan"]["sha256"])
         plan_ids.add(plan["pair_id"])
         row = rows[family] = {
@@ -106,6 +123,7 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
         summary["exact_mcnemar_two_sided_p"] = None
         summary["conservative_95pct_risk_difference_interval"] = None
     return {
+        "selection_contract": cohort.get("selection_contract"),
         "batch_sha256": hashlib.sha256(data).hexdigest(),
         "contrast": batch["contrast"],
         "phase": cohort["phase"],

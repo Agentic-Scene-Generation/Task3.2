@@ -648,8 +648,19 @@ def test_complete_native_execution_survives_checkpoint_restore(tmp_path, operati
     write(checkpoint, changed)
     with pytest.raises(ValueError, match="on-disk furniture checkpoint"):
         replay_decision(tmp_path, replay)
-    checkpoint.unlink()
+    retained = (
+        Path(entry["scene_state_path"]).parent / entry["placement_checkpoint"]["path"]
+    )
+    retained.unlink()
+    # The missing retained copy cannot mask altered bytes at the original.
     with pytest.raises(ValueError, match="on-disk furniture checkpoint"):
+        replay_decision(tmp_path, replay)
+    checkpoint.write_bytes(original)
+    with pytest.raises(FileNotFoundError):
+        replay_decision(tmp_path, replay)
+    retained.write_bytes(original)
+    checkpoint.unlink()
+    with pytest.raises(FileNotFoundError):
         replay_decision(tmp_path, replay)
     checkpoint.write_bytes(original)
     assert replay_decision(tmp_path, replay)["arms"]["coverage_exact"] == arm

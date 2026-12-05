@@ -16,6 +16,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from scenesmith.scene_expert.bank_admission import (
+    ADMISSION_SCHEMA,
+    BUDGET_ENV,
+    checked_contract,
+    selection_contract,
+    worker_observation,
+    worker_observation_path,
+)
 from scenesmith.scene_expert.experiment_identity import (
     EVALUATION_PAIRS,
     SELECTION_ARMS,
@@ -69,6 +77,9 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/task_compiler.py",
     "scenesmith/scene_expert/global_planner.py",
     "scenesmith/scene_expert/paired_metrics.py",
+    "scenesmith/scene_expert/policy_batch.py",
+    "scenesmith/scene_expert/decision_batch.py",
+    "scenesmith/scene_expert/decision_replay.py",
     "scenesmith/scene_expert/paired_inference.py",
     "scenesmith/scene_expert/run_metrics.py",
     "scenesmith/scene_expert/memory/adaptation.py",
@@ -169,10 +180,41 @@ class AssignedCase:
         hydra = output / "critic_on" / self.batch_id / "hydra"
         scene = hydra / self.scene_id
         return {
+            "selector": worker_observation_path(output, self.prompt),
             "status": scene / "scene_status.json",
             "trace": hydra / "traces" / f"trace_{self.scene_index:06d}.json",
             "render": scene / "critic_final_views" / "render_manifest.json",
         }
+
+
+def _validate_member(
+    identifier: str, raw: dict, digest: str, frozen: dict, phase: str
+) -> None:
+    """Check an assigned or held-out family against its original official row."""
+    axes = frozen.get("complexity_axes")
+    exposures = frozen.get("exposures")
+    if (
+        not identifier.isascii()
+        or not identifier.isdecimal()
+        or int(identifier) <= 100
+        or raw["Difficulty"].strip().casefold() != "hard"
+        or frozen.get("raw_row_sha256") != digest
+        or not _safe_id(frozen.get("family"))
+        or raw.get("SceneScope") != "single_room"
+        or frozen.get("split") != phase
+        or frozen.get("scope") != "single_room"
+        or frozen.get("assets_observable") is not True
+        or not isinstance(axes, list)
+        or not all(isinstance(x, str) and x.strip() for x in axes)
+        or len({x.strip().casefold() for x in axes}) < 2
+        or not isinstance(exposures, list)
+        or not all(isinstance(x, str) and x.strip() for x in exposures)
+        or phase == "confirmation"
+        and exposures
+    ):
+        raise ValueError(
+            f"{identifier}: assignment violates the frozen complex cohort or exposure boundary"
+        )
 
 
 def _assigned_cases(
@@ -279,29 +321,9 @@ def _assigned_cases(
             )
         if official:
             frozen = cohort.get(identifier, {})
-            axes = frozen.get("complexity_axes")
-            exposures = frozen.get("exposures")
-            if (
-                not identifier.isascii()
-                or not identifier.isdecimal()
-                or int(identifier) <= 100
-                or raw["Difficulty"].strip().casefold() != "hard"
-                or frozen.get("raw_row_sha256") != digest
-                or frozen.get("family") != case["family"]
-                or frozen.get("split") != phase
-                or frozen.get("scope") != "single_room"
-                or frozen.get("assets_observable") is not True
-                or not isinstance(axes, list)
-                or not all(isinstance(x, str) and x.strip() for x in axes)
-                or len({x.strip().casefold() for x in axes}) < 2
-                or not isinstance(exposures, list)
-                or not all(isinstance(x, str) and x.strip() for x in exposures)
-                or phase == "confirmation"
-                and exposures
-            ):
-                raise ValueError(
-                    f"{identifier}: assignment violates the frozen complex cohort or exposure boundary"
-                )
+            _validate_member(identifier, raw, digest, frozen, phase)
+            if frozen["family"] != case["family"]:
+                raise ValueError(f"{identifier}: assignment differs from frozen family")
         assigned[identifier] = AssignedCase(indices[identifier], description)
     return registry, assigned
 
@@ -416,6 +438,14 @@ def _arm_output(root: Path, pair_id: str, arm: str) -> Path:
     return _path(root, f"outputs/critic_probe/{pair_id}_{arm}")
 
 
+def _selection_mode(arm: str) -> str:
+    return (
+        "coverage_exact"
+        if arm in {"base", "adapter"}
+        else SELECTION_ARMS.get(arm, "priority")
+    )
+
+
 def _command(
     root: Path, frozen: dict[str, Any], arm: str, plan_sha: str
 ) -> tuple[list[str], dict[str, str], Path]:
@@ -426,11 +456,7 @@ def _command(
     run_id = f"{pair_id}_{arm}"
     output = _arm_output(root, pair_id, arm)
     runtime = frozen["runtime"]
-    selection = (
-        "coverage_exact"
-        if arm in {"base", "adapter"}
-        else SELECTION_ARMS.get(arm, "priority")
-    )
+    selection = _selection_mode(arm)
     endpoint = (
         runtime["adapter_route"]["endpoint"]
         if arm == "adapter"
@@ -497,6 +523,8 @@ def _command(
         "DRY_RUN": "false",
     }
     if frozen["bank_admission"] is not None:
+        budget = json.loads(frozen["bank_admission"])["selection_contract"]["budget"]
+        env.update({name: json.dumps(budget[key]) for key, name in BUDGET_ENV.items()})
         env["SCENEEXPERT_BANK_ADMISSION_PATH"] = str(output / "bank_admission.json")
         env["SCENEEXPERT_BANK_ADMISSION_SHA256"] = hashlib.sha256(
             frozen["bank_admission"]
@@ -1015,8 +1043,6 @@ def _inspect_bank_receipt(
     output: Path, launch: dict, plan: dict, expected: bytes | None
 ) -> tuple[str, bool]:
     """Tie the retained arm file to the launch and independently rebuilt plan."""
-    from scenesmith.scene_expert.bank_admission import admission_bytes
-
     actual = (output / "bank_admission.json").read_bytes()
     digest = hashlib.sha256(actual).hexdigest()
     arm = launch["arm"]
@@ -1028,20 +1054,19 @@ def _inspect_bank_receipt(
         for k in ("pair_id", "source_roster", "source_authorization", "memory_sha256")
     ):
         raise ValueError(f"{arm}: bank admission differs from frozen plan")
-    historical = receipt.get("schema_version") == "sceneexpert.online_bank_admission.v1"
-    if (
-        not historical
-        and receipt.get("schema_version") != "sceneexpert.online_bank_admission.v2"
-    ):
+    schema = receipt.get("schema_version")
+    historical = schema in {
+        "sceneexpert.online_bank_admission.v1",
+        "sceneexpert.online_bank_admission.v2",
+    }
+    if not historical and schema != ADMISSION_SCHEMA:
         raise ValueError(f"{arm}: unknown bank admission schema")
+    if not historical and (
+        receipt.get("cohort_sha256") != plan["cohort_manifest"]["sha256"]
+        or receipt.get("selection_contract") != selection_contract(plan)
+    ):
+        raise ValueError(f"{arm}: admission does not match cohort selection contract")
     if expected is not None:
-        if historical:
-            previous = json.loads(expected)
-            previous["schema_version"] = receipt["schema_version"]
-            for records in previous["records"].values():
-                for record in records.values():
-                    del record["layouts"]
-            expected = admission_bytes(previous)
         if actual != expected:
             raise ValueError(
                 f"{arm}: bank admission differs from recomputed TRAIN evidence"
@@ -1076,10 +1101,19 @@ def inspect_policy_pair(
 
         if not plan.get("source_roster") or not plan.get("source_authorization"):
             raise ValueError("incomplete pair plan source contract")
-        try:
-            expected_bank = certified_plan_bytes(root, plan, assigned)
-        except FileNotFoundError:
-            source_gaps.update(dict.fromkeys((left, right), "source_original_missing"))
+        cohort = _load(_verified_file(root, plan["cohort_manifest"]))
+        if "selection_contract" in cohort:
+            checked_contract(plan, cohort)
+            try:
+                expected_bank = certified_plan_bytes(root, plan, assigned)
+            except FileNotFoundError:
+                source_gaps.update(
+                    dict.fromkeys((left, right), "source_original_missing")
+                )
+        else:
+            source_gaps.update(
+                dict.fromkeys((left, right), "historical_cohort_contract_unavailable")
+            )
     elif plan["dataset_namespace"] == "sceneeval500":
         source_gaps.update(
             dict.fromkeys((left, right), "historical_source_contract_unavailable")
@@ -1118,7 +1152,32 @@ def inspect_policy_pair(
             )
             receipt_digests[arm] = digest
             if historical:
-                source_gaps[arm] = "historical_layout_witnesses_unavailable"
+                source_gaps[arm] = "historical_cohort_contract_unavailable"
+            elif terminal_path.is_file():
+                for case_id, case in assigned.items():
+                    obs = worker_observation_path(output, case.prompt)
+                    sealed = (
+                        launch.get("case_artifact_sha256", {})
+                        .get(case_id, {})
+                        .get("selector")
+                    )
+                    if obs.is_symlink():
+                        raise ValueError(f"{arm}: unexpected Worker selector path")
+                    if not obs.exists():
+                        source_gaps.setdefault(arm, "worker_selector_missing")
+                        continue
+                    actual = obs.read_bytes()
+                    expected = worker_observation(
+                        digest, case.prompt, arm, _selection_mode(arm), plan["budget"]
+                    )
+                    if (
+                        hashlib.sha256(actual).hexdigest() != sealed
+                        or actual != expected
+                    ):
+                        raise ValueError(
+                            f"{arm}: Worker selector differs from frozen plan or terminal"
+                        )
+
         launches[arm] = {key: launch[key] for key in ("job_uid", "worker_uid")}
         if arm in evidence_gaps:
             continue

@@ -42,6 +42,8 @@ def bound_json(root: Path, ref: dict, name: str) -> dict:
 
 
 def _bound_bytes(path: Path, digest: str, name: str) -> bytes:
+    if not is_sha256(digest):
+        raise ValueError(f"invalid frozen decision digest: {name}")
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"frozen decision input changed: {name}")
