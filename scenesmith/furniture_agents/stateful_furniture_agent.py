@@ -463,7 +463,8 @@ class StatefulFurnitureAgent(BaseStatefulAgent, BaseFurnitureAgent):
         self._configure_furniture_safety_for_scene(safety_description)
         self._synchronize_task_required_counts()
         pre_disk_restore_hash = scene.content_hash()
-        loaded_disk_checkpoint = self._load_furniture_hard_valid_checkpoint(
+        exact_start = getattr(self, "_exact_source_receipt", None) is not None
+        loaded_disk_checkpoint = not exact_start and self._load_furniture_hard_valid_checkpoint(
             restore_when_current_invalid=True,
         )
         if loaded_disk_checkpoint and scene.content_hash() != pre_disk_restore_hash:
@@ -492,7 +493,7 @@ class StatefulFurnitureAgent(BaseStatefulAgent, BaseFurnitureAgent):
                 )
                 self.context_image_path = None
 
-        if review_existing:
+        if review_existing and not exact_start:
             # A restored render can already contain a complete but physically
             # invalid support pair plus unrelated clearance violations. First use
             # the normal deterministic hard-state repair so a relation candidate

@@ -51,6 +51,7 @@ CODE.update(
     "scenesmith/scene_expert/group_" + name + ".py"
     for name in (
         "trial",
+        "source",
         "decision",
         "capture",
         "census",
@@ -75,6 +76,15 @@ CODE.update(
         "scenesmith/scene_expert/memory/placement_execution.py",
         "scenesmith/scene_expert/native_completion.py",
         "scenesmith/scenebenchmark_critic/intent_contract.py",
+        "scenesmith/scenebenchmark_critic/reports.py",
+        "scenesmith/scenebenchmark_critic/config.py",
+        "scenesmith/scenebenchmark_critic/adapter.py",
+        "scenesmith/scenebenchmark_critic/evaluator.py",
+        "scenesmith/scenebenchmark_critic/metrics/functional_dependency/extensions/intent_contract.py",
+        "scenesmith/scene_expert/slow_memory/paired_contract.py",
+        "scenesmith/agent_utils/physics_validation.py",
+        "scenesmith/agent_utils/room.py",
+        "scenesmith/furniture_agents/stateful_furniture_agent.py",
         "scripts/render_critic_final_views.py",
     }
 )
@@ -226,6 +236,19 @@ def validate_calibration(root, cohort, spec, calibration):
 
 def preflight(root, plan, *, live=True):
     cohort = check_assignment(root, plan)
+    if plan["kind"] == "source":
+        from scenesmith.scene_expert.group_source import source_mode, restore
+
+        if source_mode(plan, archived=not live) == "exact_snapshot" and live:
+            from tempfile import TemporaryDirectory
+            from pathlib import Path
+
+            with TemporaryDirectory() as workspace:
+                restore(root, plan, Path(workspace))
+            if plan["task"]["task_id"] == "477":
+                from scenesmith.scene_expert.group_source import verify_prestate_review
+
+                verify_prestate_review(root, plan)
     spec = plan["spec"]
     constraint = spec["constraint"]
     if (
@@ -408,6 +431,17 @@ def preflight(root, plan, *, live=True):
 
 
 def command(root, plan, arm):
+    if plan["kind"] == "source":
+        from scenesmith.scene_expert.group_source import source_mode
+
+        if source_mode(plan) == "exact_snapshot":
+            return [
+                os.sys.executable,
+                "-m",
+                "scenesmith.scene_expert.group_source",
+                "--plan",
+                str(output_dir(root, plan, arm) / "plan.json"),
+            ]
     if plan["kind"] == "decision":
         return ["native_decision_replay", arm, plan["snapshot"]["sha256"]]
     return [
@@ -474,6 +508,10 @@ def model_load(root, plan, sha, arm, allocation):
 
 
 def run(root, path, args, plan, sha, entries):
+    if plan["kind"] == "source":
+        from scenesmith.scene_expert.group_source import source_mode
+
+        source_mode(plan)
     if args.approval is None or args.allocation_receipt is None:
         raise ValueError("missing approval or allocation")
     arm = args.arm

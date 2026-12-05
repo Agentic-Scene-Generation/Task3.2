@@ -1,0 +1,324 @@
+"""Freeze and restore one named native furniture checkpoint for a TRAIN source."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree
+
+import yaml
+
+from scenesmith.scene_expert.group_capture import reference
+from scenesmith.scene_expert.group_census import SOURCE, census
+from scenesmith.scene_expert.replay_provenance import bound_file
+from scenesmith.scene_expert.slow_memory.paired import (
+    EXPECTED_MODEL,
+    digest,
+    read_json,
+    write_json,
+)
+
+
+class _HistoricalConfig(yaml.SafeLoader):
+    """The resolved Hydra YAML also serializes ordinary Python tuples."""
+
+
+_HistoricalConfig.add_constructor(
+    "tag:yaml.org,2002:python/tuple", yaml.SafeLoader.construct_sequence
+)
+
+
+def _absolutize(value, directory):
+    """Resolve native asset fields before moving a restored room to its own output."""
+    paths = set()
+    if isinstance(value, list):
+        for item in value:
+            paths.update(_absolutize(item, directory))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in {"sdf_path", "geometry_path", "image_path"} and item:
+                path = (directory / item).resolve()
+                value[key] = str(path)
+                paths.add(path)
+            elif key != "metadata":
+                paths.update(_absolutize(item, directory))
+    return paths
+
+
+def _asset_manifest(root, files):
+    """Follow the SDF and glTF dependency graph, including collision meshes and textures."""
+    pending = set(files)
+    manifest = {}
+    while pending:
+        path = pending.pop()
+        key = path.relative_to(root).as_posix()
+        if key in manifest:
+            continue
+        with path.open("rb") as stream:
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                checksum.update(chunk)
+        manifest[key] = checksum.hexdigest()
+        uris = []
+        if path.suffix.lower() == ".sdf":
+            uris = [e.text for e in ElementTree.parse(path).iter("uri")]
+        elif path.suffix.lower() == ".gltf":
+            model = read_json(path)
+            uris = [
+                r["uri"]
+                for k in ("buffers", "images")
+                for r in model.get(k, [])
+                if "uri" in r
+            ]
+        for uri in uris:
+            if not uri:
+                raise ValueError("empty native asset URI")
+            if uri.startswith("data:"):
+                continue
+            parsed = urlsplit(uri)
+            if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+                raise ValueError("unsupported external native asset URI")
+            pending.add((path.parent / unquote(parsed.path)).resolve())
+    if not manifest:
+        raise ValueError("checkpoint contains no native assets")
+    return manifest
+
+
+def scene_identity(scene) -> str:
+    """Hash everything serialized by the native room, with portable asset references resolved."""
+    state = scene.to_state_dict()
+    _absolutize(state, scene.scene_dir)
+    return digest(state)
+
+
+def prepare(root: Path, state_path: Path, task: dict, work: Path):
+    """Read historical bytes, resolve inputs and restore into a separate native room."""
+    from scenesmith.agent_utils.room import RoomScene
+
+    state_path = state_path.resolve()
+    room = state_path.parents[3]
+    scene_dir = room.parent
+    hydra = scene_dir.parent
+    if (
+        not state_path.is_relative_to((root / "outputs").resolve())
+        or state_path.name != "scene_state.json"
+        or not re.fullmatch(r"renders_[0-9]+", state_path.parent.name)
+        or state_path.parents[1] != room / "scene_renders/furniture"
+        or not room.name.startswith("room_")
+        or scene_dir.name != "scene_" + str(task["task_id"])
+        or hydra.name != "hydra"
+        or work.resolve().is_relative_to(hydra)
+    ):
+        raise ValueError("checkpoint path or destination differs from assigned scene")
+    row = next(
+        (
+            r
+            for r in census(root / SOURCE)["candidates"]
+            if r["task_id"] == task["task_id"]
+        ),
+        None,
+    )
+    if (
+        task["namespace"] != "sceneeval500"
+        or task["split"] != "train"
+        or not row
+        or row["description"] != task["prompt"]
+        or row["raw_row_sha256"] != task["raw_row_sha256"]
+    ):
+        raise ValueError("checkpoint is not assigned to this official TRAIN row")
+    data = state_path.read_bytes()
+    state = json.loads(data)
+    if (
+        state["text_description"].partition("=== SceneExpert")[0].strip()
+        != task["prompt"].strip()
+    ):
+        raise ValueError("checkpoint prompt differs from official row")
+    contract = state["metadata"]["scenebenchmark_intent_contract"]
+    config_path = hydra / "resolved_config.yaml"
+    config_bytes = config_path.read_bytes()
+    cfg = yaml.load(config_bytes, Loader=_HistoricalConfig)
+    furniture = cfg["furniture_agent"]
+    model = furniture["openai"]["model"]
+    if model != EXPECTED_MODEL:
+        raise ValueError("checkpoint model differs from allocated source backbone")
+    assets = _asset_manifest(root, _absolutize(state, room))
+    room_id = room.name.removeprefix("room_")
+    native = RoomScene(
+        room_geometry=None, scene_dir=work.resolve(), room_id=room_id, room_type=room_id
+    )
+    native.restore_from_state_dict(state)
+    binding = dict(
+        mode="exact_snapshot",
+        state=dict(
+            path=state_path.relative_to(root).as_posix(),
+            sha256=hashlib.sha256(data).hexdigest(),
+        ),
+        config=dict(
+            path=config_path.relative_to(root).as_posix(),
+            sha256=hashlib.sha256(config_bytes).hexdigest(),
+        ),
+        task_sha256=digest(task),
+        assets=assets,
+        contract_sha256=digest(contract),
+        model=model,
+        physics_sha256=digest(furniture["physics_validation"]),
+        restored_sha256=scene_identity(native),
+    )
+    return binding, native, cfg
+
+
+def source_mode(plan, *, archived=False):
+    if "snapshot" in plan:
+        raise ValueError(
+            "ambiguous source snapshot; declare start.mode and its binding"
+        )
+    start = plan.get("start")
+    if archived and start is None:
+        return "text"
+    if start == {"mode": "text"}:
+        return "text"
+    if isinstance(start, dict) and start.get("mode") == "exact_snapshot":
+        return "exact_snapshot"
+    raise ValueError("source requires an explicit text or exact_snapshot start")
+
+
+def restore(root, plan, work):
+    """Compare the entire frozen binding before constructing a model client."""
+    start = plan["start"]
+    path = bound_file(root, start["state"], "source checkpoint")
+    binding, scene, cfg = prepare(root, path, plan["task"], work)
+    if binding != start or binding["model"] != plan["backbone"]["base_model_alias"]:
+        raise ValueError(
+            "restored checkpoint, assets, contract, model or physics differ from plan"
+        )
+    return scene, cfg
+
+
+def verify_prestate_review(root, plan):
+    """Bind the independent TRAIN-only use and protection review to this failure."""
+    from scenesmith.scene_expert.replay_provenance import bound_json
+
+    review = bound_json(root, plan["prestate_review"], "independent prestate review")
+    start = plan["start"]
+    if (
+        review.get("schema_version") != "sceneexpert.group_prestate_review.v1"
+        or review.get("task") != plan["task"]
+        or review.get("start_sha256") != digest(start)
+        or review.get("spec_sha256") != digest(plan["spec"])
+        or review.get("prestate_only") is not True
+        or not review.get("reviewer")
+        or review.get("geometry") != "fail"
+        or review.get("eligible") is not True
+    ):
+        raise ValueError(
+            "missing independent review of this exact failing TRAIN prestate"
+        )
+    for key in ("use_region", "altar", "walkway"):
+        item = review["observations"][key]
+        if item.get("label") != "pass":
+            raise ValueError(f"unresolved prestate protection: {key}")
+        bound_file(root, item["evidence"], key)
+    bound_file(root, review["rubric"], "frozen use and protection rubric")
+
+
+def verify_first_request(owner, output):
+    """Recheck the live room at the native planner boundary, before any model request."""
+    expected = getattr(owner, "_exact_source_receipt", None)
+    if expected is None:
+        return
+    if scene_identity(owner.scene) != expected["restored_sha256"]:
+        raise ValueError("native first request would start from a different room")
+    write_json(output / "first_state.json", expected)
+    del owner._exact_source_receipt
+
+
+def run_worker(plan_path: Path) -> None:
+    """Start the existing furniture planner in review-existing mode on the bound room."""
+    from omegaconf import OmegaConf
+    from scenesmith.experiments.base_experiment import BaseExperiment
+    from scenesmith.experiments.indoor_scene_generation import (
+        IndoorSceneGenerationExperiment,
+        _configure_reasoning_persistence_for_worker,
+    )
+    from scenesmith.scene_expert.group_evidence import endpoint
+    from scenesmith.scene_expert.slow_memory.paired_scoring import score_raw_candidate
+    from scenesmith.utils.logging import ConsoleLogger
+
+    root = Path(os.environ["PROJECT_ROOT"]).resolve()
+    out = Path(os.environ["SCENEEXPERT_GROUP_OUTPUT"]).resolve()
+    plan = read_json(plan_path)
+    launch = read_json(out / "launch.json")
+    if (
+        plan_path.resolve() != out / "plan.json"
+        or plan["kind"] != "source"
+        or source_mode(plan) != "exact_snapshot"
+        or reference(root, plan_path)["sha256"] != launch["plan_sha256"]
+    ):
+        raise ValueError("exact source differs from frozen launch")
+    from scenesmith.scene_expert.group_trial import validate_launch, model_load
+
+    allocation = read_json(out / "allocation.json")
+    validate_launch(
+        plan,
+        launch["plan_sha256"],
+        "collect",
+        read_json(out / "approval.json"),
+        allocation,
+    )
+    model_load(root, plan, launch["plan_sha256"], "collect", allocation)
+    if plan["task"]["task_id"] == "477":
+        verify_prestate_review(root, plan)
+    work = out / "native"
+    work.mkdir(exist_ok=False)
+    scene, cfg = restore(root, plan, work)
+    critic_cfg = dict(
+        cfg["furniture_agent"],
+        scenebenchmark_critic=cfg["experiment"]["scenebenchmark_critic"],
+    )
+    report, _ = score_raw_candidate(scene, OmegaConf.create(critic_cfg))
+    result = endpoint(report, scene.to_state_dict(), plan["spec"])
+    if (
+        result["geometry"]["label"] != "fail"
+        or result["target"] != "fail"
+        or result["use_distance"] != "pass"
+        or result["physics"] != "pass"
+        or any(v != "pass" for v in result["protected"].values())
+    ):
+        raise ValueError(
+            "source lacks a certified failing angle with passing safeguards"
+        )
+    receipt = dict(
+        plan_sha256=launch["plan_sha256"],
+        start_sha256=digest(plan["start"]),
+        restored_sha256=scene_identity(scene),
+        state=plan["start"]["state"],
+    )
+    write_json(out / "restored_state.json", receipt)
+    _configure_reasoning_persistence_for_worker(cfg)
+    agent = BaseExperiment.build_furniture_agent(
+        cfg,
+        IndoorSceneGenerationExperiment.compatible_furniture_agents,
+        ConsoleLogger(work),
+    )
+    agent._exact_source_receipt = receipt
+    try:
+        asyncio.run(agent.add_furniture(scene=scene, review_existing=True))
+        if not (out / "first_state.json").is_file():
+            raise ValueError(
+                "exact source ended before its first native planner request"
+            )
+    finally:
+        agent.cleanup()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    run_worker(parser.parse_args().plan)

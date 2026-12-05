@@ -154,6 +154,8 @@ async def record_planner(invoke, owner, *, role, event, **kwargs):
     from scenesmith.scene_expert.slow_memory.paired import read_json
 
     out = Path(os.environ["SCENEEXPERT_GROUP_OUTPUT"])
+    from scenesmith.scene_expert.group_source import verify_first_request
+    verify_first_request(owner, out)
     directory = out / "planner" / uuid4().hex
     directory.mkdir(parents=True)
     launch = read_json(out / "launch.json")

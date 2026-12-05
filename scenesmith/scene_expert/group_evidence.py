@@ -31,14 +31,16 @@ def _check(report: dict, identifier: str) -> str:
         for r in report["results"]
         if r.get("check_id") == identifier and r.get("scoring_tier") == "core"
     ]
-    if len(rows) != 1 or rows[0].get("contract_state") in {
-        "degraded",
-        "pending",
-        "not_applicable",
-    }:
+    if len(rows) != 1:
         return "unknown"
-    label = rows[0].get("label")
-    return label if label in {"pass", "fail"} else "unknown"
+    row = rows[0]
+    label = row.get("label")
+    if label not in {"pass", "fail"}:
+        return "unknown"
+    state = row.get("contract_state")
+    if state is None or state == {"pass": "passed", "fail": "failed"}[label]:
+        return label
+    return "unknown"
 
 
 def endpoint(report: dict, raw: dict, spec: dict) -> dict:
@@ -146,24 +148,51 @@ def endpoint(report: dict, raw: dict, spec: dict) -> dict:
                 distances.append(math.hypot(*gaps))
             if len(distances) == len(members):
                 use = "pass" if max(distances) <= limit else "fail"
-    native = [
-        r
-        for r in report["results"]
-        if r.get("scoring_tier") == "core"
-        and r.get("relation_type") == "surround"
-        and (r.get("evidence") or {}).get("intent_constraint") == rule
-        and r.get("check_id", "").startswith("intent_extension__")
-    ]
     native_label = "unknown"
-    if len(native) == 1 and native[0].get("contract_state") == "evaluated":
-        n = native[0]
-        if (
-            n.get("label") != geometry["label"]
-            or n.get("primary_object") not in anchors
-            or sorted(n.get("related_objects") or []) != sorted(members)
-        ):
-            raise ValueError("native verdict conflicts with the reconstructed group")
-        native_label = n["label"]
+    if (
+        report.get("schema_version") == "scenesmith.scenebenchmark_critic.report.v2"
+        and report.get("stage") == case.get("stage") == "furniture"
+    ):
+        expected_id = (
+            f"intent_extension__{spec['constraint_id']}__{anchors[0]}"
+            if len(anchors) == 1
+            else None
+        )
+        native = [
+            r
+            for r in report["results"]
+            if r.get("scoring_tier") == "core"
+            and (
+                (r.get("evidence") or {})
+                .get("intent_constraint", {})
+                .get("constraint_id")
+                == spec["constraint_id"]
+                or (expected_id is not None and r.get("check_id") == expected_id)
+            )
+        ]
+        if len(native) > 1:
+            raise ValueError("duplicate core rows for frozen group")
+        if native and geometry["label"] in {"pass", "fail"}:
+            n = native[0]
+            if (
+                n.get("check_id") != expected_id
+                or n.get("relation_type") != "surround"
+                or n.get("evaluation_source") != "scenesmith_intent_contract"
+                or (n.get("evidence") or {}).get("intent_constraint") != rule
+                or n.get("primary_object") != anchors[0]
+                or sorted(n.get("related_objects") or []) != sorted(members)
+            ):
+                if n.get("contract_state") in {"passed", "failed"}:
+                    raise ValueError(
+                        "native identity conflicts with the reconstructed group"
+                    )
+            elif n.get("contract_state") in {"passed", "failed"}:
+                label = {"passed": "pass", "failed": "fail"}[n["contract_state"]]
+                if n.get("label") != label or geometry["label"] != label:
+                    raise ValueError(
+                        "native verdict conflicts with the reconstructed group"
+                    )
+                native_label = label
     factors = [native_label, use]
     target = (
         "unknown" if "unknown" in factors else "fail" if "fail" in factors else "pass"
@@ -217,6 +246,18 @@ def read_experience(
     ):
         raise ValueError("window and frozen source allocation disagree")
 
+    if frozen.get("start", {}).get("mode") == "exact_snapshot":
+        start = frozen["start"]
+        expected = dict(
+            plan_sha256=launch["plan_sha256"],
+            start_sha256=digest(start),
+            restored_sha256=start["restored_sha256"],
+            state=start["state"],
+        )
+        for filename in ("restored_state.json", "first_state.json"):
+            if json.loads((source_root / filename).read_bytes()) != expected:
+                raise ValueError("source window belongs to another initial state")
+
     def original(key, filename):
         if (project / key["path"]).resolve() != window_path.parent / filename:
             raise ValueError("original from another operation window")
@@ -246,7 +287,10 @@ def read_experience(
     ):
         raise ValueError("missing or mismatched native designer requests")
     evaluation = dict(spec)
+    post_reviews = {}
     if criteria is not None:
+        criteria = dict(criteria)
+        post_reviews = criteria.pop("post_reviews", {})
         if set(criteria) - {
             "max_horizontal_aabb_gap_m",
             "distance_exemption",
@@ -348,6 +392,46 @@ def read_experience(
                 status = "positive"
             else:
                 status = "no_improvement"
+    if (
+        task["task_id"] == "477"
+        and frozen.get("start", {}).get("mode") == "exact_snapshot"
+    ):
+        from scenesmith.scene_expert.group_source import verify_prestate_review
+        from scenesmith.scene_expert.replay_provenance import bound_file
+
+        verify_prestate_review(project, frozen)
+        review_ref = post_reviews.get(ref["sha256"])
+        if review_ref is None and status == "positive":
+            status = "unknown"
+        if review_ref is not None:
+            pre = bound_json(
+                project, frozen["prestate_review"], "initial safeguard rubric"
+            )
+            review = bound_json(project, review_ref, "post-action safeguard review")
+            if (
+                review.get("window") != ref
+                or review.get("rubric") != pre["rubric"]
+                or review.get("raw_state_sha256") != after["raw_state_sha256"]
+                or not review.get("reviewer")
+            ):
+                raise ValueError(
+                    "post-action safeguards refer to another outcome or rubric"
+                )
+            labels = []
+            for name in ("use_region", "altar", "walkway"):
+                observation = review["observations"][name]
+                bound_file(project, observation["evidence"], name)
+                labels.append(observation["label"])
+            if status == "positive":
+                status = (
+                    "damage"
+                    if "fail" in labels
+                    else (
+                        "positive"
+                        if all(label == "pass" for label in labels)
+                        else "unknown"
+                    )
+                )
     key = digest(
         [
             task,
