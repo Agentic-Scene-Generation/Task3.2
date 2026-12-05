@@ -2149,7 +2149,9 @@ def _binding_state_result(
         return None
 
     state = "pending" if before_expected and missing else "failed"
-    label = "unknown" if state == "pending" else "fail"
+    if relation == "surround" and state == "failed":
+        state = "degraded"  # No identifiable group on which to evaluate angular coverage.
+    label = "fail" if state == "failed" else "unknown"
     reason_kind = "missing" if missing else "ambiguous"
     return _result(
         constraint,
@@ -2234,6 +2236,17 @@ def _evaluate_group_distribution(
     subject_ids = grouped_bound_ids(constraint.get("subjects"), objects)
     target_ids = bound_ids(constraint.get("targets"), objects)
     by_id = {str(obj["id"]): obj for obj in objects}
+    if relation == "surround":
+        from scenesmith.scenebenchmark_critic.core.surround import evaluate_ring
+
+        result = evaluate_ring(subject_ids, target_ids, objects, constraint["subjects"])
+        return _result(
+            constraint, suffix=target_ids[0] if len(target_ids) == 1 else "unbound",
+            label=result["label"], primary=target_ids[0] if len(target_ids) == 1 else "",
+            related=subject_ids, relation_type=relation, tier=tier,
+            reason=result["reason"], diagnostics=result,
+            contract_state="evaluated" if result["label"] != "unknown" else "degraded",
+        )
     centers = [
         (object_id, bbox_center_xy(by_id.get(object_id))) for object_id in subject_ids
     ]
@@ -2279,35 +2292,32 @@ def _evaluate_group_distribution(
             (angles[(index + 1) % len(angles)] - angle) % (2.0 * math.pi)
             for index, angle in enumerate(angles)
         ]
-        if relation == "surround":
-            passed = len(angles) >= 3 and max(gaps) <= math.pi
+        yaw = math.radians(float(target.get("yaw_deg") or 0.0))
+        axes = ((math.cos(yaw), math.sin(yaw)), (-math.sin(yaw), math.cos(yaw)))
+        sides: set[tuple[int, int]] = set()
+        for _, center in centers:
+            delta = (center[0] - target_center[0], center[1] - target_center[1])
+            projections = (
+                delta[0] * axes[0][0] + delta[1] * axes[0][1],
+                delta[0] * axes[1][0] + delta[1] * axes[1][1],
+            )
+            axis = 0 if abs(projections[0]) >= abs(projections[1]) else 1
+            sides.add((axis, 1 if projections[axis] >= 0 else -1))
+        if relation == "edge_distribution" and len(centers) == 2:
+            # A pair has no way to occupy all four cardinal sides.  It is
+            # correctly distributed when both objects occupy opposing
+            # sides of the same target-local axis (for example, the two
+            # bedside tables flanking a bed).
+            occupied_axes = {axis for axis, _sign in sides}
+            occupied_signs = {sign for _axis, sign in sides}
+            passed = (
+                len(sides) == 2
+                and len(occupied_axes) == 1
+                and occupied_signs == {-1, 1}
+            )
         else:
-            yaw = math.radians(float(target.get("yaw_deg") or 0.0))
-            axes = ((math.cos(yaw), math.sin(yaw)), (-math.sin(yaw), math.cos(yaw)))
-            sides: set[tuple[int, int]] = set()
-            for _, center in centers:
-                delta = (center[0] - target_center[0], center[1] - target_center[1])
-                projections = (
-                    delta[0] * axes[0][0] + delta[1] * axes[0][1],
-                    delta[0] * axes[1][0] + delta[1] * axes[1][1],
-                )
-                axis = 0 if abs(projections[0]) >= abs(projections[1]) else 1
-                sides.add((axis, 1 if projections[axis] >= 0 else -1))
-            if relation == "edge_distribution" and len(centers) == 2:
-                # A pair has no way to occupy all four cardinal sides.  It is
-                # correctly distributed when both objects occupy opposing
-                # sides of the same target-local axis (for example, the two
-                # bedside tables flanking a bed).
-                occupied_axes = {axis for axis, _sign in sides}
-                occupied_signs = {sign for _axis, sign in sides}
-                passed = (
-                    len(sides) == 2
-                    and len(occupied_axes) == 1
-                    and occupied_signs == {-1, 1}
-                )
-            else:
-                passed = len(centers) == 4 and len(sides) == 4
-            diagnostics["occupied_sides"] = sorted([list(side) for side in sides])
+            passed = len(centers) == 4 and len(sides) == 4
+        diagnostics["occupied_sides"] = sorted([list(side) for side in sides])
         diagnostics["angular_gaps_deg"] = [math.degrees(gap) for gap in gaps]
 
     return _result(

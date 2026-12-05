@@ -80,11 +80,12 @@ def replay_development_batch(
         bound_file(root, checkpoint, "decision-time checkpoint")
         replay_file = bound_file(root, row["replay"], "frozen decision")
         frozen = json.loads(replay_file.read_bytes())
-        for field in ("source_roster", "source_authorization", "memory_sha256"):
-            if frozen.get(field) != plan[field]:
-                raise ValueError(
-                    f"{case_id}: {field} differs from the frozen cohort plan"
-                )
+        for field in ("source_roster", "source_authorization"):
+            if frozen[field]["sha256"] != plan[field]["sha256"]:
+                raise ValueError(f"{case_id}: {field} differs from the frozen cohort plan")
+            bound_file(root, frozen[field], field)
+        if frozen.get("memory_sha256") != plan["memory_sha256"]:
+            raise ValueError(f"{case_id}: memory_sha256 differs from the frozen cohort plan")
         if (
             frozen.get("cohort_manifest") != plan["cohort_manifest"]
             or canonical_budget(frozen["budget"]) != contract["budget"]

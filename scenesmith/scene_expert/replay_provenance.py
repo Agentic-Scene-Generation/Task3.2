@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.evidence import evidence_hash, native_check_identity
-from scenesmith.scene_expert.memory.native_placement import passing_native_checks
+from scenesmith.scene_expert.memory.native_placement import signed_native_checks
 from scenesmith.scene_expert.memory.placement_checkpoint import verify_checkpoint
 from scenesmith.scene_expert.memory.placement import collect_placement_episodes
 from scenesmith.scene_expert.memory.placement_execution import execution_identity
@@ -93,7 +93,7 @@ def _native_witnesses(
             )
         reports[path.relative_to(scene).as_posix()] = (
             ref["sha256"],
-            passing_native_checks(report),
+            signed_native_checks(report),
         )
     originals = {
         item.episode_id: item
@@ -133,7 +133,9 @@ def _native_witnesses(
             and item.state_fingerprint == report_ref["state_fingerprint"]
         ]
         for item in matched:
-            for check in local_passes(item):
+            for check in item.native_checks:
+                if check.get("status") != "verified_" + str(check.get("check", {}).get("label")):
+                    continue
                 identity = native_check_identity(
                     item.subject["object_id"], item.anchor["object_id"], check["check"]
                 )
@@ -261,6 +263,7 @@ def _source_witnesses(
             for episode in episode_catalog(evidence)
             for check in (
                 local_passes(episode)
+                + [r for r in episode.native_checks if r.get("status") == "verified_fail"]
                 + [r for r in episode.native_checks if r.get("status") == "unverified" and r.get("check") == {}]
             )
         },

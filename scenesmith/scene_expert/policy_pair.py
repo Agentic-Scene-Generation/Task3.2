@@ -19,6 +19,7 @@ from typing import Any
 from scenesmith.scene_expert.bank_admission import (
     ADMISSION_SCHEMA,
     BUDGET_ENV,
+    backbone_contract,
     checked_contract,
     selection_contract,
     worker_observation,
@@ -410,6 +411,9 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
         )
     admission = None
     if plan["dataset_namespace"] == "sceneeval500":
+        cohort = _load(_verified_file(root, plan["cohort_manifest"]))
+        if cohort.get("backbone_contract") != backbone_contract(runtime):
+            raise ValueError("frozen cohort backbone differs from runtime")
         admission = certified_plan_bytes(root, plan, assigned)
     return {
         "bank_admission": admission,
@@ -593,6 +597,9 @@ def _write_terminal(
             for case_id, case in assigned.items()
         },
     }
+    model_load = output / "native_model_load.json"
+    if model_load.is_file() and not model_load.is_symlink():
+        terminal["native_model_load_sha256"] = _sha(model_load)
     if startup_error is not None:
         terminal["startup_error"] = startup_error
     if start.get("dispatch_capture") is not None:
@@ -998,7 +1005,8 @@ def _reviewed_primary(
             pairs[key] = False if False in values else True if all(values) else None
     for arm in source_gaps:
         for case_id in assigned:
-            pairs[case_id, arm] = None
+            if native[case_id, arm].complete is not False or native[case_id, arm].conflict:
+                pairs[case_id, arm] = None
     result = summarize_binary(
         [
             (pairs.get((case["id"], arms[0])), pairs.get((case["id"], arms[1])))
@@ -1022,6 +1030,7 @@ def _reviewed_primary(
                 arm: {
                     "passed": pairs.get((case_id, arm)),
                     "native_complete": native[case_id, arm].complete,
+                    "intervention_evidence_gap": source_gaps.get(arm),
                     "native_reason": native[case_id, arm].reason,
                     "native_evidence": native[case_id, arm].evidence,
                 }
@@ -1102,6 +1111,10 @@ def inspect_policy_pair(
         if not plan.get("source_roster") or not plan.get("source_authorization"):
             raise ValueError("incomplete pair plan source contract")
         cohort = _load(_verified_file(root, plan["cohort_manifest"]))
+        if "backbone_contract" not in cohort:
+            source_gaps.update(dict.fromkeys((left, right), "historical_backbone_unavailable"))
+        elif cohort["backbone_contract"] != backbone_contract(runtime):
+            raise ValueError("runtime differs from the frozen cohort backbone")
         if "selection_contract" in cohort:
             checked_contract(plan, cohort)
             try:
@@ -1211,6 +1224,21 @@ def inspect_policy_pair(
             assigned=assigned,
             terminal=terminal,
         )
+        if has_contract and plan["contrast"] != "C-D":
+            models = (run.get("experiment_identity") or {}).get("models")
+            if models and models != [runtime["base_model_alias"]]:
+                raise ValueError(f"{arm}: observed model differs from frozen service alias")
+            load_path = output / "native_model_load.json"
+            if not models or not terminal.get("native_model_load_sha256") or not load_path.is_file():
+                source_gaps.setdefault(arm, "native_model_identity_missing")
+            else:
+                binding = {key: terminal[key] for key in ("job_uid", "worker_uid", "plan_sha256", "arm")}
+                expected = dict(binding, **backbone_contract(runtime), loaded=True,
+                                schema_version="sceneexpert.native_model_load.v1")
+                receipt = _load(load_path)
+                if (load_path.is_symlink() or _sha(load_path) != terminal["native_model_load_sha256"]
+                        or any(receipt.get(k) != v for k, v in expected.items())):
+                    raise ValueError(f"{arm}: actual model load conflicts with frozen allocation")
         run.pop("routing_plan_sha256", None)
         for row in run["scenes"]:
             row.pop("model_routing", None)

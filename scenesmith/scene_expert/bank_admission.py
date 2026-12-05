@@ -59,6 +59,15 @@ def canonical_budget(values: dict) -> dict:
     return budget
 
 
+def backbone_contract(runtime: dict) -> dict:
+    """Freeze treatment identities independently of endpoints and case assignments."""
+    return {
+        "base_model_alias": runtime["base_model_alias"],
+        "base_model_sha256": runtime["base_model_sha256"],
+        "adapter_sha256": (runtime.get("adapter_route") or {}).get("adapter_sha256"),
+    }
+
+
 def selection_contract(plan: dict) -> dict:
     """Fields shared by every member, independent of local paths and arm identity."""
     return {

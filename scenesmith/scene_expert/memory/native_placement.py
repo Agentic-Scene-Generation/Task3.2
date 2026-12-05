@@ -35,6 +35,7 @@ def native_projection(report: dict) -> tuple:
     checks = []
     verdicts = Counter()
     vetoed = set()
+    labels = {}
     for result in report.get("results") or []:
         declared = (result.get("evidence") or {}).get("intent_constraint") or {}
         constraint = eligible.get(declared.get("constraint_id"))
@@ -50,16 +51,21 @@ def native_projection(report: dict) -> tuple:
             checks.append(check)
             pair = selected_pair(check)
             consistent = all(constraint.get(k) == v for k, v in declared.items())
+            if pair is not None:
+                key = _relation_key(constraint, *pair)
+                labels.setdefault(key, set()).add(check["label"])
             if (
                 not consistent
                 or pair is None
-                or check["label"] != "pass"
-                or check["evaluation_state"] in {"failed", "degraded", "pending"}
+                or check["label"] not in {"pass", "fail"}
+                or check["evaluation_state"] in {"degraded", "pending"}
+                or check["evaluation_state"] == "failed" and check["label"] != "fail"
             ):
                 primary = result["primary_object"]
                 anchors = [pair[1]] if pair else result["related_objects"]
                 for anchor in anchors:
                     vetoed.add(_relation_key(constraint, primary, anchor))
+    vetoed.update(key for key, values in labels.items() if len(values) != 1)
     projection = _pair_check_index(
         {
             "stage": "furniture",
@@ -74,12 +80,17 @@ def native_projection(report: dict) -> tuple:
     return eligible, verdicts, checks, projection
 
 
-def passing_native_checks(report: dict) -> set[tuple[str, str, str]]:
+def signed_native_checks(report: dict, *, positive_only: bool = False) -> set[tuple[str, str, str]]:
     """Return exact constraint/result fingerprints with unambiguous native support."""
     _, _, _, projection = native_projection(report)
     return {
         native_check_identity(subject, anchor, row["check"])
         for (subject, anchor), rows in projection.items()
         for row in rows
-        if row["status"] == "verified_pass"
+        if row["status"] == "verified_pass" or not positive_only and row["status"] == "verified_fail"
     }
+
+
+def passing_native_checks(report: dict) -> set[tuple[str, str, str]]:
+    """Return only positive evidence for callers collecting an action witness."""
+    return signed_native_checks(report, positive_only=True)

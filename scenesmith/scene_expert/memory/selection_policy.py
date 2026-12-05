@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scenesmith.scene_expert.memory.state import state_hash
+
 import re
 from dataclasses import asdict, dataclass, replace
 from itertools import combinations
@@ -227,6 +229,15 @@ class BudgetedMemoryRetriever:
                         if self._admitted_records is not None
                         else None
                     )
+                    if (isinstance(record, FailureCase) and record.placement_experience
+                            and layouts is not None and self.policy.require_verified_failures
+                            and not record.repair_verified and not any(
+                                check.get("status") == "verified_fail"
+                                and (episode.episode_id, state_hash(check)) in layouts
+                                for episode in record.placement_experience.episodes
+                                for check in episode.native_checks
+                            )):
+                        reasons.append("native_failure_not_verified")
                     canonical = selection_from_record(
                         record,
                         layouts=layouts,

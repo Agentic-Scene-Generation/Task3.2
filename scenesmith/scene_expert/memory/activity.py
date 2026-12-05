@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from scenesmith.scene_expert.memory.native_placement import passing_native_checks
+from scenesmith.scene_expert.memory.native_placement import signed_native_checks
 from scenesmith.scene_expert.memory.placement_checkpoint import seal_checkpoint
 from scenesmith.scene_expert.memory.placement import (
     collect_placement_episodes,
@@ -206,7 +206,7 @@ class MemoryActivityLogger:
                     native_ref = self._save_placement_report(
                         current_scene_state, native_placement_report
                     )
-                    native_passes = passing_native_checks(native_placement_report)
+                    native_passes = signed_native_checks(native_placement_report)
                     checkpoint = seal_checkpoint(
                         self._output_dir.parent,
                         stage_entry,

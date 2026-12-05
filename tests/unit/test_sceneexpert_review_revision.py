@@ -692,6 +692,8 @@ def test_paired_inference_keeps_unknowns_and_reproduces_exact_sizing() -> None:
 def _freeze_contract(root, plan):
     path = root / plan["cohort_manifest"]["path"]
     cohort = json.loads(path.read_bytes())
+    runtime = json.loads((root / plan["runtime_receipt"]["path"]).read_bytes())
+    cohort["backbone_contract"] = policy_pair.backbone_contract(runtime)
     cohort["selection_contract"] = selection_contract(plan)
     plan["cohort_manifest"] = _ref(root, _save_json(path, cohort))
 
@@ -1007,6 +1009,7 @@ def _policy_metrics(arm, prompt):
         critic=0.85 if arm == "adapter" else 0.8,
     )
     shared_base = "sceneexpert.text_start.v1:" + "a" * 64
+    run["experiment_identity"]["models"] = ["synthetic-base"]
     run["run_id"] = f"synthetic_{arm}"
     run["process_exit_code"] = 0
     run["evaluation_contract"].update(
@@ -1066,6 +1069,13 @@ def run_policy_pair(frozen_pair, tmp_path, monkeypatch):
                     policy,
                 )
             )
+            launch = json.loads((output / "policy_run_receipt.json").read_bytes())
+            runtime = json.loads((tmp_path / plan["runtime_receipt"]["path"]).read_bytes())
+            _save_json(output / "native_model_load.json", {
+                **{k: launch[k] for k in ("job_uid", "worker_uid", "plan_sha256", "arm")},
+                **policy_pair.backbone_contract(runtime),
+                "loaded": True, "schema_version": "sceneexpert.native_model_load.v1",
+            })
             metrics = _policy_metrics(arm, case.prompt)
             if replace_metrics is not None:
                 replace_metrics(metrics)
@@ -1643,6 +1653,7 @@ def test_shared_route_and_blind_review_gate_at_promotion_cli(
         policy_pair._pair_arms(
             plan | {"adapter_intervention_scope": "first_provider_turn"}
         )
+    _freeze_contract(tmp_path, plan)
     _save_json(plan_path, plan)
     inspect = run_policy_pair()
     review = _blind_review(tmp_path, plan_path, {"base": False, "adapter": True})

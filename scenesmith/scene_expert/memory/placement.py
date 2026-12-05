@@ -373,7 +373,7 @@ def collect_placement_episodes(
                         unverified_check(item)
                         if stage == "furniture"
                         and native_passes is not None
-                        and item.get("status") == "verified_pass"
+                        and item.get("status") in {"verified_pass", "verified_fail"}
                         and native_check_identity(
                             subject["object_id"], anchor["object_id"], item["check"]
                         )
@@ -427,7 +427,7 @@ def visible_checks(
         (
             unverified_check(row)
             if layouts is not None
-            and row.get("status") == "verified_pass"
+            and row.get("status") in {"verified_pass", "verified_fail"}
             and (episode.episode_id, state_hash(row)) not in layouts
             else row
         )
