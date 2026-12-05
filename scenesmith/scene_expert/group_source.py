@@ -304,6 +304,48 @@ def verify_first_request(owner, output):
     del owner._exact_source_receipt
 
 
+def observe_start(root, plan, plan_sha, out):
+    """Measure and persist the restored scene before model or service startup."""
+    from omegaconf import OmegaConf
+    from scenesmith.scene_expert.group_evidence import endpoint
+    from scenesmith.scene_expert.slow_memory.paired_scoring import score_raw_candidate
+
+    if plan["kind"] != "source" or source_mode(plan) != "exact_snapshot":
+        raise ValueError("a bound exact source plan is required")
+    work = out / "native"
+    work.mkdir(exist_ok=False)
+    scene, cfg = restore(root, plan, work)
+    critic_cfg = dict(
+        cfg["furniture_agent"],
+        scenebenchmark_critic=cfg["experiment"]["scenebenchmark_critic"],
+    )
+    report, proof = score_raw_candidate(scene, OmegaConf.create(critic_cfg))
+    raw = scene.to_state_dict()
+    if proof["raw_state_sha256"] != digest(raw):
+        raise ValueError("source changed during initial evaluation")
+    result = endpoint(report, raw, plan["spec"])
+    for name, value in (("state", raw), ("report", report), ("proof", proof)):
+        write_json(out / f"initial_{name}.json", value)
+    receipt = dict(
+        plan_sha256=plan_sha,
+        start_sha256=digest(plan["start"]),
+        restored_sha256=scene_identity(scene),
+        state=plan["start"]["state"],
+    )
+    write_json(out / "restored_state.json", receipt)
+    write_json(out / "initial_verdict.json", result)
+    return scene, cfg, result, receipt
+
+
+def inspect_start(root: Path, plan_path: Path, out: Path):
+    """Record the same original-state measurement as the Worker in a new CPU audit directory."""
+    if not out.resolve().is_relative_to((root / "tmp/sceneexpert_loop").resolve()):
+        raise ValueError("offline inspection requires a new control directory")
+    data = plan_path.read_bytes()
+    out.mkdir(exist_ok=False, parents=True)
+    observe_start(root, json.loads(data), hashlib.sha256(data).hexdigest(), out)
+
+
 def run_worker(plan_path: Path) -> None:
     """Start the existing furniture planner in review-existing mode on the bound room."""
     from omegaconf import OmegaConf
@@ -312,8 +354,6 @@ def run_worker(plan_path: Path) -> None:
         IndoorSceneGenerationExperiment,
         _configure_reasoning_persistence_for_worker,
     )
-    from scenesmith.scene_expert.group_evidence import endpoint
-    from scenesmith.scene_expert.slow_memory.paired_scoring import score_raw_candidate
     from scenesmith.utils.logging import ConsoleLogger
 
     root = Path(os.environ["PROJECT_ROOT"]).resolve()
@@ -327,7 +367,14 @@ def run_worker(plan_path: Path) -> None:
         or reference(root, plan_path)["sha256"] != launch["plan_sha256"]
     ):
         raise ValueError("exact source differs from frozen launch")
-    from scenesmith.scene_expert.group_trial import validate_launch, model_load
+    from scenesmith.scene_expert.group_trial import (
+        validate_launch,
+        model_load,
+        output_dir,
+    )
+
+    if out != output_dir(root, plan, "collect") or launch["run_id"] != out.name:
+        raise ValueError("source Worker is outside its assigned run")
 
     allocation = read_json(out / "allocation.json")
     validate_launch(
@@ -341,14 +388,7 @@ def run_worker(plan_path: Path) -> None:
     if plan["task"]["task_id"] == "477":
         verify_prestate_review(root, plan)
     work = out / "native"
-    work.mkdir(exist_ok=False)
-    scene, cfg = restore(root, plan, work)
-    critic_cfg = dict(
-        cfg["furniture_agent"],
-        scenebenchmark_critic=cfg["experiment"]["scenebenchmark_critic"],
-    )
-    report, _ = score_raw_candidate(scene, OmegaConf.create(critic_cfg))
-    result = endpoint(report, scene.to_state_dict(), plan["spec"])
+    scene, cfg, result, receipt = observe_start(root, plan, launch["plan_sha256"], out)
     if (
         result["geometry"]["label"] != "fail"
         or result["target"] != "fail"
@@ -359,13 +399,6 @@ def run_worker(plan_path: Path) -> None:
         raise ValueError(
             "source lacks a certified failing angle with passing safeguards"
         )
-    receipt = dict(
-        plan_sha256=launch["plan_sha256"],
-        start_sha256=digest(plan["start"]),
-        restored_sha256=scene_identity(scene),
-        state=plan["start"]["state"],
-    )
-    write_json(out / "restored_state.json", receipt)
     _configure_reasoning_persistence_for_worker(cfg)
     cfg["experiment"]["output_dir"] = str(work)
     experiment = IndoorSceneGenerationExperiment(OmegaConf.create(cfg))
@@ -396,4 +429,11 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
-    run_worker(parser.parse_args().plan)
+    parser.add_argument("--inspect-start", type=Path, metavar="NEW_AUDIT_DIR")
+    args = parser.parse_args()
+    if args.inspect_start:
+        inspect_start(
+            Path(os.environ["PROJECT_ROOT"]).resolve(), args.plan, args.inspect_start
+        )
+    else:
+        run_worker(args.plan)
