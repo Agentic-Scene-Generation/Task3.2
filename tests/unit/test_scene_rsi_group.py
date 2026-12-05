@@ -909,6 +909,22 @@ def test_477_native_restore_move_and_isolated_bank(tmp_path):
     scene.metadata["scenebenchmark_intent_contract"]["constraints"].append(
         copy.deepcopy(rule)
     )
+    reconstruction = dict(
+        same_task_checkpoint=pp["state"],
+        effective_state_sha256=source.scene_identity(scene),
+    )
+    replay, _ = source.restore(
+        ROOT,
+        dict(plan, start=np, contract_reconstruction=reconstruction),
+        tmp_path / "reconstructed",
+    )
+    assert (
+        source.scene_identity(replay)
+        == source.scene_identity(scene)
+        != np["restored_sha256"]
+    )
+    print("reconstructed_baseline_sha256", source.scene_identity(replay))
+    scene = replay
     out, base, record, _, launch = fixture_allocation(tmp_path, plan)
 
     def observe(side):

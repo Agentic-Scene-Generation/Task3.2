@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import asyncio
 import hashlib
 import json
@@ -33,20 +34,28 @@ _HistoricalConfig.add_constructor(
 )
 
 
-def _absolutize(value, directory):
+_HistoricalConfig.add_constructor(
+    "tag:yaml.org,2002:python/object/apply:pathlib.PosixPath",
+    lambda loader, node: str(Path(*loader.construct_sequence(node))),
+)
+
+
+def _absolutize(value, directory, previews=None):
     """Resolve native asset fields before moving a restored room to its own output."""
     paths = set()
     if isinstance(value, list):
         for item in value:
-            paths.update(_absolutize(item, directory))
+            paths.update(_absolutize(item, directory, previews))
     elif isinstance(value, dict):
         for key, item in value.items():
             if key in {"sdf_path", "geometry_path", "image_path"} and item:
                 path = (directory / item).resolve()
                 value[key] = str(path)
                 paths.add(path)
+                if key == "image_path" and previews is not None:
+                    previews.add(path)
             elif key != "metadata":
-                paths.update(_absolutize(item, directory))
+                paths.update(_absolutize(item, directory, previews))
     return paths
 
 
@@ -146,7 +155,12 @@ def prepare(root: Path, state_path: Path, task: dict, work: Path):
     model = furniture["openai"]["model"]
     if model != EXPECTED_MODEL:
         raise ValueError("checkpoint model differs from allocated source backbone")
-    assets = _asset_manifest(root, _absolutize(state, room))
+    previews = set()
+    paths = _absolutize(state, room, previews)
+    missing_previews = {p for p in previews if not p.exists()}
+    # Source thumbnails are historical generation inputs. SDFs, meshes, images
+    # referenced by glTF and collision dependencies must always exist.
+    assets = _asset_manifest(root, paths - missing_previews)
     room_id = room.name.removeprefix("room_")
     native = RoomScene(
         room_geometry=None, scene_dir=work.resolve(), room_id=room_id, room_type=room_id
@@ -164,6 +178,9 @@ def prepare(root: Path, state_path: Path, task: dict, work: Path):
         ),
         task_sha256=digest(task),
         assets=assets,
+        missing_source_previews=sorted(
+            p.relative_to(root).as_posix() for p in missing_previews
+        ),
         contract_sha256=digest(contract),
         model=model,
         physics_sha256=digest(furniture["physics_validation"]),
@@ -196,7 +213,55 @@ def restore(root, plan, work):
         raise ValueError(
             "restored checkpoint, assets, contract, model or physics differ from plan"
         )
+    reconstruction = plan.get("contract_reconstruction")
+    if reconstruction is not None:
+        if plan["task"]["task_id"] != "477":
+            raise ValueError(
+                "contract reconstruction applies only to the reviewed TRAIN family"
+            )
+        reference_path = bound_file(
+            root, reconstruction["same_task_checkpoint"], "same-task contract"
+        )
+        historical = read_json(reference_path)
+        if (
+            reference_path.parents[4].name != path.parents[4].name
+            or reference_path.parents[5].name != "hydra"
+        ):
+            raise ValueError("reconstruction contract belongs to a different scene")
+        rule = plan["spec"]["constraint"]
+        source_rules = historical["metadata"]["scenebenchmark_intent_contract"][
+            "constraints"
+        ]
+        current = scene.metadata["scenebenchmark_intent_contract"]["constraints"]
+        if (
+            not reference_path.is_relative_to(root / "outputs")
+            or reference_path.parents[1].name != "furniture"
+            or reference_path.name != "scene_state.json"
+            or historical["text_description"].partition("=== SceneExpert")[0].strip()
+            != plan["task"]["prompt"].strip()
+            or sum(item == rule for item in source_rules) != 1
+            or rule.get("source") != "explicit_prompt"
+            or rule.get("relation") != "surround"
+            or not rule.get("evidence_span")
+            or rule["evidence_span"] not in plan["task"]["prompt"]
+            or any(item["constraint_id"] == rule["constraint_id"] for item in current)
+        ):
+            raise ValueError(
+                "cannot reconstruct this single explicit rule from the same official task"
+            )
+        current.append(dict(rule))
+        if scene_identity(scene) != reconstruction["effective_state_sha256"]:
+            raise ValueError(
+                "reconstructed native baseline differs from frozen prestate"
+            )
     return scene, cfg
+
+
+def effective_identity(plan):
+    """Return the PI-bound native prestate for original and reconstructed starts."""
+    if "contract_reconstruction" in plan:
+        return plan["contract_reconstruction"]["effective_state_sha256"]
+    return plan["start"]["restored_sha256"]
 
 
 def verify_prestate_review(root, plan):
@@ -209,6 +274,8 @@ def verify_prestate_review(root, plan):
         review.get("schema_version") != "sceneexpert.group_prestate_review.v1"
         or review.get("task") != plan["task"]
         or review.get("start_sha256") != digest(start)
+        or review.get("contract_reconstruction") != plan.get("contract_reconstruction")
+        or review.get("effective_state_sha256") != effective_identity(plan)
         or review.get("spec_sha256") != digest(plan["spec"])
         or review.get("prestate_only") is not True
         or not review.get("reviewer")
@@ -300,20 +367,28 @@ def run_worker(plan_path: Path) -> None:
     )
     write_json(out / "restored_state.json", receipt)
     _configure_reasoning_persistence_for_worker(cfg)
-    agent = BaseExperiment.build_furniture_agent(
-        cfg,
-        IndoorSceneGenerationExperiment.compatible_furniture_agents,
-        ConsoleLogger(work),
-    )
-    agent._exact_source_receipt = receipt
-    try:
+    cfg["experiment"]["output_dir"] = str(work)
+    experiment = IndoorSceneGenerationExperiment(OmegaConf.create(cfg))
+    with ExitStack() as resources:
+        for start_service, stop_service in (
+            (experiment._start_geometry_server, experiment._stop_geometry_server),
+            (experiment._start_hssd_server, experiment._stop_hssd_server),
+            (experiment._start_objaverse_server, experiment._stop_objaverse_server),
+            (experiment._start_articulated_server, experiment._stop_articulated_server),
+            (experiment._start_materials_server, experiment._stop_materials_server),
+        ):
+            resources.callback(stop_service)
+            start_service()
+        agent = BaseExperiment.build_furniture_agent(
+            cfg, experiment.compatible_furniture_agents, ConsoleLogger(work)
+        )
+        resources.callback(agent.cleanup)
+        agent._exact_source_receipt = receipt
         asyncio.run(agent.add_furniture(scene=scene, review_existing=True))
         if not (out / "first_state.json").is_file():
             raise ValueError(
                 "exact source ended before its first native planner request"
             )
-    finally:
-        agent.cleanup()
 
 
 if __name__ == "__main__":

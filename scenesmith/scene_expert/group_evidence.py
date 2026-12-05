@@ -247,11 +247,13 @@ def read_experience(
         raise ValueError("window and frozen source allocation disagree")
 
     if frozen.get("start", {}).get("mode") == "exact_snapshot":
+        from scenesmith.scene_expert.group_source import effective_identity
+
         start = frozen["start"]
         expected = dict(
             plan_sha256=launch["plan_sha256"],
             start_sha256=digest(start),
-            restored_sha256=start["restored_sha256"],
+            restored_sha256=effective_identity(frozen),
             state=start["state"],
         )
         for filename in ("restored_state.json", "first_state.json"):
