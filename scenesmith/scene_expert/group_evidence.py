@@ -1,0 +1,327 @@
+"""Reconstruct a signed furniture-group experience from a bounded native operation."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+from scenesmith.scene_expert.memory.placement_execution import (
+    DesignerAudit,
+    furniture_mutations,
+)
+from scenesmith.scene_expert.replay_provenance import bound_json
+from scenesmith.scene_expert.slow_memory.paired import digest
+from scenesmith.scenebenchmark_critic.core.surround import RULE, evaluate_ring
+from scenesmith.scenebenchmark_critic.intent_contract import (
+    bound_ids,
+    grouped_bound_ids,
+)
+
+
+def _check(report: dict, identifier: str) -> str:
+    rows = [
+        r
+        for r in report["results"]
+        if r.get("check_id") == identifier and r.get("scoring_tier") == "core"
+    ]
+    if len(rows) != 1 or rows[0].get("contract_state") in {
+        "degraded",
+        "pending",
+        "not_applicable",
+    }:
+        return "unknown"
+    label = rows[0].get("label")
+    return label if label in {"pass", "fail"} else "unknown"
+
+
+def endpoint(report: dict, raw: dict, spec: dict) -> dict:
+    """Combine exact group binding, applicable use distance and measured physics."""
+    case = report["case_pack"]
+    physics = case.get("physics_evidence") or {}
+    constraints = [
+        r
+        for r in case["intent_contract"]["constraints"]
+        if r.get("constraint_id") == spec["constraint_id"]
+    ]
+    if not constraints:
+        return dict(
+            geometry={
+                "subject_ids": [],
+                "target_ids": [],
+                "label": "unknown",
+                "reason": "target_unbound",
+            },
+            bearings={},
+            target="unknown",
+            physics="unknown",
+            protected={key: "unknown" for key in spec["protected_checks"]},
+            use_distance="unknown",
+            raw_state_sha256=digest(raw),
+        )
+    if len(constraints) != 1 or constraints[0] != spec["constraint"]:
+        raise ValueError("native report does not contain the frozen group requirement")
+    rule = constraints[0]
+    if (
+        rule.get("relation"),
+        rule.get("source"),
+        rule.get("stage"),
+        rule.get("strength"),
+    ) != ("surround", "explicit_prompt", "furniture", "hard"):
+        raise ValueError("expected an explicit hard furniture group")
+    objects = case["scene_geometry"]["objects"]
+    members = grouped_bound_ids(rule["subjects"], objects)
+    anchors = bound_ids(rule["targets"], objects)
+    geometry = evaluate_ring(members, anchors, objects, rule["subjects"])
+    if any(k not in raw["objects"] for k in members + anchors):
+        raise ValueError("geometry refers to instances outside the checkpoint")
+    bearings = {}
+    if geometry["label"] in {"pass", "fail"}:
+        centers = {
+            o["id"]: o["bbox_world"]["center"]
+            for o in objects
+            if o["id"] in members + anchors
+        }
+        x, y = centers[anchors[0]][:2]
+        bearings = {
+            k: math.atan2(centers[k][1] - y, centers[k][0] - x) % math.tau
+            for k in members
+        }
+    checks = {key: _check(report, key) for key in spec["protected_checks"]}
+    physical = "unknown"
+    if (
+        physics.get("available") is True
+        and physics.get("raw_state_sha256") == digest(raw)
+        and isinstance(physics.get("collisions"), list)
+    ):
+        physical = "fail" if physics["collisions"] else "pass"
+    use = "pass"
+    limit = spec.get("max_horizontal_aabb_gap_m")
+    if limit is not None:
+        if type(limit) not in (float, int) or not math.isfinite(limit) or limit <= 0:
+            raise ValueError("invalid preregistered horizontal distance")
+        use = "unknown"
+        if geometry["label"] != "unknown":
+            boxes = {o["id"]: o.get("bbox_world", {}) for o in objects}
+            distances = []
+            for member in members:
+                m, a = boxes[member], boxes[anchors[0]]
+                if any(
+                    not isinstance(box.get(key), list)
+                    or len(box[key]) < 2
+                    or any(
+                        type(v) not in (int, float) or not math.isfinite(v)
+                        for v in box[key][:2]
+                    )
+                    for box in (m, a)
+                    for key in ("min", "max")
+                ):
+                    break
+                if any(
+                    box["min"][i] > box["max"][i] for i in range(2) for box in (m, a)
+                ):
+                    break
+                gaps = [
+                    max(0, m["min"][i] - a["max"][i], a["min"][i] - m["max"][i])
+                    for i in range(2)
+                ]
+                distances.append(math.hypot(*gaps))
+            if len(distances) == len(members):
+                use = "pass" if max(distances) <= limit else "fail"
+    native = [
+        r
+        for r in report["results"]
+        if r.get("scoring_tier") == "core"
+        and r.get("relation_type") == "surround"
+        and (r.get("evidence") or {}).get("intent_constraint") == rule
+        and r.get("check_id", "").startswith("intent_extension__")
+    ]
+    native_label = "unknown"
+    if len(native) == 1 and native[0].get("contract_state") == "evaluated":
+        n = native[0]
+        if (
+            n.get("label") != geometry["label"]
+            or n.get("primary_object") not in anchors
+            or sorted(n.get("related_objects") or []) != sorted(members)
+        ):
+            raise ValueError("native verdict conflicts with the reconstructed group")
+        native_label = n["label"]
+    factors = [native_label, use]
+    target = (
+        "unknown" if "unknown" in factors else "fail" if "fail" in factors else "pass"
+    )
+    return dict(
+        geometry=geometry,
+        bearings=bearings,
+        target=target,
+        physics=physical,
+        protected=checks,
+        use_distance=use,
+        raw_state_sha256=digest(raw),
+    )
+
+
+def read_experience(project: Path, ref: dict, spec: dict, task: dict) -> dict:
+    """Read native originals again on admission, preserving the whole action window."""
+    record = bound_json(project, ref, "signed source window")
+    if (
+        record.get("schema_version") != "sceneexpert.group_window.v1"
+        or record["task"] != task
+        or task["split"] != "train"
+        or record["rule"] != RULE
+        or record["spec"] != spec
+    ):
+        raise ValueError("source window differs from frozen TRAIN assignment")
+    window_path = (project / ref["path"]).resolve()
+    source_root = window_path.parent.parent.parent
+    if (
+        window_path.parent.parent.name != "windows"
+        or source_root != (project / "outputs/slow_memory" / record["run_id"]).resolve()
+    ):
+        raise ValueError("window stored outside its assigned source run")
+    launch_path = source_root / "launch.json"
+    import hashlib
+    import json
+
+    launch = json.loads(launch_path.read_bytes())
+    plan_bytes = (source_root / "plan.json").read_bytes()
+    frozen = json.loads(plan_bytes)
+    if (
+        frozen["kind"] != "source"
+        or frozen["task"] != task
+        or frozen["spec"] != spec
+        or launch["run_id"] != record["run_id"]
+        or record["run_id"] != frozen["pair_id"] + "_collect"
+        or record["plan_sha256"] != launch["plan_sha256"]
+        or hashlib.sha256(plan_bytes).hexdigest() != launch["plan_sha256"]
+    ):
+        raise ValueError("window and frozen source allocation disagree")
+
+    def original(key, filename):
+        if (project / key["path"]).resolve() != window_path.parent / filename:
+            raise ValueError("original from another operation window")
+        return bound_json(project, key, filename)
+
+    from scenesmith.scene_expert.group_trial import (
+        model_load,
+        validate_launch,
+        check_assignment,
+    )
+
+    check_assignment(project, frozen)
+    allocation = json.loads((source_root / "allocation.json").read_bytes())
+    approval = json.loads((source_root / "approval.json").read_bytes())
+    validate_launch(frozen, launch["plan_sha256"], "collect", approval, allocation)
+    model_load(project, frozen, launch["plan_sha256"], "collect", allocation)
+    if any(launch[k] != allocation[k] for k in ("job_uid", "worker_uid")):
+        raise ValueError("source allocation and worker differ")
+    requests = [
+        original(r, f"request_{i:04}.json") for i, r in enumerate(record["requests"])
+    ]
+    if not requests or any(
+        w.get("model") != frozen["backbone"]["base_model_alias"]
+        or not w.get("messages")
+        or not w.get("tools")
+        for w in requests
+    ):
+        raise ValueError("missing or mismatched native designer requests")
+    endpoints = []
+    for side in ("before", "after"):
+        state = original(record[side]["state"], side + "_state.json")
+        report = original(record[side]["report"], side + "_report.json")
+        proof = original(record[side]["proof"], side + "_proof.json")
+        if not (
+            proof["report_sha256"] == digest(report)
+            and proof["raw_state_sha256"]
+            == proof["evaluation_state_sha256"]
+            == digest(state)
+            and proof["physics_sha256"]
+            == digest(report["case_pack"]["physics_evidence"])
+        ):
+            raise ValueError("source state, native report or physics proof differs")
+        physics = report["case_pack"]["physics_evidence"]
+        if (
+            physics.get("source_phase") != "sceneexpert_raw_candidate"
+            or not proof.get("scene_content_hash")
+            or proof["scene_content_hash"] != physics.get("scene_hash")
+            or physics.get("raw_state_sha256") != digest(state)
+        ):
+            raise ValueError("missing fresh geometry measurement")
+        case = report["case_pack"]
+        prompt = case.get("original_task_instruction") or case.get("task_instruction")
+        if prompt != task["prompt"] or case.get("stage") != "furniture":
+            raise ValueError("report is from another prompt or stage")
+        endpoints.append(endpoint(report, state, spec))
+    before, after = endpoints
+    payload = original(record["payload"], "payload.json")
+    if payload.get("group_window") != {
+        "before": before["raw_state_sha256"],
+        "after": after["raw_state_sha256"],
+        "run_id": record["run_id"],
+        "task": task["raw_row_sha256"],
+    }:
+        raise ValueError("designer call and native endpoint identities differ")
+    audit = DesignerAudit(
+        record["payload"]["path"], record["payload"]["sha256"], payload
+    )
+    mutations, complete = furniture_mutations(audit)
+    members = set(after["geometry"]["subject_ids"])
+    anchors = after["geometry"]["target_ids"]
+    ids = members.union(anchors)
+    stable = (
+        set(before["geometry"]["subject_ids"]) == members
+        and before["geometry"]["target_ids"] == anchors
+    )
+    actions = [
+        dict(
+            tool=m.tool_name,
+            call_id=m.call_id,
+            arguments=m.arguments_sha256,
+            result=m.response_sha256,
+            objects=sorted(m.objects),
+        )
+        for m in mutations
+    ]
+    status = "unknown"
+    if complete and not actions:
+        status = "no_successful_mutation"
+    elif complete and stable and any(m.objects & ids for m in mutations):
+        guards = [
+            *before["protected"].values(),
+            *after["protected"].values(),
+            after["physics"],
+        ]
+        if all(g in {"pass", "fail"} for g in guards) and "unknown" not in (
+            before["target"],
+            after["target"],
+        ):
+            if any(v != "pass" for v in before["protected"].values()):
+                status = "inapplicable_protection"
+            elif "fail" in guards or (before["target"], after["target"]) == (
+                "pass",
+                "fail",
+            ):
+                status = "damage"
+            elif (before["target"], after["target"]) == ("fail", "pass"):
+                status = "positive"
+            else:
+                status = "no_improvement"
+    key = digest(
+        [
+            task,
+            before["raw_state_sha256"],
+            actions,
+            after["raw_state_sha256"],
+            spec,
+            RULE,
+        ]
+    )
+    return dict(
+        key=key,
+        status=status,
+        before=before,
+        after=after,
+        actions=actions,
+        source=ref,
+        source_family=task["family"],
+        spec=spec,
+    )
