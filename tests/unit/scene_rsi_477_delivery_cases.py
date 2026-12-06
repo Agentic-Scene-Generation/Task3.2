@@ -104,7 +104,39 @@ def check_worker(root, scenario, monkeypatch, capsys):
         write_json(alloc, allocation)
     elif scenario == "copied_dry":
         (dry / "dry.json").write_bytes(original + b" ")
-    if scenario != "scheduled_only":
+    if scenario == "platform_exit":
+        original_exit = dict(
+            phase="terminal_before_run",
+            exit_code=2,
+            **{
+                k: allocation[k]
+                for k in ("plan_sha256", "arm", "job_uid", "worker_uid")
+            },
+        )
+        reconcile = [
+            "reconcile-startup",
+            "--plan",
+            str(plan),
+            "--batch",
+            str(batch),
+            "--approval",
+            str(auth),
+            "--allocation-receipt",
+            str(alloc),
+        ]
+        for uid, expected in (
+            ("foreign-worker", 2),
+            (allocation["worker_uid"], 0),
+            (allocation["worker_uid"], 0),
+        ):
+            allocation["platform_startup_exit"] = write(
+                root,
+                "inputs/exit_" + uid + ".json",
+                dict(original_exit, worker_uid=uid),
+            )
+            write_json(alloc, allocation)
+            assert worker.main(reconcile) == expected
+    elif scenario != "scheduled_only":
         rc = worker.main(
             [
                 "worker",
@@ -138,7 +170,7 @@ def check_worker(root, scenario, monkeypatch, capsys):
         assert arm["allocation_receipt"] == reference(root, binding)
         assert arm["counts"]["allocated"] == 1
         assert arm["counts"]["startup_failed"] == int(
-            scenario in {"copied_dry", "missing_source", "failed_load"}
+            scenario in {"copied_dry", "missing_source", "failed_load", "platform_exit"}
         )
         return first, arm
 
@@ -193,7 +225,9 @@ def check_worker(root, scenario, monkeypatch, capsys):
         archive.addfile(member, io.BytesIO(raw))
     package = seal(root, *files, parent, root / "ledger.tar.gz")
     assert package["parent"]["sha256"] == reference(root, parent)["sha256"]
-    assert len(package["files"]) == 1 + int(failure.is_file())
+    assert len(package["files"]) == 1 + int(failure.is_file()) + int(
+        scenario == "platform_exit"
+    )
     if scenario == "scheduled_only":
         binding.unlink()
         empty = seal(root, *files, parent, root / "empty.tar.gz")
@@ -255,6 +289,11 @@ def check_attribution(root):
         ]
 
     assert status([request]) == "matched"
+    action["arguments"] = evidence_hash(json.loads(args))
+    assert status([request]) == "matched"
+    action["arguments"] = evidence_hash({"object_id": "different"})
+    assert status([request]) == "unknown"
+    action["arguments"] = evidence_hash(json.loads(args))
     write_json(root / "response_0001.json", response)
     assert status([request, request]) == "unknown"
     write_json(journal / "result.json", dict(res, output="different"))

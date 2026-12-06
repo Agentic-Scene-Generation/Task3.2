@@ -262,17 +262,21 @@ def designer_attribution(window, requests, actions, model):
         try:
             req = read_json(original / "request.json")
             res = read_json(original / "result.json")
+            # HTTP and native journal retain wire strings; the Agents SDK may decode them.
+            wire_hash = evidence_hash(req["arguments"])
+            object_hash = evidence_hash(json.loads(req["arguments"]))
             if (
                 match["tool"] == req["tool"] == action["tool"]
                 and req["call_id"] == res["call_id"] == call
-                and match["arguments"]
-                == evidence_hash(req["arguments"])
-                == action["arguments"]
+                and match["arguments"] == wire_hash
+                and action["arguments"] in (wire_hash, object_hash)
                 and res["request_sha256"] == digest(req)
                 and evidence_hash(res["output"]) == action["result"]
             ):
                 row.update(
                     status="matched",
+                    wire_arguments_sha256=wire_hash,
+                    parsed_arguments_sha256=object_hash,
                     response_sha256=match["response_sha256"],
                     response=match["response"],
                     request_sha256=match["request_sha256"],

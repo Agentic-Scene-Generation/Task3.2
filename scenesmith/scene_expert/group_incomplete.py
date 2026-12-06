@@ -72,6 +72,21 @@ def seal(root, plan, batch, approval, allocation, parent, output):
         ):
             raise ValueError("failure receipt lacks the matching scheduler identity")
         data[key] = raw
+        if name == "startup_failure.json" and "platform_exit" in value:
+            from scenesmith.scene_expert.replay_provenance import inside
+
+            ref = value["platform_exit"]
+            original = inside(root, ref["path"])
+            key = original.relative_to(root).as_posix()
+            if not original.is_file():
+                missing[key] = "platform exit original absent; see frozen reference"
+            elif original.stat().st_size > 1024**2:
+                missing[key] = "platform exit exceeds 1 MiB; retained at source"
+            else:
+                evidence = original.read_bytes()
+                if sha256(evidence).hexdigest() != ref["sha256"] or key in data:
+                    raise ValueError("platform exit original differs from ledger")
+                data[key] = evidence
     parent_sha = sha256()
     with parent.open("rb") as src:
         for block in iter(lambda: src.read(1024**2), b""):
@@ -90,7 +105,7 @@ def seal(root, plan, batch, approval, allocation, parent, output):
         omitted=missing,
         truncations=[],
         max_file_mib=1,
-        max_total_mib=2,
+        max_total_mib=3,
     )
     data["PI_477_allocation_manifest.json"] = json.dumps(meta, indent=2).encode()
     with NamedTemporaryFile(dir=output.parent, delete=False) as temp:

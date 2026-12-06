@@ -41,7 +41,7 @@ def execute(root: Path, args: argparse.Namespace) -> int:
             ),
         )
 
-    if not args.run:
+    if args.mode == "precheck":
         identity = provenance()
         args.precheck_dir.mkdir(parents=True, exist_ok=False)
         stdout = io.StringIO()
@@ -66,6 +66,43 @@ def execute(root: Path, args: argparse.Namespace) -> int:
     register(out, plan, sha, args.arm, approval, allocation)
     directory = ledger(out)
     failed = directory / "startup_failure.json"
+    if args.mode == "reconcile-startup":
+        from scenesmith.scene_expert.replay_provenance import bound_json
+
+        provenance()
+        ref = allocation["platform_startup_exit"]
+        observed = bound_json(root, ref, "verified platform Worker exit")
+        if (
+            out.exists()
+            or observed.get("phase") != "terminal_before_run"
+            or type(observed.get("exit_code")) is not int
+            or not 1 <= observed["exit_code"] <= 255
+            or any(
+                observed.get(k) != allocation[k]
+                for k in ("plan_sha256", "arm", "job_uid", "worker_uid")
+            )
+        ):
+            raise ValueError(
+                "platform receipt does not establish a pre-run Worker failure"
+            )
+        if failed.exists():
+            previous = read_json(failed)
+            if previous.get("platform_exit") == ref:
+                return 0
+            raise ValueError("existing startup evidence must be preserved")
+        publish_once(
+            failed,
+            dict(
+                stage="platform_before_run",
+                reason="verified nonzero Worker exit",
+                exit_code=observed["exit_code"],
+                platform_exit=ref,
+                plan_sha256=sha,
+                job_uid=allocation["job_uid"],
+                worker_uid=allocation["worker_uid"],
+            ),
+        )
+        return 0
     # Exclusive ownership prevents a duplicate delivery from changing the first worker's outcome.
     if failed.exists() or out.exists():
         raise ValueError("allocated worker already attempted")
@@ -135,13 +172,13 @@ def execute(root: Path, args: argparse.Namespace) -> int:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("precheck", "worker"):
+    for mode, names in {
+        "precheck": ["precheck-dir"],
+        "worker": ["precheck-dir", "approval", "allocation-receipt", "worker-receipts"],
+        "reconcile-startup": ["approval", "allocation-receipt"],
+    }.items():
         entry = modes.add_parser(mode)
-        for name in ["plan", "batch", "precheck-dir"] + (
-            ["approval", "allocation-receipt", "worker-receipts"]
-            if mode == "worker"
-            else []
-        ):
+        for name in ["plan", "batch", *names]:
             entry.add_argument("--" + name, required=True, type=Path)
     try:
         return execute(Path.cwd().resolve(), parser.parse_args(argv))

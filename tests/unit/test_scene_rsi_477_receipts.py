@@ -497,7 +497,14 @@ def test_control_packet_separates_readers_and_custodian(tmp_path):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["normal", "missing_source", "failed_load", "scheduled_only", "copied_dry"],
+    [
+        "normal",
+        "missing_source",
+        "failed_load",
+        "scheduled_only",
+        "copied_dry",
+        "platform_exit",
+    ],
 )
 def test_formal_477_delivery(tmp_path, monkeypatch, capsys, scenario):
     from tests.unit.scene_rsi_477_delivery_cases import check_worker
