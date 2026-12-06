@@ -431,6 +431,7 @@ def read_experience(
             post_ref = post_reviews.get(ref["sha256"])
             if post_ref:
                 post = bound_json(project, post_ref, "window protection review")
+                guard.verify_post_reader(project, frozen, post)
                 if (
                     post.get("window") != ref
                     or post.get("prestate_review") != frozen["prestate_review"]

@@ -91,6 +91,7 @@ def build(root, scratch, room, rule, case="touch", control_id="407"):
             frozen_before_inspection=True,
             fields=list(THRESHOLDS),
             frame_order=[state_ref["path"]],
+            approved_state=state_ref,
             exclusions=["post-intervention"],
             exposure_audit=put(
                 "exposure.json",
@@ -101,6 +102,10 @@ def build(root, scratch, room, rule, case="touch", control_id="407"):
                 ),
             ),
         )
+        if case == "multiframe_supplement":
+            supplement["frame_order"].append(other["path"])
+        if case == "rebound_supplement":
+            supplement["approved_state"] = dict(state_ref, sha256=other["sha256"])
         supplement["approval"] = put(
             "decision.json",
             dict(

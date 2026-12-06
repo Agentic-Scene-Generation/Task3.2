@@ -1054,7 +1054,7 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
     )
     roster = dict(
         custodian="fixture custodian",
-        independent_readers=[rule["reviewer"]],
+        independent_readers=[rule["reviewer"], "fixture alternate"],
         frozen_before_candidate_disclosure=True,
     )
     p["reader_roster"] = write(project, "inputs/reader_roster.json", roster)
@@ -1198,14 +1198,14 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
     # The test harness only creates an outcome annex after freezing the allocation.
     post = dict(review("after"), window=window, prestate_review=p["prestate_review"])
 
-    def publish(name, change=None):
+    def publish(name, change=None, annex_reviewer="pytest fixture only"):
         r = dict(post, **(change or {}))
         ann = project / ("inputs/" + name + "_outcomes.json")
         write_json(
             ann,
             dict(
                 schema_version="sceneexpert.group_outcomes.v1",
-                reviewer="pytest fixture only",
+                reviewer=annex_reviewer,
                 parent_batch_sha256=parent["sha256"],
                 post_reviews={
                     window["sha256"]: write(project, f"inputs/{name}_post.json", r)
@@ -1239,8 +1239,25 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
         publish("wrong_state", dict(raw_state_sha256="1" * 64))
     with pytest.raises(ValueError, match="rubric"):
         publish("wrong_rubric", dict(rubric=blank))
-    bank = publish("valid")
+    for name, signer, summary in (
+        ("custodian", "fixture custodian", rule["reviewer"]),
+        ("unlisted", "unlisted fixture", rule["reviewer"]),
+        ("unsigned", "", rule["reviewer"]),
+        ("summary", rule["reviewer"], "unlisted fixture"),
+    ):
+        with pytest.raises(ValueError, match="reader"):
+            publish(name, {"reviewer": signer}, summary)
+        assert not (project / f"inputs/{name}_bank.json").exists()
+    with pytest.raises(ValueError, match="roster"):
+        publish("other_roster", {"reader_roster": blank})
+    bank = publish("valid", {"reviewer": "fixture alternate"})
     assert [bank["windows"][0]["key"]] == selected(bank)
+    from scenesmith.scene_expert.group_transfer_shadow import read_operator
+
+    learned = read_operator(project, bank["entries"][0])
+    assert learned["window"] == window and learned["source_member"] in rule["seat_ids"]
+    assert learned["payload"] == record["payload"] and learned["action"]["arguments"]
+    assert learned["operation"]["arc_fraction"] == pytest.approx(0.5, abs=1e-5)
     expected_counts = dict(
         allocated=1,
         first_request=1,

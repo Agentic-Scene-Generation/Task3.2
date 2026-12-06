@@ -273,7 +273,7 @@ def exercise_worker(root, project, destination, original_plan, repair_args, mode
         destination,
         "inputs/worker_post.json",
         dict(
-            reviewer="isolated CPU fixture",
+            reviewer="fixture alternate",
             window=ref,
             rubric=p["spec"]["mesh_rubric"],
             raw_state_sha256=digest(after),
@@ -289,7 +289,7 @@ def exercise_worker(root, project, destination, original_plan, repair_args, mode
         dict(
             schema_version="sceneexpert.group_outcomes.v1",
             parent_batch_sha256=batch["sha256"],
-            reviewer="isolated CPU fixture",
+            reviewer=rule["reviewer"],
             post_reviews={ref["sha256"]: post},
         ),
     )

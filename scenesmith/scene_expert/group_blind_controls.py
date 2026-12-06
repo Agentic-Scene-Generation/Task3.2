@@ -83,7 +83,10 @@ def screened_controls(root: Path, selection: Path) -> list:
         task_id = item["task_id"]
         if task_id == supplement.get("task", {}).get("task_id"):
             task = supplement["task"]
-            if item["state"]["path"] not in supplement["frame_order"]:
+            if (
+                supplement["frame_order"] != [item["state"]["path"]]
+                or supplement.get("approved_state") != item["state"]
+            ):
                 raise ValueError("unregistered supplemental frame")
             if any(t["task_id"] == task_id and t != task for t in roster["tasks"]):
                 raise ValueError("supplement contradicts the frozen cohort")

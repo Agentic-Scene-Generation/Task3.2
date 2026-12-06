@@ -251,6 +251,16 @@ def window_status(before, after, moved, complete, actions):
     return "positive" if (a, b) == ("fail", "pass") else "no_improvement"
 
 
+def verify_post_reader(root, plan, review):
+    """Bind every mesh outcome signer to the roster in the original source plan."""
+    from scenesmith.scene_expert.group_calibration import eligible_reader
+
+    roster = plan.get("reader_roster")
+    eligible_reader(root, roster, review.get("reviewer"))
+    if review.get("reader_roster", roster) != roster:
+        raise ValueError("outcome review names another reader roster")
+
+
 def outcome_reviews(root, criteria, plan_sha):
     """Read a separately frozen outcome annex only for a member of its original roster."""
     if set(criteria) != {"batch", "outcome_annex"}:
@@ -268,6 +278,8 @@ def outcome_reviews(root, criteria, plan_sha):
         or not isinstance(annex.get("post_reviews"), dict)
     ):
         raise ValueError("outcome annex differs from the original source roster")
+    (plan_ref,) = [ref for ref in batch["plans"] if ref["sha256"] == plan_sha]
+    verify_post_reader(root, bound_json(root, plan_ref, "original source plan"), annex)
     return annex["post_reviews"]
 
 

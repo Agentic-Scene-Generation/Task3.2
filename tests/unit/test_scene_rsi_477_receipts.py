@@ -350,6 +350,8 @@ def test_header_without_complete_body_and_service_duration(tmp_path):
         ("no_packet", "three-view"),
         ("signed_supplement", None),
         ("unsigned_supplement", "outside independent"),
+        ("multiframe_supplement", "unregistered supplemental frame"),
+        ("rebound_supplement", "unregistered supplemental frame"),
     ],
 )
 def test_control_packet_separates_readers_and_custodian(tmp_path, case, expected):
