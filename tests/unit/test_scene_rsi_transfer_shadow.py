@@ -19,9 +19,9 @@ def polar(theta, radius=1.0):
 
 
 ORIGIN = (0.0, 0.0)
-BEFORE = dict(a=polar(0), b=polar(40), c=polar(95))
+BEFORE = {"a": polar(0), "b": polar(40), "c": polar(95)}
 AFTER = dict(BEFORE, b=polar(248, 1.25))
-TARGET = dict(family="target", raw_row_sha256="target row", split="development")
+TARGET = {"family": "target", "raw_row_sha256": "target row", "split": "development"}
 
 
 def test_relative_move_and_distinct_operation():
@@ -55,11 +55,11 @@ def test_abstain_on_unsupported_source(after):
 
 
 def test_target_has_its_own_veto():
-    op = dict(
-        operation=encode_move(ORIGIN, BEFORE, AFTER, "b"),
-        source_family="source",
-        source_row="source row",
-    )
+    op = {
+        "operation": encode_move(ORIGIN, BEFORE, AFTER, "b"),
+        "source_family": "source",
+        "source_row": "source row",
+    }
 
     def screen(task=TARGET, guard=None):
         return screen_target(
@@ -88,8 +88,19 @@ def test_target_has_its_own_veto():
         {"use": "pass", "clearance": "unknown"},
         {"use": "fail", "clearance": "pass"},
     ):
-        assert screen(guard=lambda *_: veto)["reason"] == "target_veto"
+        assert screen(guard=lambda *_, labels=veto: labels)["reason"] == "target_veto"
     assert (
         project_move(op["operation"], ORIGIN, AFTER)["reason"]
         == "unbound_or_no_angular_failure"
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"radius_ratio": float("nan")}, {"arc_fraction": -0.1}, {"neighbor_turns": [0.2]}],
+)
+def test_corrupt_diagnostic_operation_abstains(invalid):
+    op = encode_move(ORIGIN, BEFORE, AFTER, "b")
+    assert (
+        project_move({**op, **invalid}, ORIGIN, BEFORE)["reason"] == "invalid_operation"
     )

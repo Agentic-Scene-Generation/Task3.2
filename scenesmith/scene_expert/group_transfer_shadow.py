@@ -18,13 +18,13 @@ def _angle_label(anchor, members):
     anchor_id = "__shadow_anchor__"
     if anchor_id in members:
         return "unknown"
-    points = dict(members, **{anchor_id: anchor})
-    objects = [dict(id=k, bbox_world=dict(center=v)) for k, v in points.items()]
+    points = {**members, anchor_id: anchor}
+    objects = [{"id": k, "bbox_world": {"center": v}} for k, v in points.items()]
     return evaluate_ring(
         list(members),
         [anchor_id],
         objects,
-        dict(count=len(members), quantifier="exactly"),
+        {"count": len(members), "quantifier": "exactly"},
     )["label"]
 
 
@@ -84,11 +84,11 @@ def encode_move(anchor, before, after, moved):
     fraction = ((dst[moved][0] - start) % math.tau) / width
     if not 0 < fraction < 1:
         return None
-    return dict(
-        neighbor_turns=_neighbors(src, moved),
-        radius_ratio=dst[moved][1] / src[moved][1],
-        arc_fraction=fraction,
-    )
+    return {
+        "neighbor_turns": _neighbors(src, moved),
+        "radius_ratio": dst[moved][1] / src[moved][1],
+        "arc_fraction": fraction,
+    }
 
 
 def read_operator(root: Path, entry: dict) -> dict:
@@ -118,32 +118,33 @@ def read_operator(root: Path, entry: dict) -> dict:
         if len(geometry["target_ids"]) != 1 or member not in geometry["subject_ids"]:
             return {"reason": "unbound_group"}
         report = bound_json(root, window[side]["report"], "shadow source geometry")
-        objects = {o["id"]: o for o in report["case_pack"]["scene_geometry"]["objects"]}
-
-        def xy(key):
-            return objects[key]["bbox_world"]["center"][:2]
-
-        anchors.append(xy(geometry["target_ids"][0]))
-        poses.append({k: xy(k) for k in geometry["subject_ids"]})
+        bound_ids = set(geometry["subject_ids"]) | set(geometry["target_ids"])
+        centers = {
+            obj["id"]: obj["bbox_world"]["center"][:2]
+            for obj in report["case_pack"]["scene_geometry"]["objects"]
+            if obj["id"] in bound_ids
+        }
+        anchors.append(centers[geometry["target_ids"][0]])
+        poses.append({k: centers[k] for k in geometry["subject_ids"]})
     move = encode_move(anchors[0], *poses, member) if anchors[0] == anchors[1] else None
     if move is None:
         return {"reason": "ambiguous_or_unrepresented_operation"}
-    return dict(
-        version="sceneexpert.shadow_seat_move.v1",
-        operation=move,
-        source_family=task["family"],
-        source_row=task["raw_row_sha256"],
-        source_member=member,
-        member_role=members["category"],
-        anchor_role=rule["targets"]["category"],
-        action=action,
-        window=entry["window"],
-        payload=window["payload"],
-        endpoints={s: window[s] for s in ("before", "after")},
-        criteria=entry.get("criteria"),
-        protected_checks=spec["protected_checks"],
-        source_safeguards=row["after"].get("safeguards", row["after"]["protected"]),
-    )
+    return {
+        "version": "sceneexpert.shadow_seat_move.v1",
+        "operation": move,
+        "source_family": task["family"],
+        "source_row": task["raw_row_sha256"],
+        "source_member": member,
+        "member_role": members["category"],
+        "anchor_role": rule["targets"]["category"],
+        "action": action,
+        "window": entry["window"],
+        "payload": window["payload"],
+        "endpoints": {s: window[s] for s in ("before", "after")},
+        "criteria": entry.get("criteria"),
+        "protected_checks": spec["protected_checks"],
+        "source_safeguards": row["after"].get("safeguards", row["after"]["protected"]),
+    }
 
 
 def project_move(operation: dict, anchor, members) -> dict:
@@ -151,21 +152,30 @@ def project_move(operation: dict, anchor, members) -> dict:
     ring = _ring(anchor, members)
     if ring is None or _angle_label(anchor, members) != "fail":
         return {"reason": "unbound_or_no_angular_failure"}
+    turns = operation.get("neighbor_turns")
+    ratio, fraction = operation.get("radius_ratio"), operation.get("arc_fraction")
+    if not isinstance(turns, (list, tuple)) or len(turns) != 2:
+        return {"reason": "invalid_operation"}
+    if not all(
+        type(v) in (int, float) and math.isfinite(v) for v in (*turns, ratio, fraction)
+    ):
+        return {"reason": "invalid_operation"}
+    if not (all(0 < turn < 1 for turn in turns) and ratio > 0 and 0 < fraction < 1):
+        return {"reason": "invalid_operation"}
     # Match the moved seat's ordered neighboring gaps. A tie has no preferred member.
-    ranked = sorted(
-        (math.dist(_neighbors(ring, k), operation["neighbor_turns"]), k)
-        for k in members
-    )
+    ranked = sorted((math.dist(_neighbors(ring, k), turns), k) for k in members)
     if ranked[1][0] - ranked[0][0] <= EPS:
         return {"reason": "ambiguous_member"}
     member = ranked[0][1]
     arc = _largest_after_removal(ring, member)
     if arc is None:
         return {"reason": "ambiguous_arc"}
-    theta = arc[0] + operation["arc_fraction"] * arc[1]
-    radius = operation["radius_ratio"] * ring[member][1]
+    theta = arc[0] + fraction * arc[1]
+    radius = ratio * ring[member][1]
     point = [anchor[0] + radius * math.cos(theta), anchor[1] + radius * math.sin(theta)]
-    return dict(member=member, xy=point, reason="geometric_candidate")
+    if not all(map(math.isfinite, point)):
+        return {"reason": "invalid_operation"}
+    return {"member": member, "xy": point, "reason": "geometric_candidate"}
 
 
 def screen_target(
@@ -208,9 +218,9 @@ def screen_target(
         and all(v == "pass" for v in verdicts.values())
     )
     angle_pass = _angle_label(anchor, poses) == "pass"
-    return dict(
-        candidate=candidate,
-        target_checks=verdicts,
-        angle_pass=angle_pass,
-        reason="shadow_pass" if angle_pass and protected else "target_veto",
-    )
+    return {
+        "candidate": candidate,
+        "target_checks": verdicts,
+        "angle_pass": angle_pass,
+        "reason": "shadow_pass" if angle_pass and protected else "target_veto",
+    }
