@@ -95,7 +95,20 @@ async def capture_designer(invoke, owner, *, role: str, event: str, **kwargs):
             self.last = body
             write_json(directory / f"request_{self.count:04}.json", body)
             self.count += 1
+            return self.count - 1
 
+        async def observe_http_response(self, response):
+            if config["spec"].get("use_mode") == "477_mesh.v1":
+                from scenesmith.scene_expert.group_accounting import record_response
+
+                await record_response(response, directory)
+
+    if config["spec"].get("use_mode") == "477_mesh.v1":
+        from scenesmith.scene_expert.group_accounting import journal_agent
+
+        kwargs["starting_agent"] = journal_agent(
+            kwargs["starting_agent"], owner, directory
+        )
     requests = Requests()
     try:
         with capture_wire(directory, observer=requests):
@@ -203,22 +216,13 @@ async def record_planner(invoke, owner, *, role, event, **kwargs):
                 dict(**launch, role=role, event=event, requests=receipts),
             )
 
+            return len(receipts) - 1 if is_mesh else None
+
         async def observe_http_response(self, response):
-            if not is_mesh or not receipts:
-                return
-            body = json.loads(response.request.content)
-            if digest(body) != receipts[-1]["wire_sha256"]:
-                return
-            ordinal = receipts[-1]["ordinal"]
-            await response.aread()
-            write_json(
-                directory / f"response_{ordinal:04}.json",
-                dict(
-                    request_sha256=digest(body),
-                    status_code=response.status_code,
-                    body=response.text,
-                ),
-            )
+            if is_mesh:
+                from scenesmith.scene_expert.group_accounting import record_response
+
+                await record_response(response, directory)
 
     try:
         with capture_wire(directory, observer=Observer()):

@@ -254,11 +254,107 @@ def restore(root, plan, work):
             raise ValueError(
                 "reconstructed native baseline differs from frozen prestate"
             )
+    if "executable_start" in plan:
+        actual = refresh_execution_state(plan, scene, cfg)
+        if actual != plan["executable_start"]:
+            raise ValueError("executable 477 state differs from the frozen preparation")
     return scene, cfg
+
+
+def refresh_execution_state(plan, scene, cfg):
+    """Initialize the native critique cache, checking two complete serializations."""
+    from omegaconf import OmegaConf
+    from scenesmith.agent_utils.physics_tools import check_physics_violations
+    from scenesmith.agent_utils.room import AgentType
+
+    if (
+        plan["task"]["namespace"],
+        plan["task"]["split"],
+        plan["task"]["task_id"],
+        plan["start"]["mode"],
+        plan["spec"].get("use_mode"),
+    ) != ("sceneeval500", "train", "477", "exact_snapshot", "477_mesh.v1"):
+        raise ValueError("execution preparation requires the exact 477 TRAIN source")
+    runtime = OmegaConf.create(
+        dict(
+            cfg["furniture_agent"],
+            scenebenchmark_critic=cfg["experiment"]["scenebenchmark_critic"],
+        )
+    )
+
+    def refresh():
+        check_physics_violations(scene, runtime, agent_type=AgentType.FURNITURE)
+
+    return _bind_refreshed_state(plan, scene, refresh)
+
+
+def _bind_refreshed_state(plan, scene, refresh):
+    """Require a full-state fixed point after updating one existing cache key."""
+    from copy import deepcopy
+
+    before = deepcopy(scene.to_state_dict())
+    reconstructed = digest(before)
+    if reconstructed != plan["contract_reconstruction"]["effective_state_sha256"]:
+        raise ValueError("incorrect reconstructed state before physics preparation")
+    refresh()
+    prepared = deepcopy(scene.to_state_dict())
+
+    def evidence(state):
+        return state["metadata"]["scenebenchmark_physics_evidence"]
+
+    current = evidence(prepared)
+    if (
+        current.get("available") is not True
+        or current.get("collisions") != []
+        or current.get("scene_hash") != scene.content_hash()
+    ):
+        raise ValueError("unavailable, unsafe or stale executable-state physics")
+    if not re.fullmatch(r"[a-f0-9]{64}", evidence(before).get("scene_hash") or ""):
+        raise ValueError("missing original physics cache identity")
+    evidence(before)["scene_hash"] = current["scene_hash"]
+    if digest(before) != digest(prepared):
+        raise ValueError(
+            "physics preparation changed fields outside the content-hash cache"
+        )
+    refresh()
+    if digest(scene.to_state_dict()) != digest(prepared):
+        raise ValueError("physics preparation is not idempotent")
+    return dict(
+        schema_version="sceneexpert.477_executable_start.v1",
+        source=plan["start"]["state"],
+        reconstructed_sha256=reconstructed,
+        executable_sha256=digest(prepared),
+    )
+
+
+def prepare_execution(root, plan, out):
+    """Prepare unsigned state and measurements for an independent prestate review."""
+    from scenesmith.scene_expert.group_guard import packet
+
+    if "executable_start" in plan or "prestate_review" in plan:
+        raise ValueError("prepare from the unsigned reconstructed source plan")
+    out.mkdir(parents=True, exist_ok=False)
+    scene, cfg = restore(root, plan, out / "native")
+    binding = refresh_execution_state(plan, scene, cfg)
+    raw = scene.to_state_dict()
+    write_json(out / "executable_state.json", raw)
+    write_json(out / "executable_start.json", binding)
+    write_json(out / "measurement.json", packet(root, plan, raw))
 
 
 def effective_identity(plan):
     """Return the PI-bound native prestate for original and reconstructed starts."""
+    if "executable_start" in plan:
+        start = plan["executable_start"]
+        if (
+            start.get("schema_version") != "sceneexpert.477_executable_start.v1"
+            or start.get("source") != plan["start"]["state"]
+            or start.get("reconstructed_sha256")
+            != plan["contract_reconstruction"]["effective_state_sha256"]
+            or not re.fullmatch(r"[a-f0-9]{64}", start.get("executable_sha256") or "")
+        ):
+            raise ValueError("invalid executable-state binding")
+        return start["executable_sha256"]
     if "contract_reconstruction" in plan:
         return plan["contract_reconstruction"]["effective_state_sha256"]
     return plan["start"]["restored_sha256"]
@@ -275,6 +371,7 @@ def verify_prestate_review(root, plan):
         or review.get("task") != plan["task"]
         or review.get("start_sha256") != digest(start)
         or review.get("contract_reconstruction") != plan.get("contract_reconstruction")
+        or review.get("executable_start") != plan.get("executable_start")
         or review.get("effective_state_sha256") != effective_identity(plan)
         or review.get("spec_sha256") != digest(plan["spec"])
         or review.get("prestate_only") is not True
@@ -421,6 +518,8 @@ def run_worker(plan_path: Path) -> None:
     )
     model_load(root, plan, launch["plan_sha256"], "collect", allocation)
     if plan["task"]["task_id"] == "477":
+        if "executable_start" not in plan:
+            raise ValueError("477 Worker requires a signed executable state")
         verify_prestate_review(root, plan)
     work = out / "native"
     scene, cfg, result, receipt = observe_start(root, plan, launch["plan_sha256"], out)
@@ -460,9 +559,17 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--inspect-start", type=Path, metavar="NEW_AUDIT_DIR")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prepare-execution", type=Path, metavar="NEW_DIRECTORY")
+    modes.add_argument("--inspect-start", type=Path, metavar="NEW_AUDIT_DIR")
     args = parser.parse_args()
-    if args.inspect_start:
+    if args.prepare_execution:
+        prepare_execution(
+            Path(os.environ["PROJECT_ROOT"]).resolve(),
+            read_json(args.plan),
+            args.prepare_execution,
+        )
+    elif args.inspect_start:
         inspect_start(
             Path(os.environ["PROJECT_ROOT"]).resolve(), args.plan, args.inspect_start
         )

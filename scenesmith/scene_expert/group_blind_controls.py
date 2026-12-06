@@ -1,0 +1,111 @@
+"""Build the anonymous TRAIN calibration packet separately from the sealed 477 candidate."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import secrets
+import shutil
+from tempfile import TemporaryDirectory
+
+from PIL import Image
+
+from scenesmith.scene_expert.group_capture import reference
+from scenesmith.scene_expert.group_census import SOURCE, census
+from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
+from scenesmith.scene_expert.slow_memory.paired import read_json, write_json
+
+
+def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
+    """Validate custodian-selected source frames and publish a reader-only image directory."""
+    root = root.resolve()
+    destination = destination.resolve()
+    if destination.exists() or not destination.is_relative_to(root / "tmp"):
+        raise ValueError("use a fresh in-project tmp directory")
+    selected = read_json(selection)
+    roster = bound_json(root, selected["cohort"], "frozen TRAIN roster")
+    official = {row["task_id"]: row for row in census(root / SOURCE)["candidates"]}
+    controls = selected["controls"]
+    if not selected.get("custodian") or not controls:
+        raise ValueError("missing calibration custodian or originals")
+    rows = []
+    for item in controls:
+        task_id = item["task_id"]
+        if task_id not in {"391", "407", "475", "492"}:
+            raise ValueError("control outside independent frozen TRAIN families")
+        (task,) = [t for t in roster["tasks"] if t["task_id"] == task_id]
+        if (
+            task["namespace"] != "sceneeval500"
+            or task["split"] != "train"
+            or task["raw_row_sha256"] != official[task_id]["raw_row_sha256"]
+            or task["prompt"] != official[task_id]["description"]
+            or item.get("pre_intervention") is not True
+            or item.get("visually_anonymous") is not True
+        ):
+            raise ValueError(
+                "control lacks TRAIN provenance or custodian prestate screening"
+            )
+        state = bound_file(root, item["state"], "control state")
+        frame = state.parent
+        if (
+            not state.is_relative_to(root / "outputs")
+            or state.name != "scene_state.json"
+            or not frame.name.startswith("renders_")
+            or not frame.name[8:].isdigit()
+            or frame.parent.name != "furniture"
+            or frame.parent.parent.name != "scene_renders"
+            or frame.parents[3].name != "scene_" + task_id
+            or read_json(state)["text_description"]
+            .partition("=== SceneExpert")[0]
+            .strip()
+            != task["prompt"].strip()
+        ):
+            raise ValueError(
+                "control frame does not match the original room and prompt"
+            )
+        views = {}
+        for role, name in (
+            ("top", "0_top.png"),
+            ("side_1", "0_side.png"),
+            ("side_2", "1_side.png"),
+        ):
+            image = bound_file(root, item["views"][role], "control view")
+            if image != frame / name:
+                raise ValueError("control view from another frame")
+            with Image.open(image) as im:
+                if im.format != "PNG" or im.text or im.getexif():
+                    raise ValueError(
+                        "control contains embedded metadata or unexpected format"
+                    )
+                im.load()
+            views[role] = image
+        rows.append((task, item, views))
+    if len({row[0]["family"] for row in rows}) != len(rows):
+        raise ValueError("repeated control family")
+    secrets.SystemRandom().shuffle(rows)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as scratch:
+        packet = Path(scratch) / "packet"
+        reader = packet / "reader"
+        reader.mkdir(parents=True)
+        private = []
+        for number, (task, item, views) in enumerate(rows, 1):
+            alias = f"control_{number:02}"
+            for role, image in views.items():
+                shutil.copyfile(image, reader / f"{alias}_{role}.png")
+            private.append(dict(anonymous_id=alias, task=task, source=item))
+        write_json(
+            packet / "custodian_only.json",
+            dict(selection=reference(root, selection), controls=private),
+        )
+        if destination.exists():
+            raise FileExistsError(destination)
+        packet.rename(destination)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--selection", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    prepare_controls(Path.cwd(), args.selection, args.output)

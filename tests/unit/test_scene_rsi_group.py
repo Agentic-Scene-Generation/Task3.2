@@ -249,7 +249,7 @@ def ready_source(tmp_path, task_id=None):
     spec["constraint"]["evidence_span"] = row["description"].split(".")[0]
     spec["official_group"] = row["groups"][0]["original"]
     refs = []
-    for filename in sorted(trial.CODE):
+    for filename in sorted(trial.CODE | trial.EXECUTION_CODE):
         target = tmp_path / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((ROOT / filename).read_bytes())
@@ -1234,7 +1234,7 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
         publish("wrong_rubric", dict(rubric=blank))
     bank = publish("valid")
     assert [bank["windows"][0]["key"]] == selected(bank)
-    assert bank["counts"][p["pair_id"]] == dict(
+    expected_counts = dict(
         allocated=1,
         first_request=1,
         action_observed=1,
@@ -1242,6 +1242,7 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
         safe_repaired=1,
         damage=0,
     )
+    assert expected_counts.items() <= bank["counts"][p["pair_id"]].items()
     print(
         "exact_mesh_fixture",
         bank["counts"][p["pair_id"]],
@@ -1349,6 +1350,10 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
     )
     with pytest.raises(ValueError):
         source.require_eligible(dict(native, use_distance="fail"))
+    from tests.unit.scene_rsi_477_native import exercise_worker
+
+    for mode in ("repair", "later", "damage", "interrupted"):
+        exercise_worker(ROOT, project, tmp_path / ("worker_" + mode), p, args, mode)
 
 
 @pytest.mark.parametrize(

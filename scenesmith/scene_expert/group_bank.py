@@ -41,6 +41,15 @@ def freeze(
         if outcomes
         else None
     )
+    service_ledgers = (
+        bound_json(root, annex["outcome_annex"], "outcome annex").get(
+            "service_ledgers", {}
+        )
+        if annex
+        else {}
+    )
+    if set(service_ledgers) - {ref["sha256"] for ref in manifest["plans"]}:
+        raise ValueError("service ledger outside the frozen roster")
     declared, reviewed = set(), set()
     counts = {}
     for ref in manifest["plans"]:
@@ -57,6 +66,15 @@ def freeze(
             counts[plan["pair_id"]] = dict(
                 arm.get("counts", {}), determinate=0, safe_repaired=0, damage=0
             )
+            if outcomes:
+                service_ref = service_ledgers.get(ref["sha256"])
+                if service_ref:
+                    from scenesmith.scene_expert.group_accounting import service_time
+
+                    receipt = bound_json(root, service_ref, "model service duration")
+                    counts[plan["pair_id"]]["service_seconds"] = service_time(
+                        receipt, arm["terminal"]
+                    )
         for window in arm["windows"]:
             criteria = policies.get(plan["task"]["family"])
             if mesh:

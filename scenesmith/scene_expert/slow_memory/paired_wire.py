@@ -79,7 +79,9 @@ def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
         if payload.get("model") != EXPECTED_MODEL:
             raise ValueError("paired collection observed a different request model")
         if callable(getattr(observer, "observe_request", None)):
-            observer.observe_request(payload)
+            ordinal = observer.observe_request(payload)
+            if type(ordinal) is int:
+                request.extensions["sceneexpert_wire_ordinal"] = ordinal
             return
         if sampler is not None:
             sampler.observe_request(payload)

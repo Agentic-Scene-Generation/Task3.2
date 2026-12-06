@@ -92,6 +92,13 @@ CODE.update(
 )
 
 
+EXECUTION_CODE = {
+    "scenesmith/scene_expert/group_accounting.py",
+    "scenesmith/agent_utils/physics_tools.py",
+    "scenesmith/furniture_agents/tools/furniture_tools.py",
+}
+
+
 def output_dir(root, plan, arm):
     return (
         root
@@ -253,6 +260,8 @@ def preflight(root, plan, *, live=True):
                     )
                     from scenesmith.scene_expert.group_guard import MODE
 
+                    if "executable_start" not in plan:
+                        raise ValueError("477 requires the signed executable state")
                     if plan["spec"].get("use_mode") != MODE:
                         raise ValueError("477 requires the frozen mesh rubric")
                     _, _, result, _ = observe_start(root, plan, None, Path(workspace))
@@ -312,7 +321,8 @@ def preflight(root, plan, *, live=True):
     if plan["kind"] == "checkpoint" and plan.get("capture_checkpoint") is not True:
         raise ValueError("checkpoint assignment must capture a native decision")
     refs = plan["source_files"]
-    if not CODE.issubset({r["path"] for r in refs}):
+    required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    if not required.issubset({r["path"] for r in refs}):
         raise ValueError("missing code fingerprints")
     for ref in refs:
         bound_file(root, ref, "allocated source")
@@ -529,8 +539,27 @@ def run(root, path, args, plan, sha, entries):
     arm = args.arm
     approval, allocation = map(read_json, (args.approval, args.allocation_receipt))
     validate_launch(plan, sha, arm, approval, allocation)
-    model_load(root, plan, sha, arm, allocation)
     out = output_dir(root, plan, arm)
+    mesh = plan["kind"] == "source" and plan["spec"].get("use_mode") == "477_mesh.v1"
+    if mesh:
+        from scenesmith.scene_expert.group_accounting import (
+            register,
+            ledger,
+            publish_once,
+        )
+
+        register(out, plan, sha, arm, approval, allocation)
+        if (ledger(out) / "startup_failure.json").exists():
+            raise ValueError("allocated attempt already failed at startup")
+    try:
+        model_load(root, plan, sha, arm, allocation)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        if mesh:
+            publish_once(
+                ledger(out) / "startup_failure.json",
+                dict(stage="model_load", reason=str(exc)),
+            )
+        raise
     for predecessor in plan["arm_order"][: plan["arm_order"].index(arm)]:
         previous = output_dir(root, plan, predecessor)
         if not (previous / "terminal.json").is_file():
@@ -662,15 +691,38 @@ def inspect(root, plan, sha, blind=None):
         if plan["kind"] == "source" and plan["spec"].get("use_mode") == "477_mesh.v1":
             from scenesmith.scene_expert.group_capture import has_planner_wire
 
-            allocated = (out / "allocation.json").exists()
+            from scenesmith.scene_expert.group_accounting import (
+                ledger,
+                action_counts,
+                transport_counts,
+                scheduler_identity,
+            )
+
+            binding = ledger(out) / "binding.json"
+            allocated = (out / "allocation.json").is_file() or binding.is_file()
             if allocated:
-                validate_launch(
-                    plan,
-                    sha,
-                    arm,
-                    read_json(out / "approval.json"),
-                    read_json(out / "allocation.json"),
+                record = (
+                    read_json(binding)
+                    if binding.is_file()
+                    else dict(
+                        approval=read_json(out / "approval.json"),
+                        allocation=scheduler_identity(
+                            read_json(out / "allocation.json")
+                        ),
+                    )
                 )
+                validate_launch(
+                    plan, sha, arm, record["approval"], record["allocation"]
+                )
+                for key in ("approval", "allocation"):
+                    actual = out / (key + ".json")
+                    if not actual.exists():
+                        continue
+                    value = read_json(actual)
+                    if key == "allocation":
+                        value = scheduler_identity(value)
+                    if value != record[key]:
+                        raise ValueError("worker and scheduler receipts disagree")
             wire = (
                 allocated
                 and (out / "launch.json").exists()
@@ -679,7 +731,12 @@ def inspect(root, plan, sha, blind=None):
             counts = dict(
                 allocated=int(allocated),
                 first_request=int(wire),
+                startup_failed=int((ledger(out) / "startup_failure.json").is_file()),
+                **transport_counts(out, plan["backbone"]["base_model_alias"]),
                 action_observed=0,
+                action_unknown=0,
+                successful_tool_calls=0,
+                interrupted_windows=0,
                 determinate=0,
                 safe_repaired=0,
             )
@@ -692,13 +749,21 @@ def inspect(root, plan, sha, blind=None):
                     )
                     for path in sorted((out / "windows").glob("*/window.json"))
                 ]
-                counts["action_observed"] = int(any(w["actions"] for w in partial))
+                counts.update(action_counts(out, partial))
             arms[arm] = dict(
-                state="unknown",
-                reason="missing_terminal",
+                state="startup_failed" if counts.get("startup_failed") else "unknown",
+                reason=(
+                    "startup_failure"
+                    if counts.get("startup_failed")
+                    else "missing_terminal"
+                ),
                 counts=counts,
                 windows=partial,
             )
+            if counts and counts["allocated"]:
+                arms[arm]["allocation_identity"] = {
+                    k: record["allocation"][k] for k in ("job_uid", "worker_uid")
+                }
             continue
         terminal = read_json(out / "terminal.json")
         launch = read_json(out / "launch.json")
@@ -735,9 +800,7 @@ def inspect(root, plan, sha, blind=None):
                 read_experience(root, ref, plan["spec"], plan["task"]) for ref in actual
             ]
             if counts:
-                counts["action_observed"] = int(
-                    any(w["actions"] for w in row["windows"])
-                )
+                counts.update(action_counts(out, row["windows"]))
                 counts["determinate"] = int(
                     any(w["status"] != "unknown" for w in row["windows"])
                 )
@@ -821,8 +884,9 @@ def batch(root, path):
         )
         row = inspect(root, p, ref["sha256"], review)
         for arm in row["arms"].values():
-            if "terminal" in arm:
-                uid, worker = (arm["terminal"][k] for k in ("job_uid", "worker_uid"))
+            identity = arm.get("terminal") or arm.get("allocation_identity")
+            if identity:
+                uid, worker = (identity[k] for k in ("job_uid", "worker_uid"))
                 if uid in uids or worker in workers:
                     raise ValueError("reused batch job or worker")
                 uids.add(uid)
@@ -971,6 +1035,32 @@ def batch(root, path):
 
 
 def dispatch(root, args, plan, sha):
+    mesh = (
+        plan.get("kind") == "source"
+        and plan.get("spec", {}).get("use_mode") == "477_mesh.v1"
+    )
+    if (
+        mesh
+        and (args.run or args.inspect)
+        and args.approval is not None
+        and args.allocation_receipt is not None
+    ):
+        from scenesmith.scene_expert.group_accounting import (
+            register,
+            ledger,
+            publish_once,
+        )
+
+        check_assignment(root, plan)
+        arm = args.arm or "collect"
+        register(
+            output_dir(root, plan, arm),
+            plan,
+            sha,
+            arm,
+            read_json(args.approval),
+            read_json(args.allocation_receipt),
+        )
     if args.inspect:
         preflight(root, plan, live=False)
         report = inspect(root, plan, sha, args.blinded_review)
@@ -984,6 +1074,21 @@ def dispatch(root, args, plan, sha):
         try:
             bank = preflight(root, plan)
         except (KeyError, TypeError, ValueError, OSError) as exc:
+            if (
+                mesh
+                and args.run
+                and args.approval is not None
+                and args.allocation_receipt is not None
+            ):
+                destination = output_dir(root, plan, args.arm)
+                if (
+                    not (destination / "launch.json").exists()
+                    and not (ledger(destination) / "startup_failure.json").exists()
+                ):
+                    publish_once(
+                        ledger(destination) / "startup_failure.json",
+                        dict(stage="preflight", reason=str(exc)),
+                    )
             print(json.dumps(dict(report, ready=False, reason=str(exc))))
             return 2
         if args.run:

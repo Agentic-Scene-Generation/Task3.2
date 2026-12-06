@@ -451,6 +451,13 @@ def read_experience(
 
         if status == "positive" and not has_planner_wire(source_root, frozen, launch):
             status = "unknown"
+        if status == "positive" and "executable_start" in frozen:
+            from scenesmith.scene_expert.group_accounting import transport_counts
+
+            if not transport_counts(
+                source_root, frozen["backbone"]["base_model_alias"]
+            )["valid_planner_outputs"]:
+                status = "unknown"
     key = digest(
         [
             task,

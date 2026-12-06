@@ -420,6 +420,9 @@ def package_results(
         (collection_root or project_root / "outputs/slow_memory" / run_id).absolute(),
         (log_root or project_root / "tmp/acp_logs" / run_id).absolute(),
     ]
+    allocation_ledger = roots[0].with_name(roots[0].name + ".allocation")
+    if plan and allocation_ledger.is_dir():
+        roots.append(allocation_ledger)
     if (roots[0] / "campaign.json").is_file():
         roots.extend(
             sorted((project_root / "tmp/acp_logs").glob(f"{run_id}_attempt_*"))
