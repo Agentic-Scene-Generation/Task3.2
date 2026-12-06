@@ -418,7 +418,7 @@ def read_experience(
 
         before["safeguards"], after["safeguards"] = guard.unknown(), guard.unknown()
         if spec.get("use_mode") == guard.MODE:
-            pre = verify_prestate_review(project, frozen)
+            pre = verify_prestate_review(project, frozen, archived=True)
             initial = json.loads((source_root / "initial_state.json").read_bytes())
             if digest(initial) != effective_identity(frozen):
                 raise ValueError("initial state differs from the signed restored scene")

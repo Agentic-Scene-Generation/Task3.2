@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 from scenesmith.scene_expert.group_blind_controls import screened_controls
@@ -23,6 +22,101 @@ THRESHOLDS = {
 }
 
 
+def eligible_reader(root: Path, ref: dict, reviewer: str) -> dict:
+    """Verify the custodian-frozen roster bound before candidate disclosure."""
+    if not ref:
+        raise ValueError("missing frozen independent reader roster")
+    roster = bound_json(root, ref, "independent reader roster")
+    names = roster.get("independent_readers")
+    custodian = roster.get("custodian")
+    if (
+        roster.get("frozen_before_candidate_disclosure") is not True
+        or not isinstance(custodian, str)
+        or not custodian.strip()
+        or not isinstance(names, list)
+        or not names
+        or not all(isinstance(n, str) and n.strip() == n and n for n in names)
+        or len(names) != len(set(names))
+        or custodian in names
+        or reviewer not in names
+    ):
+        raise ValueError("ineligible independent reader or invalid custodian roster")
+    return roster
+
+
+def control_measurement(root: Path, contact: dict, rule: dict) -> dict:
+    """Replay both native meshes under their recorded poses and inclusive tolerances."""
+    import numpy as np
+    from scenesmith.scene_expert.group_guard_mesh import (
+        support_contacts,
+        upper_faces,
+        world_triangles,
+    )
+    from scenesmith.scene_expert.group_source import _asset_manifest
+    from scenesmith.scene_expert.slow_memory.paired import digest
+
+    state = bound_json(root, contact["state"], "control geometry")
+    room = (root / contact["state"]["path"]).parents[3]
+    faces, paths = [], set()
+    if contact["object_id"] == contact["support_id"]:
+        raise ValueError("identical control object and support")
+    for role in ("object", "support"):
+        obj = state["objects"][contact[role + "_id"]]
+        mesh = bound_file(root, contact[role + "_mesh"], "control mesh")
+        if mesh != (room / obj["geometry_path"]).resolve():
+            raise ValueError("mesh does not belong to the signed control object")
+        paths.add(mesh)
+        faces.append(world_triangles(mesh, obj))
+    assets = _asset_manifest(root, paths)
+    if assets != contact["assets"]:
+        raise ValueError("control mesh dependencies changed")
+    samples = support_contacts(faces[0], upper_faces(faces[1]))
+    for point in samples:
+        point["on_support"] = point["gap_m"] is not None
+    gaps = [p["gap_m"] for p in samples if p["on_support"]]
+    xy = np.asarray([p["xyz"][:2] for p in samples])
+    if not gaps:
+        label = "no_support"
+    elif (
+        len(gaps) != len(samples)
+        or len(xy) < 3
+        or np.linalg.matrix_rank(xy - xy[0]) < 2
+    ):
+        label = "unknown"
+    else:
+        high = max(gaps) > rule["gap_tol_m"]
+        low = min(gaps) < -rule["penetration_tol_m"]
+        label = (
+            "mixed"
+            if high and low
+            else "floating" if high else "penetrating" if low else "contact"
+        )
+    inputs = {
+        k: contact[k]
+        for k in (
+            "state",
+            "object_id",
+            "support_id",
+            "object_mesh",
+            "support_mesh",
+            "assets",
+        )
+    }
+    inputs.update(
+        algorithm="native_lowest_vertices_world_z.v1",
+        gap_tol_m=rule["gap_tol_m"],
+        penetration_tol_m=rule["penetration_tol_m"],
+    )
+    return dict(
+        inputs_sha256=digest(inputs),
+        inputs=inputs,
+        samples=samples,
+        min_gap_m=min(gaps, default=None),
+        max_gap_m=max(gaps, default=None),
+        outcome=label,
+    )
+
+
 def require_coverage(root: Path, plan: dict) -> None:
     """Reject uncovered fields; keep the reader packet separate from its private key."""
     from scenesmith.scene_expert.group_guard import load_rubric
@@ -41,9 +135,15 @@ def require_coverage(root: Path, plan: dict) -> None:
     key = read_json(key_path)
     selection = bound_file(root, key["selection"], "signed control selection")
     selected = read_json(selection)
-    if selected["custodian"] == calibration["reviewer"]:
+    roster_ref = plan.get("reader_roster")
+    roster = eligible_reader(root, roster_ref, calibration["reviewer"])
+    if (
+        roster["custodian"] != selected["custodian"]
+        or calibration.get("reader_roster") != roster_ref
+        or selected.get("reader_roster") != roster_ref
+    ):
         raise ValueError(
-            "calibration requires independent roles for custodian and reader"
+            "calibration and selection require the same frozen custodian roster"
         )
     originals = {
         task["task_id"]: (task, item)
@@ -52,8 +152,8 @@ def require_coverage(root: Path, plan: dict) -> None:
     assigned = bound_json(root, plan["cohort"], "assigned cohort")
     for task, _ in originals.values():
         if task["family"] == plan["task"]["family"] or any(
-            t["task_id"] == task["task_id"]
-            and (t["split"] != "train" or t["family"] != task["family"])
+            (t["task_id"] == task["task_id"] and t != task)
+            or (t["family"] == task["family"] and t["split"] != "train")
             for t in assigned["tasks"]
         ):
             raise ValueError(
@@ -71,6 +171,11 @@ def require_coverage(root: Path, plan: dict) -> None:
         or sorted(r["task"]["task_id"] for r in subjects.values()) != sorted(originals)
     ):
         raise ValueError("calibration packet inventory differs")
+    supplement = (
+        bound_json(root, selected["supplement"], "calibration-only scope")
+        if "supplement" in selected
+        else {}
+    )
     covered = set()
     for alias, rating in ratings.items():
         private = subjects[alias]
@@ -78,6 +183,11 @@ def require_coverage(root: Path, plan: dict) -> None:
         if (
             private["task"] != task
             or private["source"] != item
+            or rating.get("source") != item["state"]
+            or any(
+                rating.get(k, task[k]) != task[k]
+                for k in ("task_id", "family", "split", "namespace")
+            )
             or set(rating["fields"]) != set(THRESHOLDS)
         ):
             raise ValueError("changed control or missing field applicability")
@@ -110,6 +220,11 @@ def require_coverage(root: Path, plan: dict) -> None:
                 raise ValueError("invalid field applicability or cited view")
             if status != "applicable":
                 continue
+            if (
+                task["task_id"] == supplement.get("task", {}).get("task_id")
+                and field not in supplement["fields"]
+            ):
+                raise ValueError("field outside the calibration-only grant")
             basis = bound_json(
                 root, verdict["threshold_source"], "field threshold provenance"
             )
@@ -127,53 +242,26 @@ def require_coverage(root: Path, plan: dict) -> None:
                 contact = bound_json(
                     root, verdict["mesh_contact"], "comparable control contact"
                 )
-                state = bound_json(root, item["state"], "control geometry")
-                obj, support = contact["object_id"], contact["support_id"]
+                if contact["state"] != item["state"] or not contact.get(
+                    "comparability_rationale"
+                ):
+                    raise ValueError("contact must describe the selected control state")
+                measured = control_measurement(root, contact, rule)
+                signed = bound_json(
+                    root, contact["measurement"], "signed world-space contact"
+                )
                 if (
-                    contact["state"] != item["state"]
-                    or obj == support
-                    or any(i not in state["objects"] for i in (obj, support))
-                    or not contact.get("comparability_rationale")
+                    signed != measured
+                    or contact.get("outcome") != measured["outcome"]
+                    or "contact_points" in contact
+                    and contact["contact_points"]
+                    != [p["xyz"] for p in measured["samples"]]
                 ):
                     raise ValueError(
-                        "missing comparable support in the bound control state"
+                        "signed contact differs from native control measurement"
                     )
-                from scenesmith.scene_expert.group_source import _asset_manifest
-
-                room = (root / item["state"]["path"]).parents[3]
-                meshes = set()
-                for key, ref in (
-                    (obj, contact["object_mesh"]),
-                    (support, contact["support_mesh"]),
-                ):
-                    mesh = bound_file(root, ref, "control contact mesh")
-                    if (
-                        mesh
-                        != (room / state["objects"][key]["geometry_path"]).resolve()
-                    ):
-                        raise ValueError(
-                            "mesh does not belong to the signed control object"
-                        )
-                    meshes.add(mesh)
-                    if (
-                        mesh.suffix.lower()
-                        not in {".obj", ".ply", ".stl", ".glb", ".gltf", ".dae"}
-                        or not mesh.stat().st_size
-                    ):
-                        raise ValueError("missing original control mesh")
-                if contact["assets"] != _asset_manifest(root, meshes):
-                    raise ValueError("control mesh dependencies changed")
-                points = contact["contact_points"]
-                if len(points) < 3 or any(
-                    len(p) != 3 or not all(math.isfinite(x) for x in p) for p in points
-                ):
-                    raise ValueError("missing measured local contact samples")
-                from numpy.linalg import matrix_rank
-                import numpy as np
-
-                xy = np.asarray(points)[:, :2]
-                if matrix_rank(xy - xy[0]) < 2:
-                    raise ValueError("control contact samples span no area")
+                if measured["outcome"] != "contact":
+                    continue
             covered.add(field)
     missing = sorted(THRESHOLDS.keys() - covered)
     if missing:

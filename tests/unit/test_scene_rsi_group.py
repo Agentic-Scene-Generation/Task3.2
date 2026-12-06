@@ -1052,6 +1052,12 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
         disk_diameter_m=0.4,
         approach_slack_m=0.16,
     )
+    roster = dict(
+        custodian="fixture custodian",
+        independent_readers=[rule["reviewer"]],
+        frozen_before_candidate_disclosure=True,
+    )
+    p["reader_roster"] = write(project, "inputs/reader_roster.json", roster)
     software_control = {"scope": "synthetic guard unit test only"}
     control_ref = write(project, "inputs/calibration_control.json", software_control)
     calibration = dict(
@@ -1092,7 +1098,7 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
             },
         )
 
-    pre = review("before")
+    pre = dict(review("before"), reader_roster=p["reader_roster"])
     pre.update(
         schema_version="sceneexpert.group_prestate_review.v2",
         task=p["task"],
@@ -1145,7 +1151,8 @@ def _exercise_mesh_bank(tmp_path, plan, start, reconstruction, old_record, objec
             ),
         )
         export["spec"]["mesh_rubric"] = bind("rubric.json", relocated_rule)
-        signed = copy.deepcopy(pre)
+        export["reader_roster"] = bind("reader_roster.json", roster)
+        signed = dict(copy.deepcopy(pre), reader_roster=export["reader_roster"])
         signed.update(
             rubric=export["spec"]["mesh_rubric"], spec_sha256=digest(export["spec"])
         )

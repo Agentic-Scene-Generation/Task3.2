@@ -334,68 +334,31 @@ def test_header_without_complete_body_and_service_duration(tmp_path):
             accounting.service_time(dict(receipt, **invalid), allocation)
 
 
-def test_control_packet_separates_readers_and_custodian(tmp_path):
-    from PIL import Image
-    from scenesmith.scene_expert.group_blind_controls import prepare_controls
-    from scenesmith.scene_expert.group_capture import reference
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("touch", None),
+        ("positive_pose", None),
+        ("separated", "signed contact"),
+        ("points_outside", "signed contact"),
+        ("off_support", "unknown.*altar"),
+        ("penetrating", "unknown.*altar"),
+        ("different_rating_source", "changed control"),
+        ("unclear", "unknown.*altar"),
+        ("wrong_view", "cited view"),
+        ("wrong_threshold", "threshold source"),
+        ("no_packet", "three-view"),
+        ("signed_supplement", None),
+        ("unsigned_supplement", "outside independent"),
+    ],
+)
+def test_control_packet_separates_readers_and_custodian(tmp_path, case, expected):
+    from scenesmith.scene_expert.group_calibration import require_coverage
+    from tests.unit.scene_rsi_calibration_fixture import build
 
-    plan, _ = ready_source(tmp_path, "407")
-    frame = (
-        tmp_path
-        / "outputs/control/hydra/scene_407/room_fixture/scene_renders/furniture/renders_000"
-    )
-    state = write(
-        tmp_path,
-        frame / "scene_state.json",
-        dict(
-            text_description=plan["task"]["prompt"],
-            objects={
-                "object": {"geometry_path": "a.obj"},
-                "support": {"geometry_path": "b.obj"},
-            },
-        ),
-    )
-    views = {}
-    for role, name in (
-        ("top", "0_top.png"),
-        ("side_1", "0_side.png"),
-        ("side_2", "1_side.png"),
-    ):
-        Image.new("RGB", (2, 2)).save(frame / name)
-        views[role] = reference(tmp_path, frame / name)
-    control = dict(
-        task_id="407",
-        pre_intervention=True,
-        visually_anonymous=True,
-        state=state,
-        views=views,
-    )
-    selection = tmp_path / "inputs/controls.json"
-
-    def select(**changes):
-        write_json(
-            selection,
-            dict(
-                cohort=plan["cohort"],
-                custodian="fixture",
-                controls=[dict(control, **changes)],
-            ),
-        )
-
-    select()
-    out = tmp_path / "tmp/blind"
-    prepare_controls(tmp_path, selection, out)
-    assert {p.name for p in (out / "reader").iterdir()} == {
-        f"control_01_{role}.png" for role in views
-    }
-    assert read_json(out / "custodian_only.json")["controls"][0]["source"] == control
-    from scenesmith.scene_expert.group_calibration import THRESHOLDS, require_coverage
-    from scenesmith.scene_expert.group_source import _asset_manifest
-
-    room = (tmp_path / state["path"]).parents[3]
-    mesh_paths = {room / "a.obj", room / "b.obj"}
-    for mesh in mesh_paths:
-        mesh.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    plan, _ = ready_source(tmp_path, "477")
+    control_id = "390" if case.endswith("supplement") else "407"
+    room = tmp_path / f"outputs/control/hydra/scene_{control_id}/room_fixture"
     rule = dict(
         schema_version="477_mesh.v1",
         reviewer="independent fixture reader",
@@ -417,82 +380,74 @@ def test_control_packet_separates_readers_and_custodian(tmp_path):
         disk_diameter_m=0.4,
         approach_slack_m=0.1,
     )
-    cited = {"top": views["top"]["sha256"]}
-    ratings = {}
-    for field, keys in THRESHOLDS.items():
-        basis = write(
-            tmp_path,
-            f"inputs/{field}.json",
-            dict(
-                field=field,
-                anonymous_id="control_01",
-                views=cited,
-                rationale="synthetic basis",
-                thresholds={k: rule[k] for k in keys},
-            ),
-        )
-        ratings[field] = dict(
-            status="applicable",
-            reason="synthetic reader judgment",
-            views=cited,
-            threshold_source=basis,
-        )
-    ratings["altar"]["mesh_contact"] = write(
-        tmp_path,
-        "inputs/contact.json",
-        dict(
-            state=state,
-            object_id="object",
-            support_id="support",
-            comparability_rationale="synthetic test",
-            object_mesh=reference(tmp_path, room / "a.obj"),
-            support_mesh=reference(tmp_path, room / "b.obj"),
-            assets=_asset_manifest(tmp_path, mesh_paths),
-            contact_points=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
-        ),
-    )
-    entry = dict(anonymous_id="control_01", split="train", source=state, fields=ratings)
-    record = dict(
-        reviewer=rule["reviewer"],
-        outcomes_unseen=True,
-        disagreement_rule="unresolved remains unknown",
-        controls=[entry],
-        packet=reference(tmp_path, out / "views.json"),
-        custodian_key=reference(tmp_path, out / "custodian_only.json"),
-    )
-    target = dict(plan, task=dict(plan["task"], family="separate_477_fixture"))
 
-    def check(data):
-        rule["calibration"] = write(tmp_path, "inputs/ratings.json", data)
-        target["spec"] = dict(
-            use_mode="477_mesh.v1",
-            mesh_rubric=write(tmp_path, "inputs/rubric.json", rule),
+    def verify():
+        scratch = tmp_path / "tmp/probe"
+        roster, rubric, measurement = build(
+            tmp_path, scratch, room, rule, case, control_id
         )
-        require_coverage(tmp_path, target)
+        assert len(measurement["samples"]) == 3
+        if case in {"touch", "positive_pose"}:
+            assert (
+                measurement["min_gap_m"]
+                == measurement["max_gap_m"]
+                == (0 if case == "touch" else 0.005)
+            )
+        public = read_json(scratch / "packet/views.json")["controls"]["control_01"]
+        assert {p.name for p in (scratch / "packet/reader").iterdir()} == {
+            v["file"] for v in public.values()
+        }
+        form = read_json(scratch / "packet/reader_form.json")["controls"][0]
+        assert form["view_sha256"] == {k: v["sha256"] for k, v in public.items()}
+        plan.update(
+            reader_roster=roster, spec=dict(use_mode="477_mesh.v1", mesh_rubric=rubric)
+        )
+        require_coverage(tmp_path, plan)
+        assert all(
+            t["task_id"] != control_id
+            for t in read_json(tmp_path / plan["cohort"]["path"])["tasks"]
+        )
+        if case == "touch":
+            _check_private_annex(tmp_path, scratch, plan)
 
-    with pytest.raises(ValueError, match="three-view"):
-        check({k: v for k, v in record.items() if k not in {"packet", "custodian_key"}})
-    check(record)
-    ratings["altar"]["status"] = "unclear"
-    with pytest.raises(ValueError, match="unknown.*altar"):
-        check(record)
-    ratings["altar"]["status"] = "applicable"
-    ratings["walkway"]["views"] = {"top": "0" * 64}
-    with pytest.raises(ValueError, match="cited view"):
-        check(record)
-    ratings["walkway"]["views"] = cited
-    ratings["use_region"]["threshold_source"] = ratings["walkway"]["threshold_source"]
-    with pytest.raises(ValueError, match="threshold source"):
-        check(record)
-    for changes in (
-        dict(task_id="433"),
-        dict(task_id="401"),
-        dict(pre_intervention=False),
-        dict(views=dict(views, top=views["side_1"])),
-    ):
-        select(**changes)
-        with pytest.raises(ValueError):
-            prepare_controls(tmp_path, selection, tmp_path / "tmp/invalid")
+    if expected:
+        with pytest.raises(ValueError, match=expected):
+            verify()
+    else:
+        verify()
+
+
+def _check_private_annex(root, scratch, plan):
+    import tarfile
+    from scenesmith.scene_expert.group_calibration_annex import make
+    from scenesmith.scene_expert.group_capture import reference
+
+    path = scratch / "plan.json"
+    write_json(path, plan)
+    ref = reference(root, path)
+    for mode in ("signed", "incomplete"):
+        manifest = scratch / "PI_package_manifest.json"
+        write_json(manifest, dict(state=mode, files={ref["path"]: ref}))
+        parent = scratch / (mode + ".tar.gz")
+        with tarfile.open(parent, "w:gz") as archive:
+            archive.add(path, arcname=ref["path"])
+            archive.add(manifest, arcname=manifest.name)
+        output = scratch / (mode + "_private.tar.gz")
+        make(root, path, parent, output, mode == "incomplete")
+        with tarfile.open(output) as archive:
+            m = json.load(archive.extractfile("PI_private_calibration_manifest.json"))
+            assert (
+                m["parent"]["sha256"] == reference(root, parent)["sha256"]
+                and not m["omitted"]
+            )
+            assert {
+                reference(root, scratch / name)["path"]
+                for name in ("readers.json", "measurement.json")
+            } <= set(m["files"])
+        wrong = scratch / "wrong.json"
+        write_json(wrong, dict(plan, other=True))
+        with pytest.raises(ValueError, match="frozen plan"):
+            make(root, wrong, parent, scratch / "bad.tar.gz", mode == "incomplete")
 
 
 @pytest.mark.parametrize(

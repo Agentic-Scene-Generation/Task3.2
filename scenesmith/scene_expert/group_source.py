@@ -360,11 +360,17 @@ def effective_identity(plan):
     return plan["start"]["restored_sha256"]
 
 
-def verify_prestate_review(root, plan):
+def verify_prestate_review(root, plan, *, archived=False):
     """Bind the independent TRAIN-only use and protection review to this failure."""
     from scenesmith.scene_expert.replay_provenance import bound_json
 
     review = bound_json(root, plan["prestate_review"], "independent prestate review")
+    if not archived or "reader_roster" in plan:
+        from scenesmith.scene_expert.group_calibration import eligible_reader
+
+        eligible_reader(root, plan.get("reader_roster"), review.get("reviewer"))
+        if review.get("reader_roster") != plan["reader_roster"]:
+            raise ValueError("prestate review names another reader roster")
     start = plan["start"]
     if (
         review.get("schema_version") != "sceneexpert.group_prestate_review.v2"

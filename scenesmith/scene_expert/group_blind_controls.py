@@ -11,7 +11,12 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from scenesmith.scene_expert.group_capture import reference
-from scenesmith.scene_expert.group_census import SOURCE, census
+from scenesmith.scene_expert.group_census import (
+    SOURCE,
+    SOURCE_SHA,
+    official_rows,
+    row_sha256,
+)
 from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json, write_json
 
@@ -20,21 +25,77 @@ def screened_controls(root: Path, selection: Path) -> list:
     """Resolve the custodian's frozen, independently screened TRAIN originals."""
     selected = read_json(selection)
     roster = bound_json(root, selected["cohort"], "frozen TRAIN roster")
-    official = {row["task_id"]: row for row in census(root / SOURCE)["candidates"]}
+    official = {row["ID"]: row for row in official_rows(root / SOURCE)}
+    supplement = {}
+    if "supplement" in selected:
+        supplement = bound_json(
+            root, selected["supplement"], "PI-approved calibration supplement"
+        )
+        task = supplement["task"]
+        grant = supplement["fields"]
+        approval = bound_json(root, supplement["approval"], "PI calibration decision")
+        from scenesmith.scene_expert.slow_memory.paired import digest
+
+        if (
+            approval.get("decision") != "approve_calibration_only"
+            or not approval.get("pi")
+            or approval.get("supplement_sha256")
+            != digest({k: v for k, v in supplement.items() if k != "approval"})
+            or supplement.get("frozen_before_inspection") is not True
+            or supplement.get("source_sha256") != SOURCE_SHA
+            or task.get("task_id") not in {"390", "431"}
+            or task.get("split") != "train"
+            or not task.get("family")
+            or task.get("exposure") != "train"
+            or not grant
+            or set(grant) - {"altar", "use_region", "walkway"}
+            or not all(
+                supplement.get(k)
+                for k in ("family_definition", "frame_order", "exclusions")
+            )
+        ):
+            raise ValueError("invalid signed calibration-only supplement")
+        exposure = bound_json(
+            root, supplement["exposure_audit"], "calibration TRAIN exposure audit"
+        )
+        if (
+            exposure.get("task_id") != task["task_id"]
+            or exposure.get("split") != "train"
+            or not exposure.get("sources")
+        ):
+            raise ValueError("missing historical TRAIN evidence")
+        for ref in exposure["sources"]:
+            history = bound_json(root, ref, "original TRAIN assignment")
+            splits = {
+                row.get("split")
+                for row in history["tasks"]
+                if row.get("prompt", "").strip() == task["prompt"].strip()
+            }
+            if splits != {"train"}:
+                raise ValueError(
+                    "historical source does not exclusively assign this task to TRAIN"
+                )
     controls = selected["controls"]
     if not selected.get("custodian") or not controls:
         raise ValueError("missing calibration custodian or originals")
     rows = []
     for item in controls:
         task_id = item["task_id"]
-        if task_id not in {"391", "407", "475", "492"}:
+        if task_id == supplement.get("task", {}).get("task_id"):
+            task = supplement["task"]
+            if item["state"]["path"] not in supplement["frame_order"]:
+                raise ValueError("unregistered supplemental frame")
+            if any(t["task_id"] == task_id and t != task for t in roster["tasks"]):
+                raise ValueError("supplement contradicts the frozen cohort")
+        elif task_id in {"391", "407", "475", "492"}:
+            (task,) = [t for t in roster["tasks"] if t["task_id"] == task_id]
+        else:
             raise ValueError("control outside independent frozen TRAIN families")
-        (task,) = [t for t in roster["tasks"] if t["task_id"] == task_id]
         if (
             task["namespace"] != "sceneeval500"
             or task["split"] != "train"
-            or task["raw_row_sha256"] != official[task_id]["raw_row_sha256"]
-            or task["prompt"] != official[task_id]["description"]
+            or task["raw_row_sha256"] != row_sha256(official[task_id])
+            or task["prompt"] != official[task_id]["Description"]
             or item.get("pre_intervention") is not True
             or item.get("visually_anonymous") is not True
         ):
@@ -111,6 +172,24 @@ def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
             dict(selection=reference(root, selection), controls=private),
         )
         write_json(packet / "views.json", dict(version=1, controls=public))
+        # The reader receives alias and pixel hashes only; the custodian joins sources later.
+        write_json(
+            packet / "reader_form.json",
+            {
+                "controls": [
+                    {
+                        "anonymous_id": alias,
+                        "view_sha256": {
+                            role: ref["sha256"] for role, ref in views.items()
+                        },
+                        "fields": {
+                            name: None for name in ("use_region", "altar", "walkway")
+                        },
+                    }
+                    for alias, views in public.items()
+                ]
+            },
+        )
         if destination.exists():
             raise FileExistsError(destination)
         packet.rename(destination)

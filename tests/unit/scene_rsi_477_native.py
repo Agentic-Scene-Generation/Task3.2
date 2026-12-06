@@ -303,6 +303,32 @@ def exercise_worker(root, project, destination, original_plan, repair_args, mode
     assert row["designer_service_attribution"] and all(
         action["status"] == "matched" for action in row["designer_service_attribution"]
     )
+    if mode == "repair":
+        # Hide exactly the acknowledged designer bodies, leaving planner and journal intact.
+        bodies = set()
+        frame = (destination / ref["path"]).parent
+        for req in frame.glob("request_*.json"):
+            if any(
+                t["function"]["name"] == "move_furniture_tool"
+                for t in read_json(req).get("tools", [])
+            ):
+                bodies.add(req.with_name(req.name.replace("request_", "response_", 1)))
+        assert len(bodies) == 2 and all(path.is_file() for path in bodies)
+        exists = Path.is_file
+        with patch.object(
+            Path, "is_file", lambda path: path not in bodies and exists(path)
+        ):
+            hidden = freeze(
+                destination,
+                destination / batch["path"],
+                destination / "bank_masked.json",
+                outcomes=destination / annex["path"],
+            )
+        for result, matched in [(bank, 1), (hidden, 0)]:
+            count = result["counts"][p["pair_id"]]
+            assert len(result["entries"]) == count["positive_windows"] == 1
+            assert count["service_attributed_positive"] == matched
+            assert count["service_unknown_positive"] == 1 - matched
     expected = {"repair": "positive", "later": "unknown", "damage": "damage"}[mode]
     assert row["status"] == expected and row["before"]["native_angle"] == "fail"
     assert row["after"]["native_angle"] == ("fail" if mode == "damage" else "pass")

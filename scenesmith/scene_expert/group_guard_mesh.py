@@ -63,14 +63,70 @@ def find_routes(start, bounds, obstacles, seats, radius, slack):
     return routes
 
 
+def world_triangles(path: Path, obj: dict):
+    """Transform the bounded native mesh into world-space triangles in metres."""
+    import numpy as np
+    import trimesh
+    from scipy.spatial.transform import Rotation
+
+    mesh = trimesh.load(path, force="mesh", process=False)
+    vertices = mesh.vertices[:, [0, 2, 1]].copy()
+    # Source meshes carry baked scale. Convert glTF Y-up to native Z-up.
+    vertices[:, 1] *= -1
+    if not (
+        np.allclose(vertices.min(0), obj["bbox_min"], rtol=0, atol=1e-4)
+        and np.allclose(vertices.max(0), obj["bbox_max"], rtol=0, atol=1e-4)
+    ):
+        raise ValueError("native mesh and object bounds differ")
+    pose = obj["transform"]
+    world = (
+        Rotation.from_quat(np.roll(pose["rotation_wxyz"], -1)).apply(vertices)
+        + pose["translation"]
+    )
+    if not np.isfinite(world).all() or not len(mesh.faces):
+        raise ValueError("missing finite native mesh faces")
+    return world[mesh.faces]
+
+
+def upper_faces(rug_faces):
+    import numpy as np
+
+    return rug_faces[
+        np.cross(rug_faces[:, 1] - rug_faces[:, 0], rug_faces[:, 2] - rug_faces[:, 0])[
+            :, 2
+        ]
+        > 1e-12
+    ]
+
+
+def support_contacts(object_faces, top):
+    """Signed world-Z gap to the highest upward face under each lowest mesh vertex."""
+    import numpy as np
+
+    # Interpolate the local rug top at each distinct lowest altar mesh vertex.
+    vertices = object_faces.reshape(-1, 3)
+    feet = np.unique(vertices[vertices[:, 2] <= vertices[:, 2].min() + 1e-6], axis=0)
+    a, b, c = top[:, 0], top[:, 1] - top[:, 0], top[:, 2] - top[:, 0]
+    det = b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0]
+    contact = []
+    for v in feet:
+        delta = v[:2] - a[:, :2]
+        u = (delta[:, 0] * c[:, 1] - delta[:, 1] * c[:, 0]) / det
+        w = (b[:, 0] * delta[:, 1] - b[:, 1] * delta[:, 0]) / det
+        inside = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1 + 1e-9)
+        z = (a[:, 2] + u * b[:, 2] + w * c[:, 2])[inside]
+        contact.append(
+            dict(xyz=v.tolist(), gap_m=float(v[2] - z.max()) if z.size else None)
+        )
+    return contact
+
+
 def measure(
     root: Path, plan: dict, raw: dict, rubric: dict, routes: dict | None
 ) -> dict:
     """Compute footprints, local contact samples and continuous route clearances."""
     import numpy as np
     import shapely as sh
-    import trimesh
-    from scipy.spatial.transform import Rotation
     from shapely.geometry import LineString, Point, box
     from shapely.ops import nearest_points
 
@@ -99,34 +155,14 @@ def measure(
             assets.get(k) != sha for k, sha in _asset_manifest(base, {path}).items()
         ):
             raise ValueError("native furniture mesh dependency changed")
-        mesh = trimesh.load(path, force="mesh", process=False)
-        vertices = mesh.vertices[:, [0, 2, 1]].copy()
-        vertices[
-            :, 1
-        ] *= -1  # glTF Y-up to native Z-up; source meshes carry baked scale.
-        if not (
-            np.allclose(vertices.min(0), obj["bbox_min"], rtol=0, atol=1e-4)
-            and np.allclose(vertices.max(0), obj["bbox_max"], rtol=0, atol=1e-4)
-        ):
-            raise ValueError("native mesh and object bounds differ")
-        pose = obj["transform"]
-        world = (
-            Rotation.from_quat(np.roll(pose["rotation_wxyz"], -1)).apply(vertices)
-            + pose["translation"]
-        )
-        faces = world[mesh.faces]
+        faces = world_triangles(path, obj)
         nz = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])[:, 2]
         shapes[key] = sh.union_all(sh.polygons(faces[np.abs(nz) > 1e-12, :, :2]))
         triangles[key] = faces
     seats = rubric["seat_ids"]
     anchor, altar = rubric["rug_id"], rubric["altar_id"]
     rug_faces = triangles[anchor]
-    top = rug_faces[
-        np.cross(rug_faces[:, 1] - rug_faces[:, 0], rug_faces[:, 2] - rug_faces[:, 0])[
-            :, 2
-        ]
-        > 1e-12
-    ]
+    top = upper_faces(rug_faces)
     carpet = sh.union_all(sh.polygons(top[:, :, :2]))
     use = {}
     for key in seats:
@@ -145,21 +181,7 @@ def measure(
             signed_half_widths=float(ratio),
             overlap=float(np.clip(shape.intersection(carpet).area / shape.area, 0, 1)),
         )
-    # Interpolate the local rug top at each distinct lowest altar mesh vertex.
-    vertices = triangles[altar].reshape(-1, 3)
-    feet = np.unique(vertices[vertices[:, 2] <= vertices[:, 2].min() + 1e-6], axis=0)
-    a, b, c = top[:, 0], top[:, 1] - top[:, 0], top[:, 2] - top[:, 0]
-    det = b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0]
-    contact = []
-    for v in feet:
-        delta = v[:2] - a[:, :2]
-        u = (delta[:, 0] * c[:, 1] - delta[:, 1] * c[:, 0]) / det
-        w = (b[:, 0] * delta[:, 1] - b[:, 1] * delta[:, 0]) / det
-        inside = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1 + 1e-9)
-        z = (a[:, 2] + u * b[:, 2] + w * c[:, 2])[inside]
-        contact.append(
-            dict(xyz=v.tolist(), gap_m=float(v[2] - z.max()) if z.size else None)
-        )
+    contact = support_contacts(triangles[altar], top)
     altar_info = dict(
         center_offset_m=shapes[altar].centroid.distance(carpet.centroid),
         overlap=float(

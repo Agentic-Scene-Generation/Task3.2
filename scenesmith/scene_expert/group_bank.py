@@ -14,6 +14,27 @@ from scenesmith.scene_expert.replay_provenance import bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json
 
 
+def _attributed_moves(window: dict) -> bool:
+    """Require a matched service action for every move explaining a changed pose."""
+    moved = set(window["explained_ids"])
+    moves = [
+        a
+        for a in window["actions"]
+        if a["tool"] == "move_furniture_tool" and moved.intersection(a["objects"])
+    ]
+    matched = {
+        a["call_id"]
+        for a in window["designer_service_attribution"]
+        if a["status"] == "matched"
+    }
+    explained = {obj for a in moves for obj in a["objects"]}
+    return (
+        bool(moved)
+        and moved <= explained
+        and all(a["call_id"] in matched for a in moves)
+    )
+
+
 def freeze(
     root: Path, batch_path: Path, destination: Path, *, outcomes: Path | None = None
 ) -> dict:
@@ -64,7 +85,13 @@ def freeze(
             if annex:
                 declared.update(outcome_reviews(root, annex, ref["sha256"]))
             counts[plan["pair_id"]] = dict(
-                arm.get("counts", {}), determinate=0, safe_repaired=0, damage=0
+                arm.get("counts", {}),
+                determinate=0,
+                safe_repaired=0,
+                damage=0,
+                positive_windows=0,
+                service_attributed_positive=0,
+                service_unknown_positive=0,
             )
             if outcomes:
                 service_ref = service_ledgers.get(ref["sha256"])
@@ -108,6 +135,18 @@ def freeze(
                 )
                 if status != "positive":
                     continue
+                attributed = _attributed_moves(window)
+                windows[-1]["positive_service_attribution"] = (
+                    "matched" if attributed else "unknown"
+                )
+                count["positive_windows"] += 1
+                count[
+                    (
+                        "service_attributed_positive"
+                        if attributed
+                        else "service_unknown_positive"
+                    )
+                ] += 1
             if window["key"] in keys:
                 continue
             keys.add(window["key"])

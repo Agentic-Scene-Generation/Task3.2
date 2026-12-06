@@ -15,14 +15,26 @@ SOURCE_SHA = "1cee1fb5ee2e62b60a56de46fa2366f45d101d54668862c0a114f5200b838303"
 EXPOSED = {"370", "406", "424", "442"}
 
 
-def census(source: Path) -> dict:
-    """Keep original role tokens and counts; annotation hit alone assigns no family."""
+def official_rows(source: Path) -> list[dict]:
+    """Read original rows only after verifying the full official annotation."""
     raw = source.read_bytes()
     if hashlib.sha256(raw).hexdigest() != SOURCE_SHA:
         raise ValueError("official annotation SHA-256 differs")
+    return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+
+
+def row_sha256(row: dict) -> str:
+    identity = json.dumps(
+        row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def census(source: Path) -> dict:
+    """Keep original role tokens and counts; annotation hit alone assigns no family."""
     counts = Counter()
     candidates = []
-    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+    rows = official_rows(source)
     for row in rows:
         if int(row["ID"]) <= 100:
             continue
@@ -37,20 +49,19 @@ def census(source: Path) -> dict:
                     dict(original=expression, anchor=fields[4], members=fields[5:])
                 )
         if groups:
-            identity = json.dumps(
-                row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            )
             candidates.append(
                 dict(
                     namespace="sceneeval500",
                     task_id=row["ID"],
-                    raw_row_sha256=hashlib.sha256(identity.encode()).hexdigest(),
+                    raw_row_sha256=row_sha256(row),
                     description=row["Description"],
                     scene_scope=row["SceneScope"],
                     groups=groups,
-                    exposure="development"
-                    if row["ID"] in EXPOSED
-                    else "requires_history_review",
+                    exposure=(
+                        "development"
+                        if row["ID"] in EXPOSED
+                        else "requires_history_review"
+                    ),
                 )
             )
     six = [
