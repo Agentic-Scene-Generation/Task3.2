@@ -520,6 +520,9 @@ def run_worker(plan_path: Path) -> None:
     if plan["task"]["task_id"] == "477":
         if "executable_start" not in plan:
             raise ValueError("477 Worker requires a signed executable state")
+        from scenesmith.scene_expert.group_calibration import require_coverage
+
+        require_coverage(root, plan)
         verify_prestate_review(root, plan)
     work = out / "native"
     scene, cfg, result, receipt = observe_start(root, plan, launch["plan_sha256"], out)

@@ -16,12 +16,8 @@ from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json, write_json
 
 
-def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
-    """Validate custodian-selected source frames and publish a reader-only image directory."""
-    root = root.resolve()
-    destination = destination.resolve()
-    if destination.exists() or not destination.is_relative_to(root / "tmp"):
-        raise ValueError("use a fresh in-project tmp directory")
+def screened_controls(root: Path, selection: Path) -> list:
+    """Resolve the custodian's frozen, independently screened TRAIN originals."""
     selected = read_json(selection)
     roster = bound_json(root, selected["cohort"], "frozen TRAIN roster")
     official = {row["task_id"]: row for row in census(root / SOURCE)["candidates"]}
@@ -82,6 +78,16 @@ def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
         rows.append((task, item, views))
     if len({row[0]["family"] for row in rows}) != len(rows):
         raise ValueError("repeated control family")
+    return rows
+
+
+def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
+    """Validate custodian-selected source frames and publish a reader-only image directory."""
+    root = root.resolve()
+    destination = destination.resolve()
+    if destination.exists() or not destination.is_relative_to(root / "tmp"):
+        raise ValueError("use a fresh in-project tmp directory")
+    rows = screened_controls(root, selection)
     secrets.SystemRandom().shuffle(rows)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as scratch:
@@ -89,15 +95,22 @@ def prepare_controls(root: Path, selection: Path, destination: Path) -> None:
         reader = packet / "reader"
         reader.mkdir(parents=True)
         private = []
+        public = {}
         for number, (task, item, views) in enumerate(rows, 1):
             alias = f"control_{number:02}"
+            public[alias] = {}
             for role, image in views.items():
-                shutil.copyfile(image, reader / f"{alias}_{role}.png")
+                name = f"{alias}_{role}.png"
+                shutil.copyfile(image, reader / name)
+                public[alias][role] = dict(
+                    file=name, sha256=item["views"][role]["sha256"]
+                )
             private.append(dict(anonymous_id=alias, task=task, source=item))
         write_json(
             packet / "custodian_only.json",
             dict(selection=reference(root, selection), controls=private),
         )
+        write_json(packet / "views.json", dict(version=1, controls=public))
         if destination.exists():
             raise FileExistsError(destination)
         packet.rename(destination)

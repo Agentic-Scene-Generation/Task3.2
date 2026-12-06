@@ -212,6 +212,10 @@ def exercise_worker(root, project, destination, original_plan, repair_args, mode
                 ),
             )
         )
+        # This archived geometric replay uses a scripted reader as well as a scripted model.
+        stack.enter_context(
+            patch("scenesmith.scene_expert.group_calibration.require_coverage")
+        )
         stack.enter_context(patch.object(source, "restore", restore_original))
         for service in ("geometry", "hssd", "objaverse", "articulated", "materials"):
             for action in ("start", "stop"):
@@ -296,6 +300,9 @@ def exercise_worker(root, project, destination, original_plan, repair_args, mode
         outcomes=destination / annex["path"],
     )
     (row,) = bank["windows"]
+    assert row["designer_service_attribution"] and all(
+        action["status"] == "matched" for action in row["designer_service_attribution"]
+    )
     expected = {"repair": "positive", "later": "unknown", "damage": "damage"}[mode]
     assert row["status"] == expected and row["before"]["native_angle"] == "fail"
     assert row["after"]["native_angle"] == ("fail" if mode == "damage" else "pass")

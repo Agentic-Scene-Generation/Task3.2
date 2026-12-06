@@ -347,7 +347,13 @@ def test_control_packet_separates_readers_and_custodian(tmp_path):
     state = write(
         tmp_path,
         frame / "scene_state.json",
-        dict(text_description=plan["task"]["prompt"]),
+        dict(
+            text_description=plan["task"]["prompt"],
+            objects={
+                "object": {"geometry_path": "a.obj"},
+                "support": {"geometry_path": "b.obj"},
+            },
+        ),
     )
     views = {}
     for role, name in (
@@ -383,6 +389,101 @@ def test_control_packet_separates_readers_and_custodian(tmp_path):
         f"control_01_{role}.png" for role in views
     }
     assert read_json(out / "custodian_only.json")["controls"][0]["source"] == control
+    from scenesmith.scene_expert.group_calibration import THRESHOLDS, require_coverage
+    from scenesmith.scene_expert.group_source import _asset_manifest
+
+    room = (tmp_path / state["path"]).parents[3]
+    mesh_paths = {room / "a.obj", room / "b.obj"}
+    for mesh in mesh_paths:
+        mesh.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    rule = dict(
+        schema_version="477_mesh.v1",
+        reviewer="independent fixture reader",
+        split="train",
+        seat_ids=list("abcd"),
+        altar_id="altar",
+        rug_id="rug",
+        door_id="door",
+        support="local_mesh_contact",
+        walk_model="west_door_disk_rug_walkable",
+        edge_range=[0, 1],
+        overlap_range=[0, 1],
+        altar_center_tol_m=0.1,
+        altar_min_overlap=0.9,
+        position_tol_m=0.01,
+        rotation_tol_deg=1,
+        gap_tol_m=0.01,
+        penetration_tol_m=0.01,
+        disk_diameter_m=0.4,
+        approach_slack_m=0.1,
+    )
+    cited = {"top": views["top"]["sha256"]}
+    ratings = {}
+    for field, keys in THRESHOLDS.items():
+        basis = write(
+            tmp_path,
+            f"inputs/{field}.json",
+            dict(
+                field=field,
+                anonymous_id="control_01",
+                views=cited,
+                rationale="synthetic basis",
+                thresholds={k: rule[k] for k in keys},
+            ),
+        )
+        ratings[field] = dict(
+            status="applicable",
+            reason="synthetic reader judgment",
+            views=cited,
+            threshold_source=basis,
+        )
+    ratings["altar"]["mesh_contact"] = write(
+        tmp_path,
+        "inputs/contact.json",
+        dict(
+            state=state,
+            object_id="object",
+            support_id="support",
+            comparability_rationale="synthetic test",
+            object_mesh=reference(tmp_path, room / "a.obj"),
+            support_mesh=reference(tmp_path, room / "b.obj"),
+            assets=_asset_manifest(tmp_path, mesh_paths),
+            contact_points=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+        ),
+    )
+    entry = dict(anonymous_id="control_01", split="train", source=state, fields=ratings)
+    record = dict(
+        reviewer=rule["reviewer"],
+        outcomes_unseen=True,
+        disagreement_rule="unresolved remains unknown",
+        controls=[entry],
+        packet=reference(tmp_path, out / "views.json"),
+        custodian_key=reference(tmp_path, out / "custodian_only.json"),
+    )
+    target = dict(plan, task=dict(plan["task"], family="separate_477_fixture"))
+
+    def check(data):
+        rule["calibration"] = write(tmp_path, "inputs/ratings.json", data)
+        target["spec"] = dict(
+            use_mode="477_mesh.v1",
+            mesh_rubric=write(tmp_path, "inputs/rubric.json", rule),
+        )
+        require_coverage(tmp_path, target)
+
+    with pytest.raises(ValueError, match="three-view"):
+        check({k: v for k, v in record.items() if k not in {"packet", "custodian_key"}})
+    check(record)
+    ratings["altar"]["status"] = "unclear"
+    with pytest.raises(ValueError, match="unknown.*altar"):
+        check(record)
+    ratings["altar"]["status"] = "applicable"
+    ratings["walkway"]["views"] = {"top": "0" * 64}
+    with pytest.raises(ValueError, match="cited view"):
+        check(record)
+    ratings["walkway"]["views"] = cited
+    ratings["use_region"]["threshold_source"] = ratings["walkway"]["threshold_source"]
+    with pytest.raises(ValueError, match="threshold source"):
+        check(record)
     for changes in (
         dict(task_id="433"),
         dict(task_id="401"),
@@ -392,3 +493,19 @@ def test_control_packet_separates_readers_and_custodian(tmp_path):
         select(**changes)
         with pytest.raises(ValueError):
             prepare_controls(tmp_path, selection, tmp_path / "tmp/invalid")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["normal", "missing_source", "failed_load", "scheduled_only", "copied_dry"],
+)
+def test_formal_477_delivery(tmp_path, monkeypatch, capsys, scenario):
+    from tests.unit.scene_rsi_477_delivery_cases import check_worker
+
+    check_worker(tmp_path, scenario, monkeypatch, capsys)
+
+
+def test_designer_service_attribution(tmp_path):
+    from tests.unit.scene_rsi_477_delivery_cases import check_attribution
+
+    check_attribution(tmp_path)

@@ -203,6 +203,88 @@ def valid_completion(body, model):
         return False
 
 
+def designer_attribution(window, requests, actions, model):
+    """Join the designer HTTP response, SDK action and completed tool journal within one window."""
+    from hashlib import sha256
+    from scenesmith.scene_expert.memory.evidence import evidence_hash
+
+    by_call = {}
+    for index, request in enumerate(requests):
+        path = window / f"response_{index:04}.json"
+        header = window / f"http_{index:04}.json"
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        try:
+            record = json.loads(raw)
+            status = record["status_code"]
+            ack = read_json(header) if header.is_file() else record
+            if (
+                request["model"] != model
+                or ack["request_sha256"] != digest(request)
+                or record["request_sha256"] != digest(request)
+                or ack["status_code"] != status
+                or not 200 <= status < 300
+                or not valid_completion(record["body"], model)
+            ):
+                continue
+            calls = json.loads(record["body"])["choices"][0]["message"].get(
+                "tool_calls", []
+            )
+            for call in calls:
+                fn = call["function"]
+                by_call.setdefault(call["id"], []).append(
+                    dict(
+                        tool=fn["name"],
+                        arguments=evidence_hash(fn["arguments"]),
+                        response_sha256=sha256(raw).hexdigest(),
+                        response=path.name,
+                        request_sha256=record["request_sha256"],
+                    )
+                )
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    result = []
+    for action in actions:
+        call = action["call_id"]
+        row = dict(
+            call_id=call,
+            tool=action["tool"],
+            arguments_sha256=action["arguments"],
+            status="unknown",
+        )
+        result.append(row)
+        matches = by_call.get(call, [])
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        original = window / "tool_calls" / digest(call)
+        try:
+            req = read_json(original / "request.json")
+            res = read_json(original / "result.json")
+            if (
+                match["tool"] == req["tool"] == action["tool"]
+                and req["call_id"] == res["call_id"] == call
+                and match["arguments"]
+                == evidence_hash(req["arguments"])
+                == action["arguments"]
+                and res["request_sha256"] == digest(req)
+                and evidence_hash(res["output"]) == action["result"]
+            ):
+                row.update(
+                    status="matched",
+                    response_sha256=match["response_sha256"],
+                    response=match["response"],
+                    request_sha256=match["request_sha256"],
+                    tool_result_sha256=sha256(
+                        (original / "result.json").read_bytes()
+                    ).hexdigest(),
+                )
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
 def transport_counts(out, model):
     """No response is an unknown server receipt. Count only status/body pairs bound to a request."""
     attempts = responses = success = planner_success = 0

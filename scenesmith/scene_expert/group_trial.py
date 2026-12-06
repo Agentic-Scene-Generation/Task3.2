@@ -99,6 +99,13 @@ EXECUTION_CODE = {
 }
 
 
+COLLECTION_CODE = {
+    "scenesmith/scene_expert/group_worker.py",
+    "scenesmith/scene_expert/group_calibration.py",
+    "scenesmith/scene_expert/group_blind_controls.py",
+}
+
+
 def output_dir(root, plan, arm):
     return (
         root
@@ -260,10 +267,21 @@ def preflight(root, plan, *, live=True):
                     )
                     from scenesmith.scene_expert.group_guard import MODE
 
+                    from scenesmith.scene_expert.group_calibration import (
+                        require_coverage,
+                    )
+
                     if "executable_start" not in plan:
                         raise ValueError("477 requires the signed executable state")
                     if plan["spec"].get("use_mode") != MODE:
                         raise ValueError("477 requires the frozen mesh rubric")
+                    require_coverage(root, plan)
+                    if not COLLECTION_CODE.issubset(
+                        r["path"] for r in plan["source_files"]
+                    ):
+                        raise ValueError(
+                            "477 collection entry points require frozen fingerprints"
+                        )
                     _, _, result, _ = observe_start(root, plan, None, Path(workspace))
                     require_eligible(result)
                 else:
@@ -551,13 +569,25 @@ def run(root, path, args, plan, sha, entries):
         register(out, plan, sha, arm, approval, allocation)
         if (ledger(out) / "startup_failure.json").exists():
             raise ValueError("allocated attempt already failed at startup")
+    stage = "model_load"
     try:
         model_load(root, plan, sha, arm, allocation)
+        if mesh:
+            stage = "preallocation"
+            receipt = read_json(ledger(out) / "preallocation.json")
+            if (
+                not is_sha256(approval.get("precheck_sha256"))
+                or receipt["dry_sha256"] != approval["precheck_sha256"]
+                or receipt["provenance"]["plan_sha256"] != sha
+                or receipt["provenance"]["arm"] != arm
+                or any(receipt[k] != allocation[k] for k in ("job_uid", "worker_uid"))
+            ):
+                raise ValueError("unverified preallocation receipt")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         if mesh:
             publish_once(
                 ledger(out) / "startup_failure.json",
-                dict(stage="model_load", reason=str(exc)),
+                dict(stage=stage, reason=str(exc)),
             )
         raise
     for predecessor in plan["arm_order"][: plan["arm_order"].index(arm)]:
@@ -682,8 +712,36 @@ def run(root, path, args, plan, sha, entries):
     return rc
 
 
-def inspect(root, plan, sha, blind=None):
+def source_mismatches(root, plan):
+    """Compare all frozen source files and retain each differing fingerprint."""
+    mismatches = []
+    from hashlib import sha256
+    from scenesmith.scene_expert.replay_provenance import inside
+
+    required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    refs = plan["source_files"]
+    paths = {r["path"] for r in refs}
+    if len(paths) != len(refs) or not required.issubset(paths):
+        raise ValueError("invalid frozen source inventory")
+    for ref in refs:
+        if not is_sha256(ref["sha256"]):
+            raise ValueError("invalid source digest")
+        path = inside(root, ref["path"])
+        actual = sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        if actual != ref["sha256"]:
+            mismatches.append(
+                dict(path=ref["path"], expected=ref["sha256"], actual=actual)
+            )
+    return mismatches
+
+
+def inspect(root, plan, sha, blind=None, *, verify_sources=False):
+    """Recover the immutable scheduler denominator independently of live source bytes."""
     check_assignment(root, plan)
+    mesh = plan["kind"] == "source" and plan["spec"].get("use_mode") == "477_mesh.v1"
+    mismatches = []
+    if verify_sources and not mesh:
+        preflight(root, plan, live=False)
     arms = {}
     for arm in plan["arm_order"]:
         out = output_dir(root, plan, arm)
@@ -723,6 +781,37 @@ def inspect(root, plan, sha, blind=None):
                         value = scheduler_identity(value)
                     if value != record[key]:
                         raise ValueError("worker and scheduler receipts disagree")
+            allocation_evidence = {}
+            if allocated:
+                allocation_evidence = dict(
+                    allocation_identity={
+                        k: record["allocation"][k] for k in ("job_uid", "worker_uid")
+                    },
+                    allocation_receipt=reference(
+                        root, binding if binding.is_file() else out / "allocation.json"
+                    ),
+                )
+            failed = (ledger(out) / "startup_failure.json").is_file()
+            if failed and not allocated:
+                raise ValueError("startup failure without a registered allocation")
+            if verify_sources:
+                mismatches = source_mismatches(root, plan)
+                if not mismatches and (out / "launch.json").is_file():
+                    preflight(root, plan, live=False)
+            if mismatches:
+                arms[arm] = dict(
+                    state="unknown",
+                    reason="source_mismatch",
+                    windows=[],
+                    **allocation_evidence,
+                    counts=dict(
+                        allocated=int(allocated),
+                        startup_failed=int(failed),
+                        determinate=0,
+                        safe_repaired=0,
+                    ),
+                )
+                continue
             wire = (
                 allocated
                 and (out / "launch.json").exists()
@@ -755,15 +844,17 @@ def inspect(root, plan, sha, blind=None):
                 reason=(
                     "startup_failure"
                     if counts.get("startup_failed")
-                    else "missing_terminal"
+                    else (
+                        "startup_outcome_unseen"
+                        if mesh and allocated and not (out / "launch.json").exists()
+                        else "missing_terminal"
+                    )
                 ),
                 counts=counts,
                 windows=partial,
             )
-            if counts and counts["allocated"]:
-                arms[arm]["allocation_identity"] = {
-                    k: record["allocation"][k] for k in ("job_uid", "worker_uid")
-                }
+            if mesh:
+                arms[arm].update(allocation_evidence)
             continue
         terminal = read_json(out / "terminal.json")
         launch = read_json(out / "launch.json")
@@ -789,6 +880,8 @@ def inspect(root, plan, sha, blind=None):
             state="completed" if terminal["exit_code"] == 0 else "native_failure",
             terminal=terminal,
         )
+        if mesh:
+            row.update(allocation_evidence)
         if plan["kind"] == "source":
             actual = [
                 reference(root, p)
@@ -858,6 +951,16 @@ def inspect(root, plan, sha, blind=None):
         plan_sha256=sha,
         kind=plan["kind"],
         arm_order=plan["arm_order"],
+        **(dict(observed_call_roles=["planner", "designer"]) if mesh else {}),
+        **(
+            dict(
+                source_verification=dict(
+                    state="mismatch" if mismatches else "matched", mismatches=mismatches
+                )
+            )
+            if mesh and verify_sources
+            else {}
+        ),
         arms=arms,
         ready=ready,
     )
@@ -875,14 +978,13 @@ def batch(root, path):
             or p["cohort"]["sha256"] != manifest["cohort"]["sha256"]
         ):
             raise ValueError("duplicate allocation or incompatible cohort")
-        preflight(root, p, live=False)
         if p["kind"] != manifest["kind"]:
             raise ValueError("batch kind differs from allocation")
         review_ref = manifest.get("blinded_reviews", {}).get(p["pair_id"])
         review = (
             bound_file(root, review_ref, "batch blind review") if review_ref else None
         )
-        row = inspect(root, p, ref["sha256"], review)
+        row = inspect(root, p, ref["sha256"], review, verify_sources=True)
         for arm in row["arms"].values():
             identity = arm.get("terminal") or arm.get("allocation_identity")
             if identity:
@@ -1062,8 +1164,7 @@ def dispatch(root, args, plan, sha):
             read_json(args.allocation_receipt),
         )
     if args.inspect:
-        preflight(root, plan, live=False)
-        report = inspect(root, plan, sha, args.blinded_review)
+        report = inspect(root, plan, sha, args.blinded_review, verify_sources=True)
     else:
         report = dict(
             schema_version=SCHEMA,

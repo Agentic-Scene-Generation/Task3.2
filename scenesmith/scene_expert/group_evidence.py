@@ -477,8 +477,19 @@ def read_experience(
             RULE,
         ]
     )
+    attribution = {}
+    if spec.get("use_mode") == "477_mesh.v1":
+        from scenesmith.scene_expert.group_accounting import designer_attribution
+
+        attribution["designer_service_attribution"] = designer_attribution(
+            window_path.parent,
+            requests,
+            actions,
+            frozen["backbone"]["base_model_alias"],
+        )
     return dict(
         key=key,
+        **attribution,
         status=status,
         before=before,
         after=after,

@@ -104,6 +104,7 @@ def freeze(
                     after=window["after"],
                     explained_ids=window["explained_ids"],
                     actions=window["actions"],
+                    designer_service_attribution=window["designer_service_attribution"],
                 )
                 if status != "positive":
                     continue
