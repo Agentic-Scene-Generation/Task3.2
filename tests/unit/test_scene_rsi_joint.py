@@ -282,6 +282,8 @@ def test_service_requires_loaded_base_and_exact_inactive_adapter(tmp_path):
     adapter = tmp_path / "adapter"
     base.write_bytes(b"fixture base")
     adapter.write_bytes(b"fixture adapter")
+    unmapped = tmp_path / "unmapped"
+    unmapped.write_bytes(base.read_bytes())
     # The actual listening process maps the test file and exposes a test inventory.
     program = """import json,sys,mmap
 from http.server import BaseHTTPRequestHandler,HTTPServer
@@ -309,6 +311,13 @@ with open(sys.argv[1],'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ
         verify_loaded_service(tmp_path, service, file_hash(base), file_hash(adapter))
         with pytest.raises(ValueError, match="bytes differ"):
             verify_loaded_service(tmp_path, service, "0" * 64, file_hash(adapter))
+        with pytest.raises(ValueError, match="not mapped"):
+            verify_loaded_service(
+                tmp_path,
+                dict(service, base_path=unmapped.name),
+                file_hash(unmapped),
+                file_hash(adapter),
+            )
         adapter.write_bytes(b"replacement")
         with pytest.raises(ValueError, match="predates"):
             verify_loaded_service(

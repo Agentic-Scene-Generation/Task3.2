@@ -136,6 +136,28 @@ def validate_release(root: Path, plan: dict, runtime: dict, *, live=False) -> di
     }
 
 
+def _worker_maps_checkpoint(path: Path, pid: int) -> bool:
+    """Compare kernel mapping identities in the same namespace on overlay and AFS."""
+    import ctypes
+    import mmap
+
+    with (
+        path.open("rb") as checkpoint,
+        mmap.mmap(checkpoint.fileno(), 1, access=mmap.ACCESS_COPY) as probe,
+    ):
+        address = ctypes.addressof(ctypes.c_char.from_buffer(probe))
+        for line in Path("/proc/self/maps").read_text().splitlines():
+            fields = line.split(maxsplit=5)
+            start, end = (int(n, 16) for n in fields[0].split("-"))
+            if start <= address < end and int(fields[4]) != 0:
+                identity = fields[3:5]  # device and inode from the mapped filesystem
+                return any(
+                    row.split(maxsplit=5)[3:5] == identity
+                    for row in Path(f"/proc/{pid}/maps").read_text().splitlines()
+                )
+    return False
+
+
 def verify_loaded_service(root, service, base_sha, adapter_sha):
     """Support a local llama.cpp worker with mmap and a readable adapter inventory."""
     import os
@@ -173,22 +195,11 @@ def verify_loaded_service(root, service, base_sha, adapter_sha):
     process_stat = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
     boot_epoch = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
     start_lower_bound = boot_epoch + int(process_stat[19]) / os.sysconf("SC_CLK_TCK")
-    if (
-        max(adapter_path.stat().st_ctime, base_path.stat().st_ctime)
-        >= start_lower_bound
-    ):
+    paths = (base_path, adapter_path)
+    staged = [path.stat() for path in paths]
+    if max(info.st_ctime for info in staged) >= start_lower_bound:
         raise ValueError("worker predates the current model files")
-    stat = base_path.stat()
-
-    def mapped_base(line):
-        parts = line.split(maxsplit=5)
-        major, minor = (int(n, 16) for n in parts[3].split(":"))
-        return int(parts[4]) == stat.st_ino and os.makedev(major, minor) == stat.st_dev
-
-    if not any(
-        mapped_base(line)
-        for line in Path(f"/proc/{proc.pid}/maps").read_text().splitlines()
-    ):
+    if not _worker_maps_checkpoint(base_path, proc.pid):
         raise ValueError("base checkpoint is not mapped by the serving process")
     local = build_opener(ProxyHandler({}))
     with local.open(f"http://127.0.0.1:{port}/lora-adapters", timeout=5) as reply:
@@ -202,3 +213,10 @@ def verify_loaded_service(root, service, base_sha, adapter_sha):
         raise ValueError("live adapter inventory differs")
     if file_hash(base_path) != base_sha or file_hash(adapter_path) != adapter_sha:
         raise ValueError("loaded checkpoint bytes differ from release")
+    for path, before in zip(paths, staged):
+        after = path.stat()
+        if (
+            not os.path.samestat(before, after)
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise ValueError("model file changed during release verification")
