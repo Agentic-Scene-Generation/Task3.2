@@ -72,6 +72,7 @@ def context(root: Path, plan: dict) -> tuple:
             parent[k] != plan[k]
             for k in ("task", "spec", "cohort", "backbone", "endpoint", "source_files")
         )
+        or parent.get("joint_action_policy") != plan.get("joint_action_policy")
     ):
         raise ValueError("native checkpoint belongs to another allocation")
     check_assignment(root, parent)
@@ -125,6 +126,14 @@ def context(root: Path, plan: dict) -> tuple:
     return source, snap, wire, observation
 
 
+def _decision_hint(root, plan, bank, arm, objects, tools):
+    if "joint_action_policy" in plan:
+        if not {"inspect_joint_repair", "choose_joint_repair"}.issubset(tools):
+            raise ValueError("joint decision tools absent from the frozen model request")
+        return dict(text="", delivery="furniture_designer_tool_response")
+    return select_hints(root, plan, bank, arm, objects, tools)
+
+
 def decision_run(
     root: Path,
     plan: dict,
@@ -142,7 +151,7 @@ def decision_run(
     tools = {
         t["function"]["name"] for t in wire["tools"] if t.get("type") == "function"
     }
-    hint = select_hints(
+    hint = _decision_hint(
         root,
         plan,
         bank,
@@ -205,6 +214,9 @@ def decision_run(
             SCENEEXPERT_GROUP_OUTPUT="",
             SCENEEXPERT_ROUTING_CAPTURE_ROOT="",
         )
+        if "joint_action_policy" in plan:
+            from scenesmith.scene_expert.joint_decision import trial_environment
+            env["SCENEEXPERT_JOINT_DECISION"] = trial_environment(root, slot, plan, arm)
         command = [
             sys.executable,
             str(root / "scripts/collect_sceneexpert_initial_pairs.py"),
@@ -248,6 +260,12 @@ def decision_run(
             facts["service_sec"] = service["service_sec"] if service else None
             if not service or any(facts[k] != service[k] for k in remaining):
                 raise ValueError("slot service and SDK accounting disagree")
+            adopted = False
+            if "joint_action_policy" in plan:
+                from scenesmith.scene_expert.joint_decision import slot_action
+                inner, adopted, delivered = slot_action(slot, trace)
+                facts.update(inner_moves=inner, joint_hint_delivered=delivered)
+                facts["tool_calls"] += inner
             if facts["tokens"] is not None:
                 for key in remaining:
                     remaining[key] -= facts[key]
@@ -266,7 +284,7 @@ def decision_run(
             )
             if (
                 chosen is None
-                and actions
+                and (actions or adopted)
                 and complete
                 and facts["tokens"] is not None
                 and min(remaining.values()) >= 0
@@ -334,7 +352,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         for item in expected_wire["tools"]
         if item["type"] == "function"
     }
-    selection = select_hints(
+    selection = _decision_hint(
         root,
         plan,
         bank,
@@ -361,6 +379,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     actual_choice = None
     accounted = True
     prefix = None
+    joint_delivery = False
     for i in range(n):
         folder = output / f"slot_{i:02}"
         receipt = read_json(folder / "slot.json")
@@ -417,8 +436,6 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 tool_calls=len(trace["tool_calls"]),
                 tokens=sum(usage) if usage_ok else None,
             )
-            if any(receipt.get(k) != v for k, v in measured.items()):
-                raise ValueError("slot usage differs from native result")
             records = read_json(folder / "http_bodies.json")
             if (
                 not records
@@ -435,6 +452,16 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 measured, service_sec=receipt.get("service_sec")
             ):
                 raise ValueError("missing native per-request costs")
+            adopted = False
+            if "joint_action_policy" in plan:
+                from scenesmith.scene_expert.joint_decision import slot_action
+                inner, adopted, delivered = slot_action(folder, trace)
+                if inner != receipt.get("inner_moves") or delivered != receipt.get("joint_hint_delivered"):
+                    raise ValueError("joint slot accounting differs from original tool receipts")
+                joint_delivery |= delivered
+                measured["tool_calls"] += inner
+            if any(receipt.get(k) != v for k, v in measured.items()):
+                raise ValueError("slot usage differs from native result")
             accounted &= usage_ok
             if usage_ok:
                 for key, val in measured.items():
@@ -446,7 +473,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 actual_choice is None
                 and accounted
                 and min(remaining.values()) >= 0
-                and actions
+                and (actions or adopted)
                 and complete
             ):
                 actual_choice = i
@@ -503,7 +530,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         accounted=accounted,
         costs=costs,
         choice=choice,
-        hint_delivered=bool(prefix and selection["text"]),
+        hint_delivered=bool(prefix and (selection["text"] or joint_delivery)),
         prefix_sha256=prefix,
         research_bounds=outcome_bounds(research_labels, actual_choice, confirmed_no_choice=actual_choice is None),
         research_slot_labels=research_labels,

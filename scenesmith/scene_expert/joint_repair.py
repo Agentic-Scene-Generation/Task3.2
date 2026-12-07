@@ -31,6 +31,80 @@ def _labels(report):
     return labels
 
 
+def protection_inventory(report: dict) -> tuple[dict, dict]:
+    """Resolve each declared core check and each generated core measurement."""
+    from scenesmith.scene_expert.slow_memory.pareto import obligation_audit
+
+    stage = report.get("stage")
+    if stage != "furniture":
+        raise Abstain("wrong_protection_stage")
+    checks = [
+        c for c in report["case_pack"]["checks"] if c.get("scoring_tier") == "core"
+    ]
+    definitions = {c["check_id"]: c for c in checks}
+    if not checks or len(checks) != len(definitions):
+        raise Abstain("missing_or_duplicate_protection_definition")
+    labels = _labels(report)
+    rows = {
+        r["check_id"]: r for r in report["results"] if r.get("scoring_tier") == "core"
+    }
+
+    def binding(row, subject, targets):
+        return (
+            stage,
+            row["metric"],
+            row.get(subject),
+            tuple(sorted(row.get(targets) or [])),
+            row.get("relation_type"),
+        )
+
+    def identity(check):
+        evidence = check.get("evidence") or {}
+        return (
+            *binding(check, "subject_id", "target_ids"),
+            digest(evidence.get("dependency")),
+            (evidence.get("intent_constraint") or {}).get("relation"),
+        )
+
+    frozen, witnesses = {}, {}
+    for key in sorted(definitions.keys() | rows.keys()):
+        check = definitions.get(key)
+        source_id = key
+        if key not in rows:
+            intent = (check.get("evidence") or {}).get("intent_constraint") or {}
+            if intent.get("source") != "model_inferred":
+                raise Abstain(f"missing_protection_witness:{key}")
+            source_id = _one(
+                (
+                    k
+                    for k, c in definitions.items()
+                    if k in rows
+                    and (c.get("evidence", {}).get("intent_constraint") or {}).get(
+                        "source"
+                    )
+                    == "explicit_prompt"
+                    and identity(c) == identity(check)
+                ),
+                f"missing_or_ambiguous_equivalent_witness:{key}",
+            )
+        row = rows[source_id]
+        observed = binding(row, "primary_object", "related_objects")
+        if check and observed != binding(check, "subject_id", "target_ids"):
+            raise Abstain(f"protection_binding_changed:{key}")
+        frozen[key] = (
+            identity(check) if check else observed,
+            row.get("evaluation_source"),
+            source_id,
+        )
+        witnesses[key] = dict(
+            witness=source_id, label=labels[source_id], original_label=labels.get(key)
+        )
+    _, reason = obligation_audit(report)
+    if reason:
+        raise Abstain(reason)
+    return frozen, witnesses
+
+
 def propose(report: dict, state: dict) -> dict:
     """Find one rigid group blocking a known front face in an axis-aligned room."""
     rows = [r for r in report["results"] if r.get("scoring_tier") == "core"]
@@ -175,6 +249,10 @@ def transact(
         if order is not None and order != [op["operation"]]:
             raise Abstain("operation_not_allocated")
         receipt["proposal"] = op
+        before_inventory, before_witnesses = protection_inventory(before)
+        receipt["protection_contract"] = dict(
+            keys=before_inventory, before=before_witnesses
+        )
         if len(op["members"]) > max_calls:
             raise Abstain("tool_budget")
         if move is None:
@@ -225,6 +303,10 @@ def transact(
 
             score = score_raw_candidate
         after, proof = score(scene, cfg)
+        after_inventory, after_witnesses = protection_inventory(after)
+        receipt["protection_contract"]["after"] = after_witnesses
+        if before_inventory != after_inventory:
+            raise Abstain("protection_inventory_changed")
         old, new = _labels(before), _labels(after)
         receipt["online_validation"] = dict(before=old, after=new, proof=proof)
 

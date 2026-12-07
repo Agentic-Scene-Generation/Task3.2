@@ -49,7 +49,10 @@ def metered_provider(provider, slot: Path):
             event.update(completed=True, tokens=tokens, requested_tools=calls)
             write_json(slot / "service.json", events)
             remaining["tokens"] -= tokens
-            if calls > remaining["tool_calls"]:
+            spent_inside_tool = 0
+            for receipt in (slot / "joint_decisions").glob("*/outcome.json"):
+                spent_inside_tool += len(read_json(receipt)["calls"])
+            if calls > remaining["tool_calls"] - spent_inside_tool:
                 raise ValueError("tool-call budget exhausted before dispatch")
             remaining["tool_calls"] -= calls
             return response

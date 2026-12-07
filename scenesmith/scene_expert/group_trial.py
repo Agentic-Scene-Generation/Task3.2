@@ -340,6 +340,18 @@ def preflight(root, plan, *, live=True):
         raise ValueError("checkpoint assignment must capture a native decision")
     refs = plan["source_files"]
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    if "joint_action_policy" in plan:
+        from scenesmith.scene_expert.joint_decision import SOURCES
+        if (plan["kind"] not in {"checkpoint", "decision"} or
+            any(a not in {"capture", "verified", "resample", "erased", "generic"} for a in plan["arm_order"]) or
+            plan["budget"]["resample_slots"] != 4 or
+            plan["joint_action_policy"]["tool_calls"] > plan["budget"]["tool_calls"] or
+            plan["joint_action_policy"]["seconds"] > plan["budget"]["wall_seconds"]):
+            raise ValueError("joint comparison requires matched four-slot opportunities and bounded native cost")
+        idx = bound_json(root, plan["joint_action_policy"]["recall"]["bank"], "joint operation bank")
+        if idx["cohort"] != plan["cohort"] or idx["source_bank"] != plan["bank"]:
+            raise ValueError("joint sources differ from the assigned cohort or source bank")
+        required = required | SOURCES
     if not required.issubset({r["path"] for r in refs}):
         raise ValueError("missing code fingerprints")
     for ref in refs:
@@ -657,6 +669,9 @@ def run(root, path, args, plan, sha, entries):
             CRITIC_PROBE_FINAL_VIEW_RESOLUTION="1536",
             CRITIC_PROBE_FINAL_VIEW_SAMPLES="4",
         )
+    if plan["kind"] == "checkpoint" and "joint_action_policy" in plan:
+        from scenesmith.scene_expert.joint_decision import trial_environment
+        env["SCENEEXPERT_JOINT_DECISION"] = trial_environment(root, out, plan, arm)
     started = monotonic()
     rc = 2
     try:
@@ -1050,15 +1065,16 @@ def batch(root, path):
                     plan["bank"]["sha256"],
                     plan["calibration"]["sha256"],
                     plan["source_files"],
+                    plan.get("joint_action_policy"),
                 ]
             )
             outcomes = []
             for arm in ("resample", "verified"):
                 row = plans[plan["pair_id"]]["arms"][arm]
                 decision = row.get("decision") or {}
-                choice = decision.get("choice", {}).get("index")
+                selected = decision.get("research_bounds", {}).get("selected")
                 outcomes.append(
-                    decision["labels"][choice] if choice is not None else None
+                    True if selected == [1, 1] else False if selected == [0, 0] else None
                 )
                 costs = decision.get("costs", [])
                 known = (
@@ -1066,18 +1082,7 @@ def batch(root, path):
                     and costs
                     and all(c.get("service_sec") is not None for c in costs)
                 )
-                all_known = bool(
-                    all_known
-                    and known
-                    and row.get("state") == "completed"
-                    and all(
-                        decision["labels"][i] is not None
-                        for i in decision.get(
-                            "execution_set", range(len(decision.get("labels", [])))
-                        )
-                    )
-                    and choice is not None
-                )
+                all_known = bool(all_known and known)
                 times[arm] += sum(c.get("service_sec") or 0 for c in costs)
             pairs.append(tuple(outcomes))
         if any(c != contracts[0] for c in contracts[1:]):

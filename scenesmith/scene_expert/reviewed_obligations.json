@@ -1,0 +1,70 @@
+{
+  "version": "sceneexpert.reviewed_obligations.v1",
+  "namespace": "sceneeval500",
+  "rows": [
+    {
+      "id": "477",
+      "raw_row_sha256": "489e89db10126afbf85808ae0d466628c4c0ad5b827d4eb8f9c97af9a1d8d02b",
+      "prompt": "In a serene meditation den, a low wooden altar table sits centered on a circular jute rug. On the table, a bronze singing bowl is flanked by two white candles. A bamboo screen stands behind the table, and to its left a tall potted plant provides greenery. Four floor cushions are placed around the rug for seating. A small water fountain on a stone basin rests near the door, and a paper lantern hangs from the ceiling above the altar.",
+      "clauses": [
+        {
+          "check_id": "plant_left_of_screen",
+          "relation": "left_of",
+          "subject_role": "plant",
+          "target_role": "screen",
+          "stage": "furniture",
+          "expected_count": 1,
+          "span": "A bamboo screen stands behind the table, and to its left a tall potted plant provides greenery.",
+          "rule_id": null
+        },
+        {
+          "check_id": "plant_actual_support",
+          "relation": "stable_support",
+          "subject_role": "plant",
+          "target_role": null,
+          "stage": "furniture",
+          "expected_count": 1,
+          "span": "a tall potted plant provides greenery",
+          "rule_id": "stable_load_bearing"
+        },
+        {
+          "check_id": "bowl_on_table",
+          "relation": "object_on_support",
+          "subject_role": "bowl",
+          "target_role": "table",
+          "stage": "manipuland",
+          "expected_count": 1,
+          "span": "On the table, a bronze singing bowl is flanked by two white candles.",
+          "rule_id": null
+        },
+        {
+          "check_id": "two_candles_on_table",
+          "relation": "object_on_support",
+          "subject_role": "candle",
+          "target_role": "table",
+          "stage": "manipuland",
+          "expected_count": 2,
+          "span": "On the table, a bronze singing bowl is flanked by two white candles.",
+          "rule_id": null
+        }
+      ]
+    },
+    {
+      "id": "407",
+      "raw_row_sha256": "02a0405e32ff37ef5c408d21292fbac02f8f8bef9edb798576b8e3f3347264b3",
+      "prompt": "Sunlight filters through the window of a bright breakfast dining room, where a round oak table is set with four blue ceramic plates and four white cups. Six wicker chairs surround the table. On the center of the table sits a white ceramic vase. A white kettle rests on a tea cart next to the window, and a wooden buffet stands against the wall.",
+      "clauses": [
+        {
+          "check_id": "vase_on_table",
+          "relation": "object_on_support",
+          "subject_role": "vase",
+          "target_role": "table",
+          "stage": "manipuland",
+          "expected_count": 1,
+          "span": "On the center of the table sits a white ceramic vase.",
+          "rule_id": null
+        }
+      ]
+    }
+  ]
+}

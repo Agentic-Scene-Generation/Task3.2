@@ -1,5 +1,6 @@
 import logging
 import math
+import os
 import time
 
 from typing import Any
@@ -122,6 +123,10 @@ class FurnitureTools:
 
         # Create tool closures that use the protected methods.
         self.tools = self._create_tool_closures()
+        if os.environ.get("SCENEEXPERT_JOINT_DECISION"):
+            from scenesmith.scene_expert.joint_decision import designer_tools
+
+            self.tools.update(designer_tools(self))
 
     def set_noise_profile(self, mode: PlacementNoiseMode) -> None:
         """Update the active noise profile based on placement style.

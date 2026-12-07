@@ -403,6 +403,9 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
             raise ValueError(
                 "C-D requires loaded adapter identity and a verified furniture-initial-only route"
             )
+    retrieval = plan.get("scene_rsi_retrieval", "on")
+    if retrieval not in ("off", "on") or ("scene_rsi_retrieval" in plan and "scene_rsi_release" not in plan):
+        raise ValueError("retrieval stratum requires an approved SceneRSI release")
     if "scene_rsi_release" in plan:
         from scenesmith.scene_expert.joint_release import validate_release
         validate_release(root, plan, runtime)
@@ -417,13 +420,47 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
             "plan does not bind the required launcher, control, and selector sources"
         )
     admission = None
+    joint_tasks = {}
     if plan["dataset_namespace"] == "sceneeval500":
         cohort = _load(_verified_file(root, plan["cohort_manifest"]))
         if cohort.get("backbone_contract") != backbone_contract(runtime):
             raise ValueError("frozen cohort backbone differs from runtime")
         admission = certified_plan_bytes(root, plan, assigned)
+    if "joint_action_policy" in plan:
+        if "scene_rsi_release" not in plan:
+            raise ValueError("joint policy requires a frozen community release")
+        from scenesmith.scene_expert.joint_decision import SOURCES
+        if not all(root / path in source_paths for path in SOURCES):
+            raise ValueError("joint action policy lacks its implementation fingerprints")
+        policy = plan["joint_action_policy"]
+        if retrieval == "off" and policy["recall"]["arm"] != "off":
+            raise ValueError("no-retrieval release cannot inject joint experience")
+        if policy["recall"]["arm"] in {"verified", "erased"}:
+            from scenesmith.scene_expert.replay_provenance import bound_json
+            index = bound_json(root, policy["recall"]["bank"], "joint source index")
+            roster = bound_json(root, index["cohort"], "joint source roster")
+            held_rows = {m["raw_row_sha256"] for m in cohort["cases"]}
+            held_ids = {str(m["id"]) for m in cohort["cases"]}
+            held_families = {m["family"].casefold() for m in cohort["cases"]}
+            for entry in index["entries"]:
+                source = entry["task"]
+                if (source not in roster["tasks"] or source["split"] != "train"
+                    or source["family"].casefold() in held_families or source["raw_row_sha256"] in held_rows
+                    or (source["namespace"] == plan["dataset_namespace"] and str(source["task_id"]) in held_ids)):
+                    raise ValueError("joint memory source overlaps the evaluation roster")
+        if policy["seconds"] > timeout:
+            raise ValueError("joint action exceeds the allocated time")
+        for member in cohort["cases"]:
+            if member["id"] in assigned:
+                prompt = assigned[member["id"]].prompt
+                joint_tasks[hashlib.sha256(prompt.encode()).hexdigest()] = dict(
+                    namespace=plan["dataset_namespace"], id=member["id"], split=member["split"],
+                    row_sha256=member["raw_row_sha256"])
     return {
         "scene_rsi_release": plan.get("scene_rsi_release"),
+        "scene_rsi_retrieval": retrieval,
+        "joint_action_policy": plan.get("joint_action_policy"),
+        "joint_tasks": joint_tasks,
         "bank_admission": admission,
         "pair_id": plan["pair_id"],
         "dimension": dimension,
@@ -499,8 +536,9 @@ def _command(
         "SCENEEXPERT_COMPONENT_SLOW_MEMORY_CAPTURE_ENABLED": "true",
         "SCENEEXPERT_INITIAL_PAIRS_DIR": "",
         "SCENEEXPERT_COMPONENT_FAST_MEMORY_RETRIEVAL_ENABLED": str(
-            arm != "memory_off"
+            arm != "memory_off" and frozen.get("scene_rsi_retrieval") != "off"
         ).lower(),
+        "SCENEEXPERT_RELEASE_RETRIEVAL": frozen.get("scene_rsi_retrieval", "on"),
         "SCENEEXPERT_MEMORY_SELECTION_MODE": selection,
         "SCENEEXPERT_EVAL_PAIR_ID": pair_id,
         "SCENEEXPERT_EVAL_ARM": arm,
@@ -542,6 +580,11 @@ def _command(
         env["SCENEEXPERT_BANK_ADMISSION_SHA256"] = hashlib.sha256(
             frozen["bank_admission"]
         ).hexdigest()
+    env["SCENEEXPERT_JOINT_DECISION"] = ""
+    if frozen.get("joint_action_policy") is not None:
+        from scenesmith.scene_expert.joint_decision import decision_environment
+        env["SCENEEXPERT_JOINT_DECISION"] = decision_environment(
+            root, output, plan_sha, frozen["joint_action_policy"], frozen["joint_tasks"])
     return cmd, env, output
 
 
@@ -1285,7 +1328,7 @@ def inspect_policy_pair(
         for key in ("job_uid", "worker_uid")
     ):
         raise ValueError("paired arms must have distinct job and worker UIDs")
-    report = compare_run_metrics(runs[left], runs[right])
+    report = compare_run_metrics(runs[left], runs[right], adapter_retrieval=plan.get("scene_rsi_retrieval", "on") == "on")
     report["plan_sha256"] = plan_sha
     if plan["contrast"] == "C-D":
         report["adapter_intervention_scope"] = FURNITURE_INITIAL_SDK_SCOPE

@@ -9,7 +9,12 @@ from pathlib import Path
 from scenesmith.scene_expert.group_accounting import designer_attribution
 from scenesmith.scene_expert.group_evidence import read_experience
 from scenesmith.scene_expert.group_guard import verify_post_reader
-from scenesmith.scene_expert.joint_repair import _labels, propose, Abstain
+from scenesmith.scene_expert.joint_repair import (
+    _labels,
+    propose,
+    protection_inventory,
+    Abstain,
+)
 from scenesmith.scene_expert.replay_provenance import bound_json
 from scenesmith.scene_expert.slow_memory.paired import read_json
 from scenesmith.scene_expert.slow_memory.paired_restoration import (
@@ -21,6 +26,8 @@ def recognize(before, after, first, last):
     """Recover a pure group translation from an executed before/after pair."""
     proposal = propose(first, before)
     old, new = _labels(first), _labels(last)
+    if protection_inventory(first)[0] != protection_inventory(last)[0]:
+        raise Abstain("source_protection_inventory_changed")
     if old.keys() != new.keys() or any(v != "pass" for v in new.values()):
         raise Abstain("unprotected_source")
     members = proposal["members"]
@@ -55,10 +62,18 @@ def recognize(before, after, first, last):
 def retrieve(root: Path, specification: dict, task: dict, legal: list[str]) -> dict:
     """Rank only existing opportunities using independently signed TRAIN originals."""
     arm = specification["arm"]
-    if arm not in {"off", "verified", "erased"} or len(set(legal)) != len(legal):
+    if arm not in {"off", "verified", "erased", "generic"} or len(set(legal)) != len(
+        legal
+    ):
         raise ValueError("invalid recall arm or duplicate opportunity")
     audit = dict(arm=arm, order=list(legal), selected=None, reason="off", text="")
     if arm == "off":
+        return audit
+    if arm == "generic":
+        audit.update(
+            reason="generic",
+            text="Review the current group and recheck each protected observation.",
+        )
         return audit
     bank = bound_json(root, specification["bank"], "frozen joint source index")
     cohort = bound_json(root, bank["cohort"], "frozen source and target families")

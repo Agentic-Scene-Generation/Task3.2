@@ -219,7 +219,7 @@ def _legacy_resource_labels_match(before: dict, after: dict) -> bool | None:
 
 
 def compare_run_metrics(
-    baseline: dict[str, Any], treatment: dict[str, Any]
+    baseline: dict[str, Any], treatment: dict[str, Any], *, adapter_retrieval: bool = True
 ) -> dict[str, Any]:
     """Return paired deltas and refuse causal claims when controls are invalid."""
     warnings: list[str] = []
@@ -571,7 +571,8 @@ def compare_run_metrics(
     adapter_comparison = (
         comparison is not None and comparison[0] == FURNITURE_INITIAL_ADAPTER_DIMENSION
     )
-    both_retrieve = comparison is not None and not retrieval_comparison
+    treatment_retrieves = not adapter_comparison or adapter_retrieval
+    both_retrieve = comparison is not None and not retrieval_comparison and treatment_retrieves
     left_mode, right_mode = (
         ("coverage_exact", "coverage_exact")
         if adapter_comparison
@@ -589,7 +590,7 @@ def compare_run_metrics(
         for row in baseline_rows.values()
     )
     treatment_flags_valid = bool(treatment_rows) and all(
-        row.get("component_flags", {}).get("fast_memory_retrieval") is True
+        row.get("component_flags", {}).get("fast_memory_retrieval") is treatment_retrieves
         and row.get("component_flags", {}).get("memory_writer") is False
         and row.get("component_flags", {}).get("slow_memory_capture") is True
         and (not both_retrieve or row.get("memory_selection_mode") == right_mode)
@@ -617,7 +618,12 @@ def compare_run_metrics(
     )
     if not baseline_memory_isolated:
         warnings.append("baseline_memory_delivery_not_isolated")
-    if not treatment_delivery_observed:
+    if not treatment_retrieves:
+        isolated = all(not row.get("memory_retrieved_stages") and not row.get("memory_injection_verified_stages")
+                       for row in treatment_rows.values())
+        treatment_flags_valid &= isolated
+        identity_checks["component_flags.treatment_memory_on_full"] = treatment_flags_valid
+    if treatment_retrieves and not treatment_delivery_observed:
         warnings.append("treatment_memory_delivery_not_observed")
     evidence_protocol = all(
         (row.get("memory_usage") or {}).get("schema_version") == "memory-usage.v1"

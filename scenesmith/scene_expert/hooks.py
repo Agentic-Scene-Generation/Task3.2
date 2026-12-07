@@ -3331,7 +3331,7 @@ def build_hook_runner(
                 raise ValueError(
                     "Adapter evaluation requires base/adapter with exact selection"
                 )
-            retrieval_expected = True
+            retrieval_expected = os.environ.get("SCENEEXPERT_RELEASE_RETRIEVAL", "on") == "on"
         else:
             raise ValueError(
                 f"Unsupported evaluation dimension: {evaluation_dimension!r}"

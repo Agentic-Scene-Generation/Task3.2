@@ -1,6 +1,43 @@
 """A detached, provenance-labelled view of a native report. Never mutates old scores."""
 
+import hashlib
+import json
+from functools import lru_cache
+from pathlib import Path
+
 from scenesmith.scene_expert.slow_memory.paired import digest
+
+
+@lru_cache(maxsize=1)
+def reviewed_rows() -> dict:
+    from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
+
+    manifest = json.loads(
+        Path(__file__).with_name("reviewed_obligations.json").read_bytes()
+    )
+    official = {
+        r["ID"]: r for r in official_rows(Path(__file__).resolve().parents[2] / SOURCE)
+    }
+    indexed = {}
+    for row in manifest["rows"]:
+        raw = official[row["id"]]
+        prompt = raw["Description"]
+        key = " ".join(prompt.split())
+        if (
+            manifest["namespace"] != "sceneeval500"
+            or row["raw_row_sha256"] != row_sha256(raw)
+            or row["prompt"] != prompt
+            or key in indexed
+            or any(not c["span"] or c["span"] not in prompt for c in row["clauses"])
+        ):
+            raise ValueError("reviewed obligations differ from the official source")
+        indexed[key] = row
+    return indexed
+
+
+def reviewed_row(prompt: str) -> dict | None:
+    return reviewed_rows().get(" ".join(prompt.split())) if prompt else None
+
 
 VERSION = "sceneexpert.research_obligations.v11"
 SUPPORT = "asset_explicit_target_relation"
@@ -97,66 +134,25 @@ def research_view(report: dict, *, obligations=()) -> dict:
                     label="unknown",
                 )
             )
-    if (
-        digest(prompt)
-        == "9049ef3c2d1037390f198c35c008c5aaf1f41017a50f5f23601c65ce4cb3ca6a"
-    ):
-        # A generic proximity result supplies neither a left/right reference
-        # frame nor a measurement of load bearing. Expose the missing observers.
-        clauses = [
-            (
-                "plant_left_of_screen",
-                "left_of",
-                "plant",
-                "screen",
-                "furniture",
-                "A bamboo screen stands behind the table, and to its left a tall potted plant provides greenery.",
-            ),
-            (
-                "plant_actual_support",
-                "stable_support",
-                "plant",
-                None,
-                "furniture",
-                None,
-            ),
-            (
-                "bowl_on_table",
-                "object_on_support",
-                "bowl",
-                "table",
-                "manipuland",
-                "On the table, a bronze singing bowl is flanked by two white candles.",
-            ),
-            (
-                "two_candles_on_table",
-                "object_on_support",
-                "candle",
-                "table",
-                "manipuland",
-                "On the table, a bronze singing bowl is flanked by two white candles.",
-            ),
-        ]
-        for key, relation, subj, obj, required_stage, quote in clauses:
-            subjects = [v["id"] for v in geometry if v.get("category") == subj]
-            targets = (
-                [v["id"] for v in geometry if v.get("category") == obj] if obj else []
-            )
+    reviewed = reviewed_row(prompt)
+    if reviewed:
+        for clause in reviewed["clauses"]:
+            subjects = [
+                v["id"] for v in geometry if v.get("category") == clause["subject_role"]
+            ]
+            targets = [
+                v["id"] for v in geometry if v.get("category") == clause["target_role"]
+            ]
             records.append(
                 dict(
-                    check_id=key,
-                    relation=relation,
+                    **clause,
                     subject_ids=subjects,
                     targets=targets,
-                    expected_count=2 if key == "two_candles_on_table" else 1,
-                    stage=required_stage,
-                    source="prompt" if quote else "native_use_or_physics",
-                    span=quote,
-                    rule_id=None if quote else "stable_load_bearing",
+                    source="native_use_or_physics" if clause["rule_id"] else "prompt",
                     observer=None,
                     observer_version=None,
                     legacy=None,
-                    label="deferred_stage" if required_stage != stage else "unknown",
+                    label="deferred_stage" if clause["stage"] != stage else "unknown",
                 )
             )
     for item in obligations:
@@ -193,6 +189,10 @@ def research_view(report: dict, *, obligations=()) -> dict:
         schema_version=VERSION,
         original_report_sha256=digest(report),
         original_summary=report.get("summary"),
+        observed_prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+        reviewed_row=(
+            {k: reviewed[k] for k in ("id", "raw_row_sha256")} if reviewed else None
+        ),
         rows=records,
         unknown=[r["check_id"] for r in records if r["label"] == "unknown"],
         catalog_only=[
@@ -204,7 +204,9 @@ def research_view(report: dict, *, obligations=()) -> dict:
 
 def preference_blocker(report):
     """Require an independent task binding before spending a catalog support label."""
-    if not any(
+    if not reviewed_row(
+        report.get("case_pack", {}).get("original_task_instruction") or ""
+    ) and not any(
         c.get("check_source") == SUPPORT
         and c.get("relation_type") == "object_on_support"
         and c.get("scoring_tier", "core") == "core"
