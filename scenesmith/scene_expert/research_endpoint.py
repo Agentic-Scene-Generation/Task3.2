@@ -79,7 +79,7 @@ def research_view(report: dict, *, obligations=()) -> dict:
                 span=span if kind == "prompt" else None,
                 rule_id=rule,
                 observer=r.get("evaluation_source") or r.get("metric"),
-                observer_version=VERSION,
+                observer_version=report.get("schema_version"),
                 legacy=r["label"],
                 label=r["label"] if kind != "catalog_suggestion" else "diagnostic",
             )
@@ -217,3 +217,26 @@ def preference_blocker(report):
     if view["unknown"]:
         return "unmeasured_core_obligation"
     return ""
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reports", type=Path, nargs="+", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    views = []
+    for path in args.reports:
+        original = json.loads(path.read_bytes())
+        views.append(
+            {
+                "report": str(path),
+                "view": research_view(original),
+                "preference_blocker": preference_blocker(original),
+            }
+        )
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(views, output, sort_keys=True, ensure_ascii=False)

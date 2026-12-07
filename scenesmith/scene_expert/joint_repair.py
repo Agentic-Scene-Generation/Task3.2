@@ -85,6 +85,11 @@ def propose(report: dict, state: dict) -> dict:
         or any(len(set(values)) != 2 for values in zip(*poly))
     ):
         raise Abstain("unsupported_room_axes")
+    if any(
+        not all(map(math.isfinite, p)) or sum(a != b for a, b in zip(p, q)) != 1
+        for p, q in zip(poly, poly[1:] + poly[:1])
+    ):
+        raise Abstain("invalid_room_polygon")
     name = access["diagnostics"].get("access_side")
     face = _one(
         (
@@ -95,6 +100,8 @@ def propose(report: dict, state: dict) -> dict:
         "unknown_front",
     )
     normal = face["normal_xy"]
+    if len(normal) != 2 or not all(map(math.isfinite, normal)):
+        raise Abstain("invalid_front_normal")
     axis = max(range(2), key=lambda a: abs(normal[a]))
     if (
         not math.isclose(abs(normal[axis]), 1, abs_tol=1e-8)
@@ -149,7 +156,9 @@ def propose(report: dict, state: dict) -> dict:
     )
 
 
-def transact(scene, cfg, before, *, max_calls, deadline, move=None, score=None):
+def transact(
+    scene, cfg, before, *, max_calls, deadline, move=None, score=None, order=None
+):
     """Work on a private restored scene. Return the only eligible replacement and receipt."""
     from scenesmith.scene_expert.slow_memory.paired_runtime import json_value
 
@@ -163,6 +172,8 @@ def transact(scene, cfg, before, *, max_calls, deadline, move=None, score=None):
         ):
             raise Abstain("stale_visible_diagnosis")
         op = propose(before, base)
+        if order is not None and order != [op["operation"]]:
+            raise Abstain("operation_not_allocated")
         receipt["proposal"] = op
         if len(op["members"]) > max_calls:
             raise Abstain("tool_budget")
@@ -233,6 +244,7 @@ def transact(scene, cfg, before, *, max_calls, deadline, move=None, score=None):
         }
         if (
             old.get(op["target"]) != "fail"
+            or any(v not in {"fail", "pass"} for v in old.values())
             or set(old) != set(new)
             or any(v != "pass" for v in new.values())
         ):
@@ -241,6 +253,8 @@ def transact(scene, cfg, before, *, max_calls, deadline, move=None, score=None):
         if (
             physics.get("available") is not True
             or physics.get("collisions") != []
+            or proof["physics_sha256"] != digest(physics)
+            or physics["raw_state_sha256"] != digest(actual)
             or proof["raw_state_sha256"] != digest(actual)
         ):
             raise Abstain("physics_or_state_unknown")
@@ -252,11 +266,12 @@ def transact(scene, cfg, before, *, max_calls, deadline, move=None, score=None):
             reason="protected_improvement",
         )
         candidate = actual
-    except (Abstain, ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         receipt["reason"] = str(exc)
     finally:
         # Callers and subsequent slots always see their original scene, even on exceptions.
         scene.restore_from_state_dict(deepcopy(base))
         equivalent_restored_state(base, json_value(scene.to_state_dict()))
+    receipt["baseline_restored"] = True
     receipt["elapsed_seconds"] = monotonic() - started
     return candidate, receipt

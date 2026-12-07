@@ -607,11 +607,23 @@ def main() -> int:
         name: _file_sha256(dataset_dir / name)
         for name in ("manifest.json", "train.jsonl", "validation.jsonl", "test.jsonl")
     }
+    release_lineage = {}
+    if train_cfg.get("scene_rsi_release_lineage"):
+        from scenesmith.scene_expert.joint_release import checkpoint_files, train_lineage
+        release_lineage["selected_train_pairs"] = train_lineage(dataset_dir / "train.jsonl")
+        if not release_lineage["selected_train_pairs"] or any(
+            set(row["native_originals"]) != {"chosen", "rejected"}
+            for row in release_lineage["selected_train_pairs"]
+        ):
+            raise ValueError("SceneRSI release training requires two native receipts per decision")
+        release_lineage["training_base_files"] = checkpoint_files(Path(preflight["model_name_or_path"]))
     identity = {
         "model": preflight["model_name_or_path"], "model_config": config["model"],
         "lora": config["lora"], "training": identity_training,
         "dataset_snapshot": dataset_snapshot, "profile": args.profile,
     }
+    if release_lineage:
+        identity["training_base_files"] = release_lineage["training_base_files"]
     if scope_approval is not None:
         identity["scope_approval"] = scope_approval
     if resume:
@@ -743,7 +755,16 @@ def main() -> int:
         trainer.args.hub_private_repo = bool(publish_cfg.get("private", True))
         trainer.push_to_hub(token=os.environ["HF_TOKEN"])
 
+    if release_lineage:
+        if any(_file_sha256(dataset_dir / name) != sha for name,sha in dataset_snapshot.items()):
+            raise ValueError("dataset changed during SceneRSI release training")
+        release_lineage["adapter_files"] = {
+            name: _file_sha256(adapter_dir/name)
+            for name in ("adapter_model.safetensors", "adapter_config.json")
+        }
+
     manifest = {
+        **release_lineage,
         "schema_version": "sceneexpert.dpo_training_run.v2",
         "execution_id": os.environ.get("SCENEEXPERT_TRAIN_EXECUTION_ID", ""),
         "completion": {

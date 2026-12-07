@@ -120,13 +120,27 @@ def execute(root: Path, plan: dict, out: Path) -> dict:
     budget = plan["budget"]
     if (
         type(budget["tool_calls"]) is not int
-        or budget["tool_calls"] < 0
-        or not (0 < budget["seconds"] <= 3600 and math.isfinite(budget["seconds"]))
+        or not 0 <= budget["tool_calls"] <= approved["budget"]["tool_calls"]
+        or type(budget["seconds"]) not in (int, float)
+        or not (
+            0 < budget["seconds"] <= approved["budget"]["seconds"]
+            and math.isfinite(budget["seconds"])
+        )
     ):
         raise ValueError("invalid CPU replay budget")
     if not out.resolve().is_relative_to(root / "tmp"):
         raise ValueError("use a new private output under tmp")
-    identity = digest(plan)
+    modules = (
+        "joint_repair.py",
+        "joint_replay.py",
+        "joint_memory.py",
+        "slow_memory/paired_scoring.py",
+    )
+    code = {
+        key: hashlib.sha256((Path(__file__).parent / key).read_bytes()).hexdigest()
+        for key in modules
+    }
+    identity = digest({"plan": plan, "source": code})
     receipt = out / "choice.json"
     if out.exists():
         if not receipt.is_file():
@@ -141,6 +155,12 @@ def execute(root: Path, plan: dict, out: Path) -> dict:
             and digest(read_json(out / "candidate.json")) != old["candidate_sha256"]
         ):
             raise ValueError("committed candidate differs")
+        if (
+            read_json(out / "plan.json") != plan
+            or old.get("baseline_restored") is not True
+            or old["selected"] not in {"baseline", "translation"}
+        ):
+            raise ValueError("incomplete replay evidence")
         return old
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "plan.json", plan)
@@ -158,12 +178,21 @@ def execute(root: Path, plan: dict, out: Path) -> dict:
     frozen = bound_json(root, plan["report"], "archived core report")
     if _labels(frozen) != _labels(before):
         raise ValueError("historical core labels do not reproduce")
+    from scenesmith.scene_expert.joint_memory import retrieve
+    from scenesmith.scene_expert.joint_repair import propose, Abstain
+
+    try:
+        legal = [propose(before, state)["operation"]]
+    except Abstain:
+        legal = []
+    recall = retrieve(root, plan.get("recall", {"arm": "off"}), task, legal)
     candidate, choice = transact(
         scene,
         cfg,
         before,
         max_calls=budget["tool_calls"],
         deadline=started + budget["seconds"],
+        order=recall["order"],
     )
     if candidate is not None:
         write_json(out / "candidate.json", candidate)
@@ -176,7 +205,7 @@ def execute(root: Path, plan: dict, out: Path) -> dict:
         visible_inputs=decision_prefix,
         config_sha256=digest(snap["cfg"]),
         evaluation_scope="measured furniture core only",
-        memory_selection="off",
+        memory_selection=recall,
         independent_review=None,
         model_calls=0,
         decision_id=identity,
@@ -186,6 +215,7 @@ def execute(root: Path, plan: dict, out: Path) -> dict:
         asset_manifest_sha256=digest(files),
         assets=len(files),
         baseline_slot=0,
+        source_files=code,
         scope=plan["purpose"],
     )
     temp = out / "choice.pending"

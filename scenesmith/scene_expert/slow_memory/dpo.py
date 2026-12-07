@@ -480,6 +480,18 @@ def build_preference_pairs(
                 trajectories=[record],
             )
             continue
+        source = (source_locations or {}).get(record.trajectory_id)
+        if source is not None and source.parent.name == "slow_memory":
+            slot = source.parent.parent
+            if slot.name in {"A","B","C","D"} and slot.parent.name.startswith("group_"):
+                from scenesmith.scene_expert.research_endpoint import preference_blocker
+                try:
+                    reason = preference_blocker(json.loads((slot/"report.json").read_bytes()))
+                except (OSError, ValueError, TypeError, KeyError):
+                    reason = "native_source_report_unavailable"
+                if reason:
+                    _append_diagnostic(diagnostics, reason=reason, detail="Native task obligation audit", trajectories=[record])
+                    continue
         key = (
             record.context_hash,
             record.task_id,
@@ -1139,9 +1151,7 @@ def export_dpo_dataset(
             task.family: task.split for task in frozen_roster.tasks.values()
         }
         roster_capacity = frozen_roster.capacity()
-    locations: dict[str, Path] | None = (
-        {} if preference_policy == PARETO_POLICY else None
-    )
+    locations: dict[str, Path] = {}
     trajectories, load_diagnostics = load_trajectories(
         trajectory_sources, locations=locations
     )

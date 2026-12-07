@@ -1,0 +1,13 @@
+# Used by policy_pair with an approved scene_rsi_release and native role routing.
+defaults:
+  - ablation_5_qwen3_full
+  - _self_
+
+scene_expert:
+  components:
+    memory_writer:
+      enabled: false
+  memory:
+    read_only: true
+    index:
+      auto_build_missing: false

@@ -403,9 +403,16 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
             raise ValueError(
                 "C-D requires loaded adapter identity and a verified furniture-initial-only route"
             )
+    if "scene_rsi_release" in plan:
+        from scenesmith.scene_expert.joint_release import validate_release
+        validate_release(root, plan, runtime)
     source_refs = plan["source_files"]
     source_paths = {_verified_file(root, ref) for ref in source_refs}
-    if not {root / path for path in _REQUIRED_SOURCES} <= source_paths:
+    release_sources = {
+        "scenesmith/scene_expert/joint_release.py",
+        "configurations/experiment/scene_rsi_community.yaml",
+    } if "scene_rsi_release" in plan else set()
+    if not {root / path for path in {*_REQUIRED_SOURCES, *release_sources}} <= source_paths:
         raise ValueError(
             "plan does not bind the required launcher, control, and selector sources"
         )
@@ -416,6 +423,7 @@ def _read_plan(plan: dict[str, Any], root: Path) -> dict[str, Any]:
             raise ValueError("frozen cohort backbone differs from runtime")
         admission = certified_plan_bytes(root, plan, assigned)
     return {
+        "scene_rsi_release": plan.get("scene_rsi_release"),
         "bank_admission": admission,
         "pair_id": plan["pair_id"],
         "dimension": dimension,
@@ -483,7 +491,7 @@ def _command(
         "PYTHON_BIN": os.environ.get("PYTHON_BIN", sys.executable),
         "RUN_ID": run_id,
         "OUTPUT_ROOT": str(output),
-        "SCENEEXPERT_EXPERIMENT": "ablation_5_qwen3_full",
+        "SCENEEXPERT_EXPERIMENT": "scene_rsi_community" if frozen.get("scene_rsi_release") else "ablation_5_qwen3_full",
         "SCENEEXPERT_GROUP_OUTPUT": "",
         "SCENEEXPERT_MEMORY_DIR": str(frozen["memory"].parent),
         "SCENEEXPERT_MEMORY_READ_ONLY": "true",
@@ -1597,6 +1605,9 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError("second arm must use a distinct job and worker UID")
         cmd, env, output = _command(root, frozen, args.arm, plan_sha)
+        if "scene_rsi_release" in plan:
+            from scenesmith.scene_expert.joint_release import validate_release
+            validate_release(root, plan, frozen["runtime"], live=True)
         output.mkdir(parents=True, exist_ok=False)
         Path(env["SCENEEXPERT_BANK_ADMISSION_PATH"]).write_bytes(
             frozen["bank_admission"]
