@@ -294,6 +294,10 @@ with open(sys.argv[1],'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ
  print(server.server_port,flush=True)
  server.serve_forever()
 """
+    # Give the staged fixture and its reader distinct kernel start-time ticks.
+    import os, time
+
+    time.sleep(3 / os.sysconf("SC_CLK_TCK"))
     child = subprocess.Popen(
         [sys.executable, "-c", program, str(base), str(adapter)],
         stdout=subprocess.PIPE,
@@ -305,6 +309,11 @@ with open(sys.argv[1],'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ
         verify_loaded_service(tmp_path, service, file_hash(base), file_hash(adapter))
         with pytest.raises(ValueError, match="bytes differ"):
             verify_loaded_service(tmp_path, service, "0" * 64, file_hash(adapter))
+        adapter.write_bytes(b"replacement")
+        with pytest.raises(ValueError, match="predates"):
+            verify_loaded_service(
+                tmp_path, service, file_hash(base), file_hash(adapter)
+            )
     finally:
         child.terminate()
         child.wait(timeout=10)

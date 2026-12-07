@@ -140,6 +140,7 @@ def verify_loaded_service(root, service, base_sha, adapter_sha):
     """Support a local llama.cpp worker with mmap and a readable adapter inventory."""
     import os
     import psutil
+    import time
     from urllib.request import build_opener, ProxyHandler
 
     port = service["port"]
@@ -167,9 +168,14 @@ def verify_loaded_service(root, service, base_sha, adapter_sha):
     ):
         raise ValueError("worker does not own serving socket")
     # Verify the device/inode of the live mapped base, not just its pathname.
+    # Linux /proc/stat btime is rounded to whole seconds. Compare file times
+    # against a conservative lower bound from the high-resolution boot clock.
+    process_stat = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    boot_epoch = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    start_lower_bound = boot_epoch + int(process_stat[19]) / os.sysconf("SC_CLK_TCK")
     if (
         max(adapter_path.stat().st_ctime, base_path.stat().st_ctime)
-        >= proc.create_time()
+        >= start_lower_bound
     ):
         raise ValueError("worker predates the current model files")
     stat = base_path.stat()
