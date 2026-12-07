@@ -32,6 +32,8 @@ def trial_environment(root, output, plan, arm):
     policy = plan["joint_action_policy"]
     mode = {
         "capture": "off",
+        "native": "off",
+        "joint_off": "off",
         "resample": "off",
         "verified": "verified",
         "generic": "generic",
@@ -42,7 +44,12 @@ def trial_environment(root, output, plan, arm):
         root,
         output,
         digest(plan),
-        dict(policy, recall=recall),
+        dict(
+            policy,
+            recall=recall,
+            group_action_enabled=arm != "native",
+            protected_checks=plan["spec"]["protected_checks"],
+        ),
         {
             hashlib.sha256(task["prompt"].encode()).hexdigest(): dict(
                 namespace=task["namespace"],
@@ -59,7 +66,10 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     from scenesmith.scene_expert.slow_memory.paired import read_json
 
     receipts = list((folder / "joint_decisions").glob("*/offer.json"))
+    called = {c["function"]["name"] for c in trace["tool_calls"]}
     if not receipts:
+        if called.intersection({"inspect_joint_repair", "choose_joint_repair"}):
+            raise ValueError("joint tool invocation has no original offer receipt")
         return 0, False, False
     if len(receipts) != 1:
         raise ValueError("multiple joint decisions in one slot")
@@ -98,8 +108,23 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
         return turns[0]["request"]
 
     verify_call(offer, "inspect_joint_repair", {}, offer["offer"])
+
+    def received(request):
+        return any(
+            m.get("role") == "tool"
+            and m.get("tool_call_id") == offer["call_id"]
+            and json.loads(m["content"]) == offer["offer"]
+            for m in request["messages"]
+        )
+
     if not (directory / "choice.json").exists():
-        return 0, False, False
+        if "choose_joint_repair" in called:
+            raise ValueError("joint choice invocation has no original choice receipt")
+        return (
+            0,
+            False,
+            bool(offer["memory"]["text"] and any(received(t["request"]) for t in wire)),
+        )
     choice = read_json(directory / "choice.json")
     outcome = read_json(directory / "outcome.json")
     action = choice["action"]
@@ -117,12 +142,7 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
         dict(decision_id=identity, action=action),
         dict(decision_id=identity, outcome=outcome["reason"], tool_calls=count),
     )
-    if not any(
-        m.get("role") == "tool"
-        and m.get("tool_call_id") == offer["call_id"]
-        and json.loads(m["content"]) == offer["offer"]
-        for m in request["messages"]
-    ):
+    if not received(request):
         raise ValueError("choosing request did not receive the original offer")
     return (
         count,
@@ -184,11 +204,13 @@ def designer_tools(owner):
         state = json_value(scene.to_state_dict())
         before, proof = score_raw_candidate(scene, owner.cfg)
         legal = ["keep", "native_repair"]
-        try:
-            legal.append(propose(before, state)["operation"])
-            reason = "applicable"
-        except Abstain as exc:
-            reason = str(exc)
+        reason = "native_control"
+        if policy.get("group_action_enabled", True):
+            try:
+                legal.append(propose(before, state)["operation"])
+                reason = "applicable"
+            except Abstain as exc:
+                reason = str(exc)
         memory = retrieve(root, policy["recall"], task, legal)
         decision = digest(
             [settings["plan_sha"], task, digest(state), digest(before), policy]
@@ -268,6 +290,7 @@ def designer_tools(owner):
                 pending["before"],
                 max_calls=capacity,
                 deadline=deadline,
+                protected_checks=policy.get("protected_checks", ()),
             )
             if candidate is not None:
                 from scenesmith.scene_expert.slow_memory.paired_restoration import (

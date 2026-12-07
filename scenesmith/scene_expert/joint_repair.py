@@ -231,7 +231,16 @@ def propose(report: dict, state: dict) -> dict:
 
 
 def transact(
-    scene, cfg, before, *, max_calls, deadline, move=None, score=None, order=None
+    scene,
+    cfg,
+    before,
+    *,
+    max_calls,
+    deadline,
+    move=None,
+    score=None,
+    order=None,
+    protected_checks=(),
 ):
     """Work on a private restored scene. Return the only eligible replacement and receipt."""
     from scenesmith.scene_expert.slow_memory.paired_runtime import json_value
@@ -251,8 +260,13 @@ def transact(
         receipt["proposal"] = op
         before_inventory, before_witnesses = protection_inventory(before)
         receipt["protection_contract"] = dict(
-            keys=before_inventory, before=before_witnesses
+            keys=before_inventory,
+            before=before_witnesses,
+            assigned=list(protected_checks),
         )
+        for key in protected_checks:
+            if before_witnesses.get(key, {}).get("label") != "pass":
+                raise Abstain(f"assigned_protection_unverified:{key}")
         if len(op["members"]) > max_calls:
             raise Abstain("tool_budget")
         if move is None:
@@ -307,6 +321,9 @@ def transact(
         receipt["protection_contract"]["after"] = after_witnesses
         if before_inventory != after_inventory:
             raise Abstain("protection_inventory_changed")
+        for key in protected_checks:
+            if after_witnesses.get(key, {}).get("label") != "pass":
+                raise Abstain(f"assigned_protection_unverified:{key}")
         old, new = _labels(before), _labels(after)
         receipt["online_validation"] = dict(before=old, after=new, proof=proof)
 

@@ -25,11 +25,13 @@ from scenesmith.scenebenchmark_critic.core.surround import RULE
 
 SCHEMA = "sceneexpert.group_trial.v1"
 BATCH = "sceneexpert.group_batch.v1"
+EXECUTOR_PAIR = ["native", "joint_off"]
 ARM_SETS = {
     "checkpoint": (["capture"],),
     "scene": (["verified", "resample"],),
     "source": (["collect"],),
     "decision": (
+        EXECUTOR_PAIR,
         ["verified", "resample"],
         ["off", "similarity", "verified"],
         ["verified", "unrelated"],
@@ -340,17 +342,44 @@ def preflight(root, plan, *, live=True):
         raise ValueError("checkpoint assignment must capture a native decision")
     refs = plan["source_files"]
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    executor_only = plan["arm_order"] == EXECUTOR_PAIR
+    if executor_only and "joint_action_policy" not in plan:
+        raise ValueError("executor comparison requires a frozen joint action policy")
     if "joint_action_policy" in plan:
         from scenesmith.scene_expert.joint_decision import SOURCES
-        if (plan["kind"] not in {"checkpoint", "decision"} or
-            any(a not in {"capture", "verified", "resample", "erased", "generic"} for a in plan["arm_order"]) or
-            plan["budget"]["resample_slots"] != 4 or
-            plan["joint_action_policy"]["tool_calls"] > plan["budget"]["tool_calls"] or
-            plan["joint_action_policy"]["seconds"] > plan["budget"]["wall_seconds"]):
-            raise ValueError("joint comparison requires matched four-slot opportunities and bounded native cost")
-        idx = bound_json(root, plan["joint_action_policy"]["recall"]["bank"], "joint operation bank")
-        if idx["cohort"] != plan["cohort"] or idx["source_bank"] != plan["bank"]:
-            raise ValueError("joint sources differ from the assigned cohort or source bank")
+
+        if (
+            plan["kind"] not in {"checkpoint", "decision"}
+            or any(
+                a
+                not in {
+                    "capture",
+                    "verified",
+                    "resample",
+                    "erased",
+                    "generic",
+                    *EXECUTOR_PAIR,
+                }
+                for a in plan["arm_order"]
+            )
+            or plan["budget"]["resample_slots"] != 4
+            or plan["joint_action_policy"]["tool_calls"] > plan["budget"]["tool_calls"]
+            or plan["joint_action_policy"]["seconds"] > plan["budget"]["wall_seconds"]
+        ):
+            raise ValueError(
+                "joint comparison requires matched four-slot opportunities and bounded native cost"
+            )
+        recall = plan["joint_action_policy"]["recall"]
+        if executor_only and (recall.get("bank") or recall.get("source_families")):
+            raise ValueError("executor comparison requires a source-free recall policy")
+        if recall.get("bank") or any(
+            a in {"verified", "erased"} for a in plan["arm_order"]
+        ):
+            idx = bound_json(root, recall["bank"], "joint operation bank")
+            if idx["cohort"] != plan["cohort"] or idx["source_bank"] != plan["bank"]:
+                raise ValueError(
+                    "joint sources differ from the assigned cohort or source bank"
+                )
         required = required | SOURCES
     if not required.issubset({r["path"] for r in refs}):
         raise ValueError("missing code fingerprints")
@@ -432,7 +461,9 @@ def preflight(root, plan, *, live=True):
             or not 0 < b["model_context_tokens"] <= b["tokens"]
         ):
             raise ValueError("invalid preregistered sampling or token reservation")
-        if len(positive) < 2:
+        if executor_only and entries:
+            raise ValueError("executor comparison requires an empty frozen TRAIN bank")
+        if not executor_only and len(positive) < 2:
             raise ValueError("fewer than two independent positive TRAIN families")
         if (
             constraint["targets"].get("category") == "table"
@@ -956,7 +987,7 @@ def inspect(root, plan, sha, blind=None, *, verify_sources=False):
                     r["decision"]["labels"][i] is not None
                     for i in r["decision"]["execution_set"]
                 )
-                and r["decision"]["choice"]["index"] is not None
+                and r["decision"]["research_bounds"]["selected"] in ([0, 0], [1, 1])
             )
         )
         for r in arms.values()
@@ -1019,7 +1050,18 @@ def batch(root, path):
     if manifest["kind"] == "decision":
         from scenesmith.scene_expert.paired_inference import summarize_binary
 
-        contracts, pairs, times = [], [], {"verified": 0.0, "resample": 0.0}
+        executor_only = any(row["arm_order"] == EXECUTOR_PAIR for row in plans.values())
+        if executor_only and any(
+            row["arm_order"] != EXECUTOR_PAIR for row in plans.values()
+        ):
+            raise ValueError(
+                "executor and retrieval contrasts require separate batches"
+            )
+        baseline, treatment = (
+            EXECUTOR_PAIR if executor_only else ("resample", "verified")
+        )
+        primary_order = EXECUTOR_PAIR if executor_only else ["verified", "resample"]
+        contracts, pairs, times = [], [], {treatment: 0.0, baseline: 0.0}
         primary_families = set()
         controls, primary_inputs = {}, {}
         all_known = True
@@ -1041,6 +1083,7 @@ def batch(root, path):
                     "backbone",
                     "budget",
                     "source_files",
+                    "joint_action_policy",
                 )
             }
             if plan["arm_order"] == ["verified", "generic", "erased"]:
@@ -1052,7 +1095,7 @@ def batch(root, path):
                     for v in decisions.values()
                 ):
                     controls[family] = matched_inputs
-            if plan["arm_order"] != ["verified", "resample"]:
+            if plan["arm_order"] != primary_order:
                 continue
             if plan["task"]["family"] in primary_families:
                 raise ValueError("repeated primary family")
@@ -1069,12 +1112,14 @@ def batch(root, path):
                 ]
             )
             outcomes = []
-            for arm in ("resample", "verified"):
+            for arm in (baseline, treatment):
                 row = plans[plan["pair_id"]]["arms"][arm]
                 decision = row.get("decision") or {}
                 selected = decision.get("research_bounds", {}).get("selected")
                 outcomes.append(
-                    True if selected == [1, 1] else False if selected == [0, 0] else None
+                    True
+                    if selected == [1, 1]
+                    else False if selected == [0, 0] else None
                 )
                 costs = decision.get("costs", [])
                 known = (
@@ -1090,11 +1135,13 @@ def batch(root, path):
                 "primary families used incompatible bank, backbone, source, calibration or budget"
             )
         if pairs:
-            result["matched_hint_controls"] = controls == primary_inputs
+            result["matched_hint_controls"] = (
+                None if executor_only else controls == primary_inputs
+            )
             summary = summarize_binary(pairs)
             ratio = (
-                times["verified"] / times["resample"]
-                if all_known and times["resample"]
+                times[treatment] / times[baseline]
+                if all_known and times[baseline]
                 else None
             )
             result["primary"] = dict(
@@ -1108,11 +1155,14 @@ def batch(root, path):
                 and ratio is not None
                 and ratio <= 1.10
                 and all(
-                    plans[p]["arms"]["verified"]["decision"]["selected_protection"]
+                    plans[p]["arms"][treatment]["decision"]["selected_protection"]
                     == "pass"
-                    and plans[p]["arms"]["verified"]["decision"]["hint_delivered"]
+                    and (
+                        executor_only
+                        or plans[p]["arms"][treatment]["decision"]["hint_delivered"]
+                    )
                     for p in plans
-                    if plans[p]["arm_order"] == ["verified", "resample"]
+                    if plans[p]["arm_order"] == primary_order
                 )
             )
     if manifest["kind"] == "scene":

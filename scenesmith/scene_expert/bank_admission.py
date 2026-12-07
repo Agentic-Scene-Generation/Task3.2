@@ -86,14 +86,17 @@ def checked_contract(plan: dict, cohort: dict) -> dict:
     return expected
 
 
-def _held_out_targets(root: Path, plan: dict, cohort: dict) -> list[dict]:
+def _held_out_targets(
+    root: Path, plan: dict, cohort: dict, *, original=None
+) -> list[dict]:
     from scenesmith.scene_expert.policy_pair import (
         _rows,
         _verified_file,
         _validate_member,
     )
 
-    original = _rows(_verified_file(root, plan["original_csv"]))
+    if original is None:
+        original = _rows(_verified_file(root, plan["original_csv"]))
     members = cohort["cases"]
     if len(members) != {"development": 4, "confirmation": 20}[cohort["phase"]]:
         raise ValueError("source isolation requires the entire frozen cohort")

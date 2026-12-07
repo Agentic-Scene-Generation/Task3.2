@@ -8,9 +8,102 @@ from pathlib import Path
 
 import pytest
 
-from scenesmith.scene_expert.group_census import SOURCE, official_rows
+from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
 from scenesmith.scene_expert.joint_release import audit_split_rows
 from scenesmith.scene_expert.research_endpoint import research_view
+
+
+def test_executor_only_source_free_preflight_still_requires_calibration(tmp_path):
+    from scenesmith.scene_expert import group_trial as trial
+    from scenesmith.scene_expert.group_census import census
+    from scenesmith.scene_expert.joint_decision import SOURCES
+
+    def frozen(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return trial.reference(tmp_path, path)
+
+    csv = tmp_path / SOURCE
+    csv.parent.mkdir(parents=True)
+    csv.write_bytes(SOURCE.read_bytes())
+    row = next(r for r in census(csv)["candidates"] if r["task_id"] == "411")
+    task = dict(
+        namespace=row["namespace"],
+        task_id="411",
+        prompt=row["description"],
+        raw_row_sha256=row["raw_row_sha256"],
+        family="cpu-fixture",
+        split="development",
+        exposure="development",
+    )
+    rule = dict(
+        constraint_id="ring",
+        relation="surround",
+        stage="furniture",
+        source="explicit_prompt",
+        strength="hard",
+        evidence_span="six triangular stools surrounding it",
+        subjects={"category": "stool", "count": 6},
+        targets={"category": "puzzle_table"},
+    )
+    refs = []
+    for name in sorted(trial.CODE | SOURCES):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((Path.cwd() / name).read_bytes())
+        refs.append(trial.reference(tmp_path, path))
+    for arms, expected in [
+        (trial.EXECUTOR_PAIR, "calibration slices"),
+        (["verified", "resample"], "two independent positive"),
+    ]:
+        cohort = frozen(
+            "roster.json",
+            dict(
+                tasks=[task], assignments={"pair": ["decision", task["family"], arms]}
+            ),
+        )
+        bank = frozen(
+            "bank.json",
+            dict(schema_version="sceneexpert.group_bank.v1", cohort=cohort, entries=[]),
+        )
+        plan = dict(
+            schema_version=trial.SCHEMA,
+            kind="decision",
+            pair_id="pair",
+            arm_order=arms,
+            cohort=cohort,
+            task=task,
+            bank=bank,
+            source_files=refs,
+            calibration=frozen("calibration.json", {"slices": []}),
+            endpoint="http://127.0.0.1:8100/v1",
+            backbone={
+                "base_model_alias": trial.EXPECTED_MODEL,
+                "base_model_sha256": "2" * 64,
+            },
+            spec=dict(
+                rule=trial.RULE,
+                constraint_id="ring",
+                constraint=rule,
+                protected_checks=["aisle"],
+                official_group=row["groups"][0]["original"],
+            ),
+            budget=dict(
+                tokens=256,
+                model_calls=16,
+                tool_calls=32,
+                wall_seconds=60,
+                resample_slots=4,
+                hint_chars=200,
+                required_free_bytes=1,
+                seeds=[1, 2, 3, 4],
+                model_context_tokens=32,
+            ),
+        )
+        if arms == trial.EXECUTOR_PAIR:
+            plan["joint_action_policy"] = dict(tool_calls=7, seconds=40, recall={})
+        with pytest.raises(ValueError, match=expected):
+            trial.preflight(tmp_path, plan, live=False)
 
 
 def test_whole_cohort_and_missing_training_identity(tmp_path):
@@ -25,12 +118,13 @@ def test_whole_cohort_and_missing_training_identity(tmp_path):
         for i in (1, 2)
     ]
     path = tmp_path / "train.jsonl"
+    official = {"4": {"ID": "4", "Description": "Source prompt"}}
     source = dict(
         namespace="sceneeval500",
         dataset_task_id=4,
         family="new",
         task_id="native",
-        raw_row_sha256="f" * 64,
+        raw_row_sha256=row_sha256(official["4"]),
         split="train",
     )
 
@@ -42,7 +136,7 @@ def test_whole_cohort_and_missing_training_identity(tmp_path):
             provenance=dict(roster_binding=binding),
         )
         path.write_text(json.dumps(row))
-        return audit_split_rows(path, "train", targets)
+        return audit_split_rows(path, "train", targets, official_rows=official)
 
     assert check({}) == 1
     for patch in (
@@ -54,6 +148,9 @@ def test_whole_cohort_and_missing_training_identity(tmp_path):
     ):
         with pytest.raises(ValueError, match="train row 1"):
             check(patch)
+    targets[1]["prompt_sha256"] = hashlib.sha256(b"Source prompt").hexdigest()
+    with pytest.raises(ValueError, match="overlaps evaluation family held-2"):
+        check({})
 
 
 @pytest.mark.parametrize("identifier,count", [("407", 1), ("477", 4)])
@@ -79,10 +176,16 @@ def test_official_clauses_survive_whitespace(identifier, count):
 
 
 @pytest.mark.parametrize(
-    "hit,action", [(False, "keep"), (True, "rigid_front_clearance.v1")]
+    "arm,action,hit",
+    [
+        ("joint_off", "keep", False),
+        ("native", "native_repair", False),
+        ("verified", "rigid_front_clearance.v1", True),
+        ("verified", "rigid_front_clearance.v1", False),
+    ],
 )
 def test_assigned_furniture_tools_with_exposed_snapshot(
-    tmp_path, monkeypatch, hit, action
+    tmp_path, monkeypatch, arm, action, hit
 ):
     root = Path.cwd()
     if not (
@@ -93,9 +196,10 @@ def test_assigned_furniture_tools_with_exposed_snapshot(
     from omegaconf import OmegaConf
     from scenesmith.agent_utils.room import RoomScene
     from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
-    from scenesmith.scene_expert.joint_decision import decision_environment, slot_action
+    from scenesmith.scene_expert.joint_decision import trial_environment, slot_action
     from scenesmith.scene_expert.joint_replay import exposed_plan
-    from scenesmith.scene_expert.slow_memory.paired import read_json, digest
+    from scenesmith.scene_expert.slow_memory.paired import read_json
+    from scenesmith.scene_expert.group_capture import reference
 
     plan = exposed_plan(root)
     task = plan["task"]
@@ -110,27 +214,59 @@ def test_assigned_furniture_tools_with_exposed_snapshot(
     scene.restore_from_state_dict(deepcopy(read_json(raw)))
     prompt = snap["scene_attributes"]["scene_expert_original_description"]
     scene.scene_expert_original_description = prompt
-    policy = dict(seconds=600, tool_calls=7, recall={"arm": "off"})
-    if hit:
-        # Exercise a hit at the real consumer. The supplied index result is synthetic.
-        def fixture_hit(root, spec, task, legal):
-            return dict(
-                reason="fixture_hit",
-                order=[legal[-1], *legal[:-1]],
-                text="CPU fixture hint",
-            )
+    policy = dict(seconds=600, tool_calls=7, recall={})
+    assigned_checks = []
+    if arm == "verified":
 
-        monkeypatch.setattr(
-            "scenesmith.scene_expert.joint_decision.retrieve", fixture_hit
+        def frozen(name, data):
+            path = tmp_path / name
+            path.write_text(json.dumps(data))
+            return reference(tmp_path, path)
+
+        recipient = dict(
+            task,
+            task_id=str(task["id"]),
+            family="fixture-recipient",
+            raw_row_sha256=task["row_sha256"],
         )
+        source = dict(
+            family="fixture-source", task_id="123", namespace="fixture", split="train"
+        )
+        entry = dict(
+            task=source, window={"sha256": "b" * 64}, independent_review="CPU fixture"
+        )
+        index = frozen(
+            "index.json",
+            dict(
+                schema_version="sceneexpert.joint_experience_index.v1",
+                cohort=frozen("roster.json", {"tasks": [recipient, source]}),
+                entries=[entry] if hit else [],
+            ),
+        )
+        policy["recall"] = dict(bank=index, source_families=[source["family"]])
+        # Exercise real ranking and delivery. Only source execution provenance is simulated.
+        monkeypatch.setattr(
+            "scenesmith.scene_expert.joint_memory.verified_operation",
+            lambda *_: {"operation": "rigid_front_clearance.v1"},
+        )
+        if not hit:
+            assigned_checks = ["unobserved-assigned-check"]
     monkeypatch.setenv(
         "SCENEEXPERT_JOINT_DECISION",
-        decision_environment(
-            root,
+        trial_environment(
             tmp_path,
-            digest(plan),
-            policy,
-            {hashlib.sha256(prompt.encode()).hexdigest(): task},
+            tmp_path,
+            dict(
+                joint_action_policy=policy,
+                spec={"protected_checks": assigned_checks},
+                task=dict(
+                    task,
+                    prompt=prompt,
+                    task_id=task["id"],
+                    raw_row_sha256=task["row_sha256"],
+                ),
+            ),
+            arm,
         ),
     )
     registry = FurnitureTools(scene, None, OmegaConf.create(snap["cfg"])).tools
@@ -161,10 +297,24 @@ def test_assigned_furniture_tools_with_exposed_snapshot(
 
     offer = invoke("inspect_joint_repair", {})
     assert bool(offer["hint"]) == hit
+    assert ("rigid_front_clearance.v1" in offer["options"]) == (arm != "native")
     reply = invoke(
         "choose_joint_repair", dict(decision_id=offer["decision_id"], action=action)
     )
-    assert reply["outcome"] == ("protected_improvement" if hit else "keep")
+    expected = (
+        "assigned_protection_unverified:unobserved-assigned-check"
+        if assigned_checks
+        else action
+    )
+    assert reply["outcome"] == ("protected_improvement" if hit else expected)
+    if arm == "verified":
+        record = read_json(next((tmp_path / "joint_decisions").glob("*/offer.json")))
+        assert record["memory"]["reason"] == (
+            "verified" if hit else "no_eligible_experience"
+        )
+        if hit:
+            assert record["memory"]["source_family"] == "fixture-source"
+            assert offer["options"][0] == action
     (tmp_path / "http_bodies.json").write_text(json.dumps(wire))
     assert slot_action(tmp_path, trace) == (
         (7, True, True) if hit else (0, False, False)

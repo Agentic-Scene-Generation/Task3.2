@@ -62,9 +62,12 @@ def checkpoint_files(directory: Path) -> dict:
     return {p.name: file_hash(p) for p in files}
 
 
-def audit_split_rows(path: Path, split: str, targets: list[dict]) -> int:
+def audit_split_rows(
+    path: Path, split: str, targets: list[dict], *, official_rows: dict
+) -> int:
     """Check every exposed row against every member of the frozen evaluation cohort."""
     from scenesmith.scene_expert.replay_provenance import overlaps_target
+    from scenesmith.scene_expert.group_census import row_sha256
 
     count = 0
     for line_no, line in enumerate(path.read_bytes().splitlines(), 1):
@@ -90,8 +93,18 @@ def audit_split_rows(path: Path, split: str, targets: list[dict]) -> int:
                 f"{split} row {line_no}: missing or inconsistent roster identity"
             )
         source = dict(binding, case_id=number, family=family.strip().casefold())
+        prompt_sha = None
+        if binding["namespace"] == "sceneeval500":
+            original = official_rows.get(str(number))
+            if original is None or row_sha256(original) != binding["raw_row_sha256"]:
+                raise ValueError(
+                    f"{split} row {line_no}: official row identity differs"
+                )
+            prompt_sha = hashlib.sha256(original["Description"].encode()).hexdigest()
         for target in targets:
-            if overlaps_target(source, target["family"].strip().casefold(), target):
+            if prompt_sha == target["prompt_sha256"] or overlaps_target(
+                source, target["family"].strip().casefold(), target
+            ):
                 raise ValueError(
                     f"{split} row {line_no} overlaps evaluation family {target['family']} "
                     f"or task {target['namespace']}/{target['case_id']} ({target['raw_row_sha256']})"
@@ -146,8 +159,11 @@ def validate_release(root: Path, plan: dict, runtime: dict, *, live=False) -> di
     ):
         raise ValueError("release pairs differ from the selected training rows")
     cohort = bound_json(root, plan["cohort_manifest"], "frozen evaluation cohort")
-    targets = _held_out_targets(root, plan, cohort)
-    audit_split_rows(train_rows, "train", targets)
+    from scenesmith.scene_expert.policy_pair import _rows, _verified_file
+
+    official = _rows(_verified_file(root, plan["original_csv"]))
+    targets = _held_out_targets(root, plan, cohort, original=official)
+    audit_split_rows(train_rows, "train", targets, official_rows=official)
     # Final confirmation also excludes validation exposures, regardless of whether
     # the trainer reports selecting its last checkpoint or a validation optimum.
     if cohort["phase"] == "confirmation" and train["dataset_snapshot"].get(
@@ -161,7 +177,10 @@ def validate_release(root: Path, plan: dict, runtime: dict, *, live=False) -> di
         from scenesmith.scene_expert.replay_provenance import bound_file
 
         audit_split_rows(
-            bound_file(root, ref, "validation exposure"), "validation", targets
+            bound_file(root, ref, "validation exposure"),
+            "validation",
+            targets,
+            official_rows=official,
         )
     if (
         conversion.get("input_base_files") != train["training_base_files"]
