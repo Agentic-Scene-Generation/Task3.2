@@ -108,6 +108,11 @@ class NativeOriginals:
             if (slot / report_ref).resolve() != files["report"].resolve():
                 return None, "pareto_native_report_identity_mismatch"
             report = json.loads(content["report"])
+            from scenesmith.scene_expert.research_endpoint import preference_blocker
+
+            blocked = preference_blocker(report)
+            if blocked:
+                return None, blocked
             obligations, reason = obligation_audit(report)
             if reason:
                 return None, reason
