@@ -308,3 +308,12 @@ with open(sys.argv[1],'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ
     finally:
         child.terminate()
         child.wait(timeout=10)
+
+
+def test_sealed_abstention_is_a_known_failure_even_with_missing_endpoints():
+    from scenesmith.scene_expert.group_decision import outcome_bounds
+
+    assert outcome_bounds([True, None], None)["selected"] == [0, 1]
+    b = outcome_bounds([True, None], None, confirmed_no_choice=True)
+    assert b["selected"] == [0, 0] and b["selection_loss"] == [1, 1]
+    assert outcome_bounds([False, None], 1)["selected"] == [0, 1]

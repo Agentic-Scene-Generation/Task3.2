@@ -22,7 +22,7 @@ from scenesmith.scene_expert.slow_memory.paired import (
 )
 
 
-def outcome_bounds(labels: list, selected: int | None) -> dict:
+def outcome_bounds(labels: list, selected: int | None, *, confirmed_no_choice: bool = False) -> dict:
     """Sharp binary bounds, preserving S <= O even when the selection is unknown."""
     if (
         not labels
@@ -34,10 +34,13 @@ def outcome_bounds(labels: list, selected: int | None) -> dict:
         type(selected) is not int or not 0 <= selected < len(labels)
     ):
         raise ValueError("selection is outside the scheduled slots")
+    if confirmed_no_choice and selected is not None:
+        raise ValueError("a confirmed abstention cannot also select a slot")
     points = set()
     for complete in product(*[(0, 1) if x is None else (int(x),) for x in labels]):
         oracle = max(complete)
-        for s in [complete[selected]] if selected is not None else {0, *complete}:
+        possible = [complete[selected]] if selected is not None else [0] if confirmed_no_choice else {0, *complete}
+        for s in possible:
             points.add((oracle, s, 1 - oracle, oracle - s))
     return {
         key: [min(v), max(v)]
@@ -315,6 +318,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
 
     choice = read_json(output / "choice.json")
     labels, costs, protections, executed = [], [], [], []
+    research_labels = []
     arm = read_json(output / "launch.json")["arm"]
     wall_limit = min(
         plan["budget"]["wall_seconds"],
@@ -479,6 +483,10 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
             remaining["tokens"] = 0
         if not not_started:
             executed.append(i)
+        # Physical results outside an established budget cannot buy a research success.
+        # A failed/unreadable worker can still leave an unknown outcome.
+        over_budget = receipt.get("exit_code") == 0 and min(remaining.values()) < 0
+        research_labels.append(False if not_started or over_budget or receipt.get("exit_code")==124 else label)
         labels.append(label)
         protections.append(protection)
     if actual_choice != choice["index"]:
@@ -497,6 +505,8 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         choice=choice,
         hint_delivered=bool(prefix and selection["text"]),
         prefix_sha256=prefix,
+        research_bounds=outcome_bounds(research_labels, actual_choice, confirmed_no_choice=actual_choice is None),
+        research_slot_labels=research_labels,
         planned_slots=n,
         execution_set=executed,
         bounds=(
