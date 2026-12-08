@@ -98,7 +98,11 @@ def inspect_policy_batch(root: Path, batch_path: Path) -> dict:
             start=plan.get("start_mode"),
         )
         identity = (retrieval, matched, recall)
-        if policies and policies[0] != identity:
+        if (
+            policies
+            and policies[0] != identity
+            and (retrieval is not None or policies[0][0] is not None)
+        ):
             raise ValueError(
                 "mixed retrieval, weights, source or opportunity budgets in one batch"
             )

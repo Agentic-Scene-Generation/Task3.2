@@ -34,6 +34,8 @@ def measure(report: dict, state: dict, spec: dict) -> dict:
     result = dict(
         target="unknown",
         guard="unknown",
+        protections={},
+        guard_bindings={},
         subject=None,
         witness=None,
         reason="unverified",
@@ -61,17 +63,24 @@ def measure(report: dict, state: dict, spec: dict) -> dict:
         k for k in objects if indexed[k]["category"] == target["subject_category"]
     ]
     try:
-        _, witnesses = protection_inventory(report)
+        identities, witnesses = protection_inventory(report)
         historical = endpoint(report, state, spec)
-        guards = [historical["target"], historical["physics"]]
-        guards.extend(
-            witnesses.get(k, {}).get("label", "unknown")
+        checks = {
+            k: witnesses.get(k, {}).get("label", "unknown")
             for k in spec["protected_checks"]
+        }
+        result["protections"] = dict(
+            angle=historical["native_angle"],
+            distance=historical["use_distance"],
+            physics=historical["physics"],
+            assigned=checks,
         )
+        result["guard_bindings"] = {k: digest(identities.get(k)) for k in checks}
+        guards = [historical["target"], historical["physics"], *checks.values()]
         result["guard"] = (
-            "fail"
-            if "fail" in guards
-            else "pass" if all(x == "pass" for x in guards) else "unknown"
+            "unknown"
+            if any(x not in {"pass", "fail"} for x in guards)
+            else "fail" if "fail" in guards else "pass"
         )
         result["historical_group"] = historical["target"]
         if not subjects:
@@ -124,15 +133,26 @@ def transition(before: dict, after: dict) -> dict:
     )
     known = (
         same
+        and before["guard_bindings"] == after["guard_bindings"]
         and a in {"pass", "fail", "absent"}
         and b in {"pass", "fail", "absent"}
         and (a == "absent") == (b == "absent")
         and all(x["guard"] in {"pass", "fail"} for x in (before, after))
     )
-    triggered = a == "fail" if a != "unknown" else None
+    triggered = eligible(before)
     harmed = (a == "pass" and b == "fail") or (
         before["guard"] == "pass" and after["guard"] == "fail"
     )
+    if known:
+        pre, post = before["protections"], after["protections"]
+        harmed |= any(
+            pre[k] == "pass" and post[k] == "fail"
+            for k in ("angle", "distance", "physics")
+        )
+        harmed |= any(
+            v == "pass" and post["assigned"].get(k) == "fail"
+            for k, v in pre["assigned"].items()
+        )
     return dict(
         before=before,
         after=after,
@@ -146,6 +166,13 @@ def transition(before: dict, after: dict) -> dict:
         harm=harmed if known else None,
         retained_quality=(b == "pass" and after["guard"] == "pass") if known else None,
     )
+
+
+def eligible(state: dict) -> bool | None:
+    """Condition on a failing target and passing safeguards measured before the choice."""
+    if state["target"] in {"pass", "absent"} or state["guard"] == "fail":
+        return False
+    return True if state["target"] == "fail" and state["guard"] == "pass" else None
 
 
 def summarize(rows: list) -> dict:

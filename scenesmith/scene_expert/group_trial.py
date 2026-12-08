@@ -529,6 +529,12 @@ def preflight(root, plan, *, live=True):
             root, plan["calibration"], "TRAIN geometry calibration"
         )
         validate_calibration(root, cohort, spec, calibration)
+        if plan.get("purpose") == "reviewed_train_choice" and (
+            b["tokens"] // 4 < b["model_context_tokens"]
+            or b["model_calls"] // 4 < 2
+            or b["tool_calls"] // 4 < 2
+        ):
+            raise ValueError("each TRAIN slot must afford a menu and choice")
         if executor_only and (live or "repair_target" in spec):
             from scenesmith.scene_expert.repair_endpoint import target_contract
 
@@ -1049,6 +1055,14 @@ def inspect(root, plan, sha, blind=None, *, verify_sources=False):
                 r["captured"]
                 if plan["kind"] == "checkpoint"
                 else r["decision"]["accounted"]
+                and (
+                    "repair_target" not in plan["spec"]
+                    or bool(
+                        (r["decision"].get("repair_grade") or {}).get(
+                            "result_state_verified"
+                        )
+                    )
+                )
                 and all(
                     r["decision"]["labels"][i] is not None
                     for i in r["decision"]["execution_set"]
@@ -1081,6 +1095,8 @@ def inspect(root, plan, sha, blind=None, *, verify_sources=False):
 def batch(root, path):
     manifest = read_json(path)
     cohort = bound_json(root, manifest["cohort"], "batch roster")
+    training = set(cohort.get("train_choice_assignments", []))
+    training_batch = manifest.get("purpose") == "reviewed_train_choice"
     plans = {}
     uids, workers = set(), set()
     for ref in manifest["plans"]:
@@ -1092,6 +1108,10 @@ def batch(root, path):
             raise ValueError("duplicate allocation or incompatible cohort")
         if p["kind"] != manifest["kind"]:
             raise ValueError("batch kind differs from allocation")
+        if (p["pair_id"] in training) != training_batch or (
+            (p.get("purpose") == "reviewed_train_choice") != training_batch
+        ):
+            raise ValueError("TRAIN sources cannot enter a development comparison")
         review_ref = manifest.get("blinded_reviews", {}).get(p["pair_id"])
         review = (
             bound_file(root, review_ref, "batch blind review") if review_ref else None
@@ -1107,12 +1127,16 @@ def batch(root, path):
                 workers.add(worker)
         plans[p["pair_id"]] = row
     if not plans or set(plans) != {
-        k for k, v in cohort["assignments"].items() if v[0] == manifest["kind"]
+        k
+        for k, v in cohort["assignments"].items()
+        if v[0] == manifest["kind"] and (k in training) == training_batch
     }:
         raise ValueError("batch omits or substitutes a frozen assignment")
     result = dict(plans=plans, ready=all(row["ready"] for row in plans.values()))
     if manifest.get("schema_version") != BATCH:
         raise ValueError("unsupported group batch schema")
+    if training_batch:
+        return dict(result, purpose="reviewed_train_choice")
     if manifest["kind"] == "decision":
         from scenesmith.scene_expert.paired_inference import summarize_binary
 

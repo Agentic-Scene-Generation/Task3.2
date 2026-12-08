@@ -95,6 +95,17 @@ def reconstruct(root: Path, plan_ref: dict, arm: str, index: int) -> dict:
         ):
             raise ValueError("ordinary repair lacks a verified native mutation")
     allocation = read_json(out / "allocation.json")
+    reservation = read_json(slot / "reservation.json")
+    sampling_seed = reservation.pop("seed")
+    preceding = wire[: wire.index(turn)]
+    remaining = dict(reservation)
+    for prior in preceding:
+        response = prior["response"]
+        remaining["model_calls"] -= 1
+        remaining["tokens"] -= response["usage"]["total_tokens"]
+        remaining["tool_calls"] -= len(
+            response["choices"][0]["message"].get("tool_calls") or []
+        )
     originals = {
         name: reference(root, slot / name)
         for name in (
@@ -121,8 +132,10 @@ def reconstruct(root: Path, plan_ref: dict, arm: str, index: int) -> dict:
         unit=unit,
         grade=grade,
         completion=message,
+        sampling_seed=sampling_seed,
         opportunity=dict(
-            slot=read_json(slot / "reservation.json"),
+            slot=reservation,
+            remaining_at_choice=remaining,
             policy=unit["budget"],
             allocation=plan["budget"],
             backbone=plan["backbone"],
@@ -154,16 +167,20 @@ def reviewed(root: Path, entry: dict) -> dict:
 def preference(a: dict, b: dict) -> dict | None:
     """Adjudicate two reconstructed choices; only the choice turn is a completion."""
     x, y = a["unit"], b["unit"]
+    def prefix(unit):
+        # The assigned sampling seed affects the draw, not the decision input tokens.
+        return {k: v for k, v in unit["request"].items() if k != "seed"}
+
     if (
-        a["task"] != b["task"]
+        x["action_selected"] is None
+        or y["action_selected"] is None
+        or a["task"] != b["task"]
         or a["cohort"] != b["cohort"]
         or a["spec"] != b["spec"]
         or a["opportunity"] != b["opportunity"]
         or x["action_selected"] == y["action_selected"]
-        or any(
-            x[k] != y[k]
-            for k in ("before", "report_before", "menu", "request", "budget")
-        )
+        or prefix(x) != prefix(y)
+        or any(x[k] != y[k] for k in ("before", "report_before", "menu", "budget"))
         or any(
             not q["grade"]["result_state_verified"]
             or q["grade"]["before"]["guard"] != "pass"

@@ -134,6 +134,16 @@ def _decision_hint(root, plan, bank, arm, objects, tools):
     return select_hints(root, plan, bank, arm, objects, tools)
 
 
+def reservation_for(plan, remaining, seed):
+    """Reserve equal independent sampling opportunities for signed TRAIN choice sources."""
+    budget = plan["budget"]
+    balance = dict(remaining)
+    if plan.get("purpose") == "reviewed_train_choice":
+        for key in balance:
+            balance[key] = min(balance[key], budget[key] // budget["resample_slots"])
+    return dict(balance, seed=seed, model_context_tokens=budget["model_context_tokens"])
+
+
 def decision_run(
     root: Path,
     plan: dict,
@@ -201,11 +211,7 @@ def decision_run(
         seed = budget["seeds"][i]
         write_json(
             slot / "reservation.json",
-            dict(
-                remaining,
-                seed=seed,
-                model_context_tokens=budget["model_context_tokens"],
-            ),
+            reservation_for(plan, remaining, seed),
         )
         write_json(slot / "A/first_request.json", dict(wire, seed=seed))
         copy_scene_tree(source / "input_scene", slot / "input_scene")
@@ -292,7 +298,10 @@ def decision_run(
             )
             if (
                 decision_index is None
-                and facts.get("action_selected")
+                and (
+                    facts.get("action_selected")
+                    or ("repair_target" in plan["spec"] and actions)
+                )
                 and complete
                 and facts["tokens"] is not None
                 and min(remaining.values()) >= 0
@@ -399,7 +408,11 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     repair_choices = {}
     repair = "repair_target" in plan["spec"]
     if repair:
-        from scenesmith.scene_expert.repair_endpoint import measure, transition
+        from scenesmith.scene_expert.repair_endpoint import (
+            eligible,
+            measure,
+            transition,
+        )
 
         initial = measure(observation, original["state"], plan["spec"])
     accounted = True
@@ -415,11 +428,8 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
             dest = folder / "B"
             wire = read_json(dest / "first_request.json")
             seed = plan["budget"]["seeds"][i]
-            if read_json(folder / "reservation.json") != dict(
-                remaining,
-                seed=seed,
-                model_context_tokens=plan["budget"]["model_context_tokens"],
-            ):
+            reservation = reservation_for(plan, remaining, seed)
+            if read_json(folder / "reservation.json") != reservation:
                 raise ValueError(
                     "slot reservation differs from remaining native budget"
                 )
@@ -498,6 +508,10 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 measured["tool_calls"] += inner
             if any(receipt.get(k) != v for k, v in measured.items()):
                 raise ValueError("slot usage differs from native result")
+            if plan.get("purpose") == "reviewed_train_choice" and any(
+                measured[k] is None or measured[k] > reservation[k] for k in remaining
+            ):
+                accounted = False
             accounted &= usage_ok
             if usage_ok:
                 for key, val in measured.items():
@@ -517,7 +531,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
             report = read_json(dest / "report.json")
             if (
                 "joint_action_policy" in plan
-                and unit["action_selected"]
+                and (unit["action_selected"] or (repair and actions))
                 and accounted
                 and complete
                 and min(remaining.values()) >= 0
@@ -527,30 +541,31 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 if repair:
                     grade = transition(initial, measure(report, raw, plan["spec"]))
                     grade["action_selected"] = unit["action_selected"]
-                    same_start = unit["before"] == digest(original["state"]) and unit[
-                        "report_before"
-                    ] == digest(observation)
-                    final_bound = unit["after"] == digest(raw)
-                    if (
-                        not same_start
-                        or (
-                            unit["action_selected"] == "keep"
-                            and (actions or unit["before"] != digest(raw))
+                    if unit["action_selected"]:
+                        from scenesmith.scene_expert.joint_decision import (
+                            verify_choice_states,
                         )
-                        or (
-                            not final_bound
-                            and not (
-                                unit["action_selected"] == "native_repair" and actions
+
+                        valid = verify_choice_states(
+                            folder,
+                            unit,
+                            original["state"],
+                            initial,
+                            raw,
+                            plan["spec"],
+                            actions,
+                            trace,
+                        )
+                        if not valid:
+                            grade.update(
+                                result_state_verified=False,
+                                rescued=None,
+                                harm=None,
+                                retained_quality=None,
+                                reason="choice_state_mismatch",
                             )
-                        )
-                    ):
-                        grade.update(
-                            result_state_verified=False,
-                            rescued=None,
-                            harm=None,
-                            retained_quality=None,
-                            reason="choice_state_mismatch",
-                        )
+                    else:
+                        grade["action_selected"] = "ordinary_native_tools"
                     repair_choices[str(i)] = grade
                     if i == decision_index:
                         repair_grade = grade
@@ -602,8 +617,27 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         min(remaining.values()) >= 0
         and choice["elapsed_sec"] <= plan["budget"]["wall_seconds"]
     )
+    if repair and repair_grade is None:
+        # When every dispatch is accounted and the selector retained the original,
+        # that same measured checkpoint is the delivered state.
+        if accounted and actual_choice is None:
+            repair_grade = dict(transition(initial, initial), action_selected=None)
+        else:
+            repair_grade = dict(
+                before=initial,
+                triggered=eligible(initial),
+                result_state_verified=False,
+                rescued=None,
+                harm=None,
+                retained_quality=None,
+                action_selected=None,
+            )
+    if repair_grade and not accounted:
+        repair_grade.update(
+            result_state_verified=False, rescued=None, harm=None, retained_quality=None
+        )
     return dict(
-        repair_grade=repair_grade if accounted else None,
+        repair_grade=repair_grade,
         repair_choices=repair_choices if accounted else {},
         labels=labels,
         selected_protection=(

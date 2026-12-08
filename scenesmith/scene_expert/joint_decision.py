@@ -163,7 +163,8 @@ def choice_evidence(folder: Path, trace: dict) -> dict:
             or [c["arguments"]["object_id"] for c in outcome["calls"]]
             != proposal["members"]
             or any(c["result"].get("success") is not True for c in outcome["calls"])
-            or outcome["candidate_sha256"] != outcome["resulting_state_sha256"]
+            or outcome["candidate_sha256"]
+            != outcome["online_validation"]["proof"]["raw_state_sha256"]
         ):
             raise ValueError("compound choice differs from its native execution")
     request = verify_call(
@@ -197,6 +198,48 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     """Summarize the verified SDK unit using the historical accounting interface."""
     row = choice_evidence(folder, trace)
     return row["inner_moves"], row["adopted"], row["delivered"]
+
+
+def verify_choice_states(folder, unit, expected, initial, final, spec, actions, trace):
+    """Bind the returned option and subsequent native actions to independently scored states."""
+    from scenesmith.scene_expert.repair_endpoint import measure
+    from scenesmith.scene_expert.slow_memory.paired import read_json
+    from scenesmith.scene_expert.slow_memory.paired_restoration import (
+        equivalent_restored_state,
+    )
+
+    (directory,) = (folder / "joint_decisions").glob("*/offer.json")
+    directory = directory.parent
+    before = read_json(directory / "observed_state.json")
+    report = read_json(directory / "observed_report.json")
+    selected = read_json(directory / "selected_state.json")
+    if (digest(before), digest(report), digest(selected)) != (
+        unit["before"],
+        unit["report_before"],
+        unit["after"],
+    ):
+        raise ValueError("choice state originals differ from their receipts")
+    observed = measure(report, before, spec)
+    if any(
+        observed[k] != initial[k] for k in ("target", "guard", "subject", "witness")
+    ):
+        return False
+    try:
+        equivalent_restored_state(expected, before)
+        option = unit["action_selected"]
+        if option == "native_repair" and actions:
+            ids = [c["id"] for c in trace["tool_calls"]]
+            return all(
+                ids.index(a.call_id) > ids.index(unit["call_id"]) for a in actions
+            )
+        if actions:
+            return False
+        if option == "keep":
+            equivalent_restored_state(before, selected)
+        equivalent_restored_state(selected, final)
+    except ValueError:
+        return False
+    return True
 
 
 def decision_environment(root, output, plan_sha, policy, tasks):
@@ -291,6 +334,9 @@ def designer_tools(owner):
         )
         folder = Path(settings["output"]) / "joint_decisions" / str(task["id"])
         folder.mkdir(parents=True, exist_ok=False)
+        if measured is not None:
+            publish_once(folder / "observed_state.json", state)
+            publish_once(folder / "observed_report.json", before)
         publish_once(
             folder / "offer.json",
             dict(
@@ -386,6 +432,10 @@ def designer_tools(owner):
             else "designer_option"
         )
         publish_once(folder / "outcome.json", receipt)
+        if "repair_spec" in policy:
+            publish_once(
+                folder / "selected_state.json", json_value(scene.to_state_dict())
+            )
         return json.dumps(
             dict(
                 decision_id=decision_id,
