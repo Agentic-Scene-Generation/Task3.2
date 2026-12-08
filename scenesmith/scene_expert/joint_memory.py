@@ -59,7 +59,9 @@ def recognize(before, after, first, last):
     return proposal
 
 
-def retrieve(root: Path, specification: dict, task: dict, legal: list[str]) -> dict:
+def retrieve(
+    root: Path, specification: dict, task: dict, legal: list[str], *, measured=None
+) -> dict:
     """Rank only existing opportunities using independently signed TRAIN originals."""
     arm = specification["arm"]
     if arm not in {"off", "verified", "erased", "generic"} or len(set(legal)) != len(
@@ -105,8 +107,19 @@ def retrieve(root: Path, specification: dict, task: dict, legal: list[str]) -> d
         op = verified_operation(root, entry, bank["cohort"])
         if op is None or op["operation"] not in legal:
             continue
+        if "repair_target" in op and (
+            not measured
+            or op["repair_target"] != measured["contract"]
+            or op["initial_label"] != measured["target"]
+            or measured["guard"] != "pass"
+        ):
+            continue
         ref = entry["window"]
-        hint = "Translate the bound group together along the blocked front normal."
+        hint = {
+            "keep": "Preserve the verified group and external access.",
+            "native_repair": "Use ordinary furniture tools and recheck the external access.",
+            "rigid_front_clearance.v1": "Translate the bound group together along the blocked front normal.",
+        }[op["operation"]]
         erased = "Review the current group and recheck each protected observation."
         audit.update(
             selected=ref,
@@ -131,6 +144,28 @@ def verified_operation(root: Path, entry: dict, cohort_ref: dict):
     source = entry["task"]
     ref = entry["window"]
     window = bound_json(root, ref, "source tool window")
+    if window.get("schema_version") == "sceneexpert.joint_choice.v1":
+        from scenesmith.scene_expert.joint_experience import reviewed
+
+        saved = reviewed(root, entry)
+        if saved["cohort"] != cohort_ref or saved["task"]["split"] != "train":
+            raise ValueError("choice source outside assigned TRAIN cohort")
+        grade = saved["grade"]
+        action = saved["unit"]["action_selected"]
+        if (
+            not grade["retained_quality"]
+            or grade["harm"]
+            or not (
+                grade["rescued"]
+                or (action == "keep" and grade["before"]["target"] == "pass")
+            )
+        ):
+            return None
+        return dict(
+            operation=action,
+            repair_target=saved["spec"]["repair_target"],
+            initial_label=grade["before"]["target"],
+        )
     row = read_experience(
         root, ref, entry["spec"], source, criteria=entry.get("criteria")
     )
@@ -186,7 +221,10 @@ def freeze_index(
     import os
 
     source = bound_json(root, source_bank, "native TRAIN bank")
-    if source["schema_version"] != "sceneexpert.group_bank.v1":
+    if source["schema_version"] not in {
+        "sceneexpert.group_bank.v1",
+        "sceneexpert.joint_choice_bank.v1",
+    }:
         raise ValueError("not a native TRAIN bank")
     cohort = bound_json(root, source["cohort"], "native source cohort")
     entries = []

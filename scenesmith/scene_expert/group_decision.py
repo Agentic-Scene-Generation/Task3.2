@@ -176,6 +176,7 @@ def decision_run(
         tool_calls=budget["tool_calls"],
     )
     chosen = None
+    decision_index = None
     for i in range(count):
         slot = output / f"slot_{i:02}"
         slot.mkdir()
@@ -262,10 +263,17 @@ def decision_run(
                 raise ValueError("slot service and SDK accounting disagree")
             adopted = False
             if "joint_action_policy" in plan:
-                from scenesmith.scene_expert.joint_decision import slot_action
-                inner, adopted, delivered = slot_action(slot, trace)
-                facts.update(inner_moves=inner, joint_hint_delivered=delivered)
-                facts["tool_calls"] += inner
+                from scenesmith.scene_expert.joint_decision import choice_evidence
+
+                unit = choice_evidence(slot, trace)
+                adopted = unit["adopted"]
+                facts.update(
+                    inner_moves=unit["inner_moves"],
+                    joint_hint_delivered=unit["delivered"],
+                    action_selected=unit["action_selected"],
+                    decision_id=unit.get("decision_id"),
+                )
+                facts["tool_calls"] += unit["inner_moves"]
             if facts["tokens"] is not None:
                 for key in remaining:
                     remaining[key] -= facts[key]
@@ -283,6 +291,14 @@ def decision_run(
                 DesignerAudit(str(payload_path), facts["payload_sha256"], payload)
             )
             if (
+                decision_index is None
+                and facts.get("action_selected")
+                and complete
+                and facts["tokens"] is not None
+                and min(remaining.values()) >= 0
+            ):
+                decision_index = i
+            if (
                 chosen is None
                 and (actions or adopted)
                 and complete
@@ -297,6 +313,7 @@ def decision_run(
         output / "choice.json",
         dict(
             index=chosen,
+            decision_index=decision_index,
             slots=count,
             selector="first_completed_with_successful_mutation_within_budget.v1",
             remaining=remaining,
@@ -377,6 +394,14 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     original = dict(original, candidate_pool=pool_policy(4))
     remaining = {k: plan["budget"][k] for k in ("tokens", "model_calls", "tool_calls")}
     actual_choice = None
+    decision_index = None
+    repair_grade = None
+    repair_choices = {}
+    repair = "repair_target" in plan["spec"]
+    if repair:
+        from scenesmith.scene_expert.repair_endpoint import measure, transition
+
+        initial = measure(observation, original["state"], plan["spec"])
     accounted = True
     prefix = None
     joint_delivery = False
@@ -454,8 +479,19 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 raise ValueError("missing native per-request costs")
             adopted = False
             if "joint_action_policy" in plan:
-                from scenesmith.scene_expert.joint_decision import slot_action
-                inner, adopted, delivered = slot_action(folder, trace)
+                from scenesmith.scene_expert.joint_decision import choice_evidence
+
+                unit = choice_evidence(folder, trace)
+                inner, adopted, delivered = (
+                    unit["inner_moves"],
+                    unit["adopted"],
+                    unit["delivered"],
+                )
+                if ("action_selected" in receipt or repair) and (
+                    receipt.get("action_selected") != unit["action_selected"]
+                    or receipt.get("decision_id") != unit.get("decision_id")
+                ):
+                    raise ValueError("recorded action differs from the SDK selection")
                 if inner != receipt.get("inner_moves") or delivered != receipt.get("joint_hint_delivered"):
                     raise ValueError("joint slot accounting differs from original tool receipts")
                 joint_delivery |= delivered
@@ -478,7 +514,47 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
             ):
                 actual_choice = i
             validate_scoring_proof(dest, result)
-            end = endpoint(read_json(dest / "report.json"), raw, plan["spec"])
+            report = read_json(dest / "report.json")
+            if (
+                "joint_action_policy" in plan
+                and unit["action_selected"]
+                and accounted
+                and complete
+                and min(remaining.values()) >= 0
+            ):
+                if decision_index is None:
+                    decision_index = i
+                if repair:
+                    grade = transition(initial, measure(report, raw, plan["spec"]))
+                    grade["action_selected"] = unit["action_selected"]
+                    same_start = unit["before"] == digest(original["state"]) and unit[
+                        "report_before"
+                    ] == digest(observation)
+                    final_bound = unit["after"] == digest(raw)
+                    if (
+                        not same_start
+                        or (
+                            unit["action_selected"] == "keep"
+                            and (actions or unit["before"] != digest(raw))
+                        )
+                        or (
+                            not final_bound
+                            and not (
+                                unit["action_selected"] == "native_repair" and actions
+                            )
+                        )
+                    ):
+                        grade.update(
+                            result_state_verified=False,
+                            rescued=None,
+                            harm=None,
+                            retained_quality=None,
+                            reason="choice_state_mismatch",
+                        )
+                    repair_choices[str(i)] = grade
+                    if i == decision_index:
+                        repair_grade = grade
+            end = endpoint(report, raw, plan["spec"])
             guards = [end["physics"], *end["protected"].values()]
             protection = (
                 "fail"
@@ -518,11 +594,17 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         protections.append(protection)
     if actual_choice != choice["index"]:
         raise ValueError("recorded online choice differs from frozen selector")
+    if (repair or "decision_index" in choice) and choice.get(
+        "decision_index"
+    ) != decision_index:
+        raise ValueError("recorded first explicit choice differs from frozen selector")
     accounted &= (
         min(remaining.values()) >= 0
         and choice["elapsed_sec"] <= plan["budget"]["wall_seconds"]
     )
     return dict(
+        repair_grade=repair_grade if accounted else None,
+        repair_choices=repair_choices if accounted else {},
         labels=labels,
         selected_protection=(
             protections[actual_choice] if actual_choice is not None else "unknown"
@@ -532,7 +614,9 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         choice=choice,
         hint_delivered=bool(prefix and (selection["text"] or joint_delivery)),
         prefix_sha256=prefix,
-        research_bounds=outcome_bounds(research_labels, actual_choice, confirmed_no_choice=actual_choice is None),
+        research_bounds=outcome_bounds(
+            research_labels, actual_choice, confirmed_no_choice=actual_choice is None
+        ),
         research_slot_labels=research_labels,
         planned_slots=n,
         execution_set=executed,

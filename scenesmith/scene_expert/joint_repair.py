@@ -241,6 +241,7 @@ def transact(
     score=None,
     order=None,
     protected_checks=(),
+    repair_spec=None,
 ):
     """Work on a private restored scene. Return the only eligible replacement and receipt."""
     from scenesmith.scene_expert.slow_memory.paired_runtime import json_value
@@ -258,6 +259,16 @@ def transact(
         if order is not None and order != [op["operation"]]:
             raise Abstain("operation_not_allocated")
         receipt["proposal"] = op
+        if repair_spec is not None:
+            from scenesmith.scene_expert.repair_endpoint import measure, transition
+
+            initial = measure(before, base, repair_spec)
+            if (initial["target"], initial["guard"], initial["witness"]) != (
+                "fail",
+                "pass",
+                op["target"],
+            ):
+                raise Abstain("frozen_repair_target_or_guard_unverified")
         before_inventory, before_witnesses = protection_inventory(before)
         receipt["protection_contract"] = dict(
             keys=before_inventory,
@@ -317,6 +328,11 @@ def transact(
 
             score = score_raw_candidate
         after, proof = score(scene, cfg)
+        if repair_spec is not None:
+            grade = transition(initial, measure(after, actual, repair_spec))
+            receipt["repair_grade"] = grade
+            if grade["rescued"] is not True:
+                raise Abstain("frozen_repair_outcome_unverified")
         after_inventory, after_witnesses = protection_inventory(after)
         receipt["protection_contract"]["after"] = after_witnesses
         if before_inventory != after_inventory:

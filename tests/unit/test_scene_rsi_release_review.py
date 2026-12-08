@@ -319,6 +319,23 @@ def test_assigned_furniture_tools_with_exposed_snapshot(
     assert slot_action(tmp_path, trace) == (
         (7, True, True) if hit else (0, False, False)
     )
+    sdk = deepcopy(trace)
+    for call in sdk["tool_calls"]:
+        call["function"]["arguments"] = json.loads(call["function"]["arguments"])
+    assert slot_action(tmp_path, sdk) == slot_action(tmp_path, trace)
+    for mutation in ("id", "action", "array", "menu"):
+        corrupted = deepcopy(sdk)
+        call = corrupted["tool_calls"][-1]
+        if mutation == "id":
+            call["id"] = "different"
+        elif mutation == "action":
+            call["function"]["arguments"]["action"] = "substituted"
+        elif mutation == "array":
+            call["function"]["arguments"] = []
+        else:
+            corrupted["tool_results"][0]["output"] = "{}"
+        with pytest.raises(ValueError):
+            slot_action(tmp_path, corrupted)
     if hit:
         wire[-1]["request"]["messages"] = []
         (tmp_path / "http_bodies.json").write_text(json.dumps(wire))

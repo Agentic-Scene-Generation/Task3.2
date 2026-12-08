@@ -19,6 +19,8 @@ SOURCES = {
         "joint_decision.py",
         "joint_repair.py",
         "joint_memory.py",
+        "repair_endpoint.py",
+        "joint_experience.py",
         "research_endpoint.py",
         "reviewed_obligations.json",
         "slow_memory/pareto.py",
@@ -49,6 +51,9 @@ def trial_environment(root, output, plan, arm):
             recall=recall,
             group_action_enabled=arm != "native",
             protected_checks=plan["spec"]["protected_checks"],
+            **(
+                {"repair_spec": plan["spec"]} if "repair_target" in plan["spec"] else {}
+            ),
         ),
         {
             hashlib.sha256(task["prompt"].encode()).hexdigest(): dict(
@@ -61,7 +66,7 @@ def trial_environment(root, output, plan, arm):
     )
 
 
-def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
+def choice_evidence(folder: Path, trace: dict) -> dict:
     """Bind actual inner moves and recall exposure to an SDK choice and its reply."""
     from scenesmith.scene_expert.slow_memory.paired import read_json
 
@@ -70,7 +75,7 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     if not receipts:
         if called.intersection({"inspect_joint_repair", "choose_joint_repair"}):
             raise ValueError("joint tool invocation has no original offer receipt")
-        return 0, False, False
+        return dict(inner_moves=0, adopted=False, delivered=False, action_selected=None)
     if len(receipts) != 1:
         raise ValueError("multiple joint decisions in one slot")
     offer = read_json(receipts[0])
@@ -85,27 +90,33 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
         outputs = [
             r["output"] for r in replies if r.get("tool_call_id") == row["call_id"]
         ]
+        sdk_args = matched[0].get("arguments") if len(matched) == 1 else None
+        if isinstance(sdk_args, str):
+            sdk_args = json.loads(sdk_args)
         if (
             len(matched) != 1
             or matched[0]["name"] != tool
-            or json.loads(matched[0]["arguments"]) != args
+            or not isinstance(sdk_args, dict)
+            or sdk_args != args
             or len(outputs) != 1
             or json.loads(outputs[0]) != result
         ):
             raise ValueError("joint decision differs from the native SDK call or reply")
         turns = [
-            turn
+            (turn, candidate["function"])
             for turn in wire
             for candidate in (
                 turn["response"]["choices"][0]["message"].get("tool_calls") or []
             )
             if candidate.get("id") == row["call_id"]
-            and candidate["function"]["name"] == tool
-            and json.loads(candidate["function"]["arguments"]) == args
         ]
-        if len(turns) != 1:
+        if (
+            len(turns) != 1
+            or turns[0][1]["name"] != tool
+            or json.loads(turns[0][1]["arguments"]) != args
+        ):
             raise ValueError("joint decision lacks its original model response")
-        return turns[0]["request"]
+        return turns[0][0]["request"]
 
     verify_call(offer, "inspect_joint_repair", {}, offer["offer"])
 
@@ -120,10 +131,13 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     if not (directory / "choice.json").exists():
         if "choose_joint_repair" in called:
             raise ValueError("joint choice invocation has no original choice receipt")
-        return (
-            0,
-            False,
-            bool(offer["memory"]["text"] and any(received(t["request"]) for t in wire)),
+        return dict(
+            inner_moves=0,
+            adopted=False,
+            action_selected=None,
+            delivered=bool(
+                offer["memory"]["text"] and any(received(t["request"]) for t in wire)
+            ),
         )
     choice = read_json(directory / "choice.json")
     outcome = read_json(directory / "outcome.json")
@@ -131,11 +145,27 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     identity = offer["offer"]["decision_id"]
     if (
         outcome["decision_id"] != identity
+        or choice["decision_id"] != identity
+        or choice["arguments"] != dict(decision_id=identity, action=action)
+        or choice["call_id"] == offer["call_id"]
         or action not in offer["offer"]["options"]
         or outcome["selected_action"] != action
     ):
         raise ValueError("joint choice is outside its immutable offer")
     count = len(outcome["calls"])
+    if action in {"keep", "native_repair"} and count:
+        raise ValueError("native option contains executor child calls")
+    if outcome["reason"] == "protected_improvement":
+        proposal = outcome["proposal"]
+        if (
+            proposal["operation"] != action
+            or not count
+            or [c["arguments"]["object_id"] for c in outcome["calls"]]
+            != proposal["members"]
+            or any(c["result"].get("success") is not True for c in outcome["calls"])
+            or outcome["candidate_sha256"] != outcome["resulting_state_sha256"]
+        ):
+            raise ValueError("compound choice differs from its native execution")
     request = verify_call(
         choice,
         "choose_joint_repair",
@@ -144,11 +174,29 @@ def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
     )
     if not received(request):
         raise ValueError("choosing request did not receive the original offer")
-    return (
-        count,
-        outcome["reason"] == "protected_improvement",
-        bool(offer["memory"]["text"]),
+    return dict(
+        inner_moves=count,
+        adopted=outcome["reason"] == "protected_improvement",
+        delivered=bool(offer["memory"]["text"]),
+        action_selected=action,
+        reason=outcome["reason"],
+        decision_id=identity,
+        call_id=choice["call_id"],
+        menu=offer["offer"],
+        task=offer["task"],
+        request=request,
+        budget=offer["budget"],
+        before=offer["prestate_sha256"],
+        report_before=offer["visible_report_sha256"],
+        after=outcome["resulting_state_sha256"],
+        calls=outcome["calls"],
     )
+
+
+def slot_action(folder: Path, trace: dict) -> tuple[int, bool, bool]:
+    """Summarize the verified SDK unit using the historical accounting interface."""
+    row = choice_evidence(folder, trace)
+    return row["inner_moves"], row["adopted"], row["delivered"]
 
 
 def decision_environment(root, output, plan_sha, policy, tasks):
@@ -204,14 +252,34 @@ def designer_tools(owner):
         state = json_value(scene.to_state_dict())
         before, proof = score_raw_candidate(scene, owner.cfg)
         legal = ["keep", "native_repair"]
+        measured = None
+        if "repair_spec" in policy:
+            from scenesmith.scene_expert.repair_endpoint import measure
+
+            measured = dict(
+                measure(before, state, policy["repair_spec"]),
+                contract=policy["repair_spec"]["repair_target"],
+            )
         reason = "native_control"
         if policy.get("group_action_enabled", True):
             try:
-                legal.append(propose(before, state)["operation"])
+                proposal = propose(before, state)
+                if measured:
+                    if (measured["target"], measured["guard"], measured["witness"]) != (
+                        "fail",
+                        "pass",
+                        proposal["target"],
+                    ):
+                        raise Abstain("frozen_target_or_guard_inapplicable")
+                legal.append(proposal["operation"])
                 reason = "applicable"
             except Abstain as exc:
                 reason = str(exc)
-        memory = retrieve(root, policy["recall"], task, legal)
+        memory = (
+            retrieve(root, policy["recall"], task, legal, measured=measured)
+            if measured
+            else retrieve(root, policy["recall"], task, legal)
+        )
         decision = digest(
             [settings["plan_sha"], task, digest(state), digest(before), policy]
         )
@@ -291,6 +359,7 @@ def designer_tools(owner):
                 max_calls=capacity,
                 deadline=deadline,
                 protected_checks=policy.get("protected_checks", ()),
+                repair_spec=policy.get("repair_spec"),
             )
             if candidate is not None:
                 from scenesmith.scene_expert.slow_memory.paired_restoration import (

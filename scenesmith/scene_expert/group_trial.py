@@ -158,8 +158,20 @@ def check_assignment(root, plan):
         tasks.append(task)
         ids.add(task["task_id"])
         families.add(task["family"])
+    choice_source = plan.get("purpose") == "reviewed_train_choice"
+    if choice_source and (
+        kind not in {"checkpoint", "decision"}
+        or "repair_target" not in plan["spec"]
+        or (kind == "decision" and plan["arm_order"] != EXECUTOR_PAIR)
+        or plan["task"]["family"]
+        not in [v[1] for v in cohort["assignments"].values() if v[0] == "source"]
+        or plan["pair_id"] not in cohort.get("train_choice_assignments", [])
+    ):
+        raise ValueError(
+            "TRAIN choice must be explicitly allocated to an existing TRAIN source family"
+        )
     if plan["task"] not in tasks or plan["task"]["split"] != (
-        "train" if kind == "source" else "development"
+        "train" if kind == "source" or choice_source else "development"
     ):
         raise ValueError("assignment outside the frozen split")
     if cohort["assignments"].get(plan["pair_id"]) != [
@@ -194,6 +206,20 @@ def validate_calibration(root, cohort, spec, calibration):
         if prompt != row["task"]["prompt"] or case_pack.get("stage") != "furniture":
             raise ValueError("calibration state belongs to another TRAIN assignment")
         actual = endpoint(report, state, row["spec"])
+        observed_label = actual["target"]
+        if "repair_target" in spec:
+            from scenesmith.scene_expert.repair_endpoint import measure, target_contract
+
+            if target_contract(spec) != target_contract(row["spec"]):
+                raise ValueError(
+                    "TRAIN calibration uses a different external repair target"
+                )
+            observed = measure(report, state, row["spec"])
+            if observed["guard"] != "pass":
+                raise ValueError(
+                    "TRAIN calibration lacks a passing group or protection"
+                )
+            observed_label = observed["target"]
         if (
             row["spec"]["rule"] != spec["rule"]
             or row["spec"].get("max_horizontal_aabb_gap_m")
@@ -201,7 +227,7 @@ def validate_calibration(root, cohort, spec, calibration):
             or row["pi_label"] not in {"pass", "fail"}
             or actual["physics"] != "pass"
             or any(v != "pass" for v in actual["protected"].values())
-            or row["pi_label"] != actual["target"]
+            or row["pi_label"] != observed_label
             or actual["raw_state_sha256"]
             != report["case_pack"]["physics_evidence"]["raw_state_sha256"]
         ):
@@ -343,6 +369,7 @@ def preflight(root, plan, *, live=True):
     refs = plan["source_files"]
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
     executor_only = plan["arm_order"] == EXECUTOR_PAIR
+    idx = None
     if executor_only and "joint_action_policy" not in plan:
         raise ValueError("executor comparison requires a frozen joint action policy")
     if "joint_action_policy" in plan:
@@ -418,7 +445,8 @@ def preflight(root, plan, *, live=True):
         raise ValueError("insufficient persistent storage")
     bank = bound_json(root, plan["bank"], "frozen TRAIN bank")
     if (
-        bank.get("schema_version") != "sceneexpert.group_bank.v1"
+        bank.get("schema_version")
+        not in {"sceneexpert.group_bank.v1", "sceneexpert.joint_choice_bank.v1"}
         or bank["cohort"]["sha256"] != plan["cohort"]["sha256"]
     ):
         raise ValueError("bank version and original roster must match")
@@ -429,6 +457,32 @@ def preflight(root, plan, *, live=True):
     for entry in entries:
         if entry["task"] not in cohort["tasks"] or entry["task"]["split"] != "train":
             raise ValueError("bank outside audited TRAIN roster")
+        if bank["schema_version"] == "sceneexpert.joint_choice_bank.v1":
+            from scenesmith.scene_expert.joint_memory import verified_operation
+
+            if not idx:
+                raise ValueError(
+                    "choice bank requires a frozen independently reviewed index"
+                )
+            reviewed = {e["window"]["sha256"]: e for e in idx["entries"]}
+            key = entry["window"]["sha256"]
+            if (
+                key in seen
+                or key not in reviewed
+                or reviewed[key]["task"] != entry["task"]
+                or reviewed[key]["spec"] != entry["spec"]
+            ):
+                raise ValueError("duplicate or unreviewed TRAIN choice")
+            seen.add(key)
+            op = verified_operation(root, reviewed[key], plan["cohort"])
+            source = bound_json(root, entry["window"], "choice source")
+            if (
+                op
+                and op.get("repair_target") == spec.get("repair_target")
+                and source["opportunity"]["backbone"] == model
+            ):
+                positive.add(entry["task"]["family"])
+            continue
         outcome = read_experience(
             root,
             entry["window"],
@@ -475,6 +529,18 @@ def preflight(root, plan, *, live=True):
             root, plan["calibration"], "TRAIN geometry calibration"
         )
         validate_calibration(root, cohort, spec, calibration)
+        if executor_only and (live or "repair_target" in spec):
+            from scenesmith.scene_expert.repair_endpoint import target_contract
+
+            target_contract(spec)
+            parent_states = {r["checkpoint"]["sha256"] for r in calibration["slices"]}
+            if len(parent_states) != len(calibration["slices"]) or any(
+                r["task"]["family"] == plan["task"]["family"]
+                for r in calibration["slices"]
+            ):
+                raise ValueError(
+                    "repair calibration reuses a parent or assigned family"
+                )
         context(root, plan)
     if plan["kind"] == "scene":
         from scenesmith.scene_expert.group_scene import validate_deployment
@@ -1065,6 +1131,8 @@ def batch(root, path):
         primary_families = set()
         controls, primary_inputs = {}, {}
         all_known = True
+        graded = {arm: [] for arm in (baseline, treatment)}
+        uses_target = []
         for ref in manifest["plans"]:
             plan = bound_json(root, ref, "development comparison")
             family = plan["task"]["family"]
@@ -1112,9 +1180,11 @@ def batch(root, path):
                 ]
             )
             outcomes = []
+            uses_target.append("repair_target" in plan["spec"])
             for arm in (baseline, treatment):
                 row = plans[plan["pair_id"]]["arms"][arm]
                 decision = row.get("decision") or {}
+                graded[arm].append(decision.get("repair_grade"))
                 selected = decision.get("research_bounds", {}).get("selected")
                 outcomes.append(
                     True
@@ -1165,6 +1235,62 @@ def batch(root, path):
                     if plans[p]["arm_order"] == primary_order
                 )
             )
+            if any(uses_target):
+                if not all(uses_target):
+                    raise ValueError(
+                        "mixed group and repair endpoints across primary families"
+                    )
+                from scenesmith.scene_expert.repair_endpoint import summarize
+
+                arms = {arm: summarize(rows) for arm, rows in graded.items()}
+                result["historical_group"] = result["primary"]
+                aligned = list(zip(graded[baseline], graded[treatment], strict=True))
+
+                def outcome(row):
+                    return (
+                        row["rescued"] if row and row["result_state_verified"] else None
+                    )
+
+                summary = summarize_binary(
+                    [(outcome(a), outcome(b)) for a, b in aligned]
+                )
+                applicable = [
+                    (outcome(a), outcome(b))
+                    for a, b in aligned
+                    if a and b and a["triggered"] is True and b["triggered"] is True
+                ]
+                for a, b in aligned:
+                    if a and b and a["before"] != b["before"]:
+                        raise ValueError(
+                            "arms graded against different original repair states"
+                        )
+                conditional = (
+                    summarize_binary(applicable)
+                    if applicable
+                    and all(
+                        a
+                        and b
+                        and a["triggered"] is not None
+                        and b["triggered"] is not None
+                        for a, b in aligned
+                    )
+                    else None
+                )
+                result["primary"] = dict(
+                    summary,
+                    endpoint="external_access_rescue",
+                    arms=arms,
+                    conditional=conditional,
+                    service_seconds=times,
+                    service_ratio=ratio,
+                    resource_gate=len(aligned) == 4
+                    and summary["rescues"] >= 2
+                    and summary["regressions"] == 0
+                    and not summary["unknown_pairs"]
+                    and all(not v["damage"] and not v["unknown"] for v in arms.values())
+                    and ratio is not None
+                    and ratio <= 1.10,
+                )
     if manifest["kind"] == "scene":
         from scenesmith.scene_expert.paired_inference import summarize_binary
 
