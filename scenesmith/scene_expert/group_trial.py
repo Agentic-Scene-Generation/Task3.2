@@ -278,6 +278,25 @@ def validate_calibration(root, cohort, spec, calibration):
                 raise ValueError("unbound calibration perturbation")
 
 
+def verify_repair_calibration(root, plan, cohort):
+    """Check the same target, calibration and independent parents before first acquisition."""
+    from scenesmith.scene_expert.repair_endpoint import target_contract
+
+    spec = plan["spec"]
+    target_contract(spec)
+    if not plan.get("calibration"):
+        raise ValueError("missing frozen TRAIN repair calibration")
+    calibration = bound_json(
+        root, plan["calibration"], "frozen TRAIN repair calibration"
+    )
+    validate_calibration(root, cohort, spec, calibration)
+    slices = calibration["slices"]
+    if len({r["checkpoint"]["sha256"] for r in slices}) != len(slices) or any(
+        r["task"]["family"] == plan["task"]["family"] for r in slices
+    ):
+        raise ValueError("repair calibration reuses a parent or assigned family")
+
+
 def preflight(root, plan, *, live=True):
     cohort = check_assignment(root, plan)
     if plan["kind"] == "source":
@@ -317,6 +336,9 @@ def preflight(root, plan, *, live=True):
         elif live and plan["task"]["task_id"] == "477":
             raise ValueError("477 collection requires the signed exact source")
     spec = plan["spec"]
+    frozen_repair = "joint_action_policy" in plan and (live or "repair_target" in spec)
+    if frozen_repair and plan["kind"] == "checkpoint":
+        verify_repair_calibration(root, plan, cohort)
     constraint = spec["constraint"]
     if (
         spec["rule"] != RULE
@@ -525,28 +547,19 @@ def preflight(root, plan, *, live=True):
             and not spec.get("max_horizontal_aabb_gap_m")
         ):
             raise ValueError("table seating requires calibrated use distance")
-        calibration = bound_json(
-            root, plan["calibration"], "TRAIN geometry calibration"
-        )
-        validate_calibration(root, cohort, spec, calibration)
+        if frozen_repair:
+            verify_repair_calibration(root, plan, cohort)
+        else:
+            calibration = bound_json(
+                root, plan["calibration"], "TRAIN geometry calibration"
+            )
+            validate_calibration(root, cohort, spec, calibration)
         if plan.get("purpose") == "reviewed_train_choice" and (
             b["tokens"] // 4 < b["model_context_tokens"]
             or b["model_calls"] // 4 < 2
             or b["tool_calls"] // 4 < 2
         ):
             raise ValueError("each TRAIN slot must afford a menu and choice")
-        if executor_only and (live or "repair_target" in spec):
-            from scenesmith.scene_expert.repair_endpoint import target_contract
-
-            target_contract(spec)
-            parent_states = {r["checkpoint"]["sha256"] for r in calibration["slices"]}
-            if len(parent_states) != len(calibration["slices"]) or any(
-                r["task"]["family"] == plan["task"]["family"]
-                for r in calibration["slices"]
-            ):
-                raise ValueError(
-                    "repair calibration reuses a parent or assigned family"
-                )
         context(root, plan)
     if plan["kind"] == "scene":
         from scenesmith.scene_expert.group_scene import validate_deployment

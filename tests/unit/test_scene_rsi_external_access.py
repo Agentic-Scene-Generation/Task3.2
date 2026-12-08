@@ -11,6 +11,26 @@ from scenesmith.scene_expert.policy_batch import factorial_contrasts
 from scenesmith.scene_expert.repair_endpoint import measure, summarize, transition
 
 
+def test_first_live_checkpoint_requires_calibration_before_acquisition(
+    monkeypatch, tmp_path
+):
+    from scenesmith.scene_expert import group_trial
+
+    monkeypatch.setattr(group_trial, "check_assignment", lambda *_: {})
+    plan = dict(kind="checkpoint", joint_action_policy={}, spec={})
+    with pytest.raises(ValueError, match="frozen repair target"):
+        group_trial.preflight(tmp_path, plan)
+    plan["spec"]["repair_target"] = dict(
+        stage="furniture",
+        metric="spatial_accessibility",
+        evaluation_source="rule_spatial_accessibility",
+        access_side="front",
+        subject_category="sideboard",
+    )
+    with pytest.raises(ValueError, match="calibration"):
+        group_trial.preflight(tmp_path, plan)
+
+
 def test_exposed_native_repair_target(tmp_path, monkeypatch):
     root = Path.cwd()
     if not (

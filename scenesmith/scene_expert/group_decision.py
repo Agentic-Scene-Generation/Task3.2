@@ -73,6 +73,13 @@ def context(root: Path, plan: dict) -> tuple:
             for k in ("task", "spec", "cohort", "backbone", "endpoint", "source_files")
         )
         or parent.get("joint_action_policy") != plan.get("joint_action_policy")
+        or (
+            "repair_target" in plan["spec"]
+            and (
+                parent.get("calibration") != plan.get("calibration")
+                or parent.get("decision_budget", parent.get("budget")) != plan["budget"]
+            )
+        )
     ):
         raise ValueError("native checkpoint belongs to another allocation")
     check_assignment(root, parent)
