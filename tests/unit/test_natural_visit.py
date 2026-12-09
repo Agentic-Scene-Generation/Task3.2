@@ -26,17 +26,17 @@ def test_public_visit_dispatch_and_package(frozen_pair, tmp_path, monkeypatch, c
     real = Path(__file__).resolve().parents[2]
     rows = official_rows(real / SOURCE)
     (tmp_path / SOURCE).write_bytes((real / SOURCE).read_bytes())
-    row = next(r for r in rows if r["ID"] == "370")
+    row = next(r for r in rows if r["ID"] == "381")
     campaign = ref(
         "fixture/campaign.json",
-        {"tasks": [dict(sceneeval_id=370, prompt=row["Description"], split="train")]},
+        {"tasks": [dict(sceneeval_id=381, prompt=row["Description"], split="train")]},
     )
     metadata = ref(
         METADATA, dict(metadata_files={campaign["path"]: campaign["sha256"]})
     )
     monkeypatch.setattr(natural_visit, "METADATA_SHA", metadata["sha256"])
     target = dict(
-        case_id="370",
+        case_id="381",
         namespace="sceneeval500",
         family="office",
         parent_sha256="a" * 64,
@@ -53,6 +53,7 @@ def test_public_visit_dispatch_and_package(frozen_pair, tmp_path, monkeypatch, c
     )
     plan.update(
         schema_version=natural_visit.SCHEMA,
+        purpose="engineering_control",
         target=target,
         assignment_id="first",
         attempt_id="one",
@@ -78,13 +79,15 @@ def test_public_visit_dispatch_and_package(frozen_pair, tmp_path, monkeypatch, c
     cohort = dict(
         campaigns=[campaign],
         lineage={
-            "370": target,
+            "381": target,
             "411": dict(family="protected", parent_sha256="c" * 64),
         },
         seed=42,
-        eligible_by_family={"office": ["370"]},
+        eligible_by_family={"office": ["381"]},
         selection_contract=selection_contract(plan),
     )
+    for key in natural_visit.EXPOSED | {"407", "477"}:
+        cohort["lineage"][key] = dict(family="reserved", parent_sha256="c" * 64)
     plan["cohort_manifest"] = ref("cohort.json", cohort)
     ref("plan.json", plan)
     assert policy_pair.main(["--dry-run", "--plan", str(plan_file)]) == 0

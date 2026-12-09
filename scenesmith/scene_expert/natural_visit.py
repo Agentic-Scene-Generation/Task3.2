@@ -11,7 +11,7 @@ import random
 import shutil
 import subprocess
 
-from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
+from scenesmith.scene_expert.group_census import EXPOSED, SOURCE, official_rows, row_sha256
 from scenesmith.scene_expert.policy_pair import (
     AssignedCase,
     _command,
@@ -75,13 +75,14 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
     if {ref["path"]: ref["sha256"] for ref in cohort["campaigns"]} != campaigns:
         raise ValueError("campaign inventory differs from frozen frame")
     lineage = cohort["lineage"]
-    if not folds or set(folds) - set(lineage) or "411" not in lineage:
+    reserved = EXPOSED | {"407", "411", "477"}
+    if not folds or (set(folds) | reserved) - set(lineage):
         raise ValueError("incomplete all-fold family and parent inventory")
     families, parents = set(), set()
     for key, entry in lineage.items():
         if not entry["family"] or not _sha(entry["parent_sha256"]):
             raise ValueError("missing lineage")
-        if key == "411" or folds.get(key) != {"train"} or entry.get("reserved", False):
+        if key in reserved or folds.get(key) != {"train"} or entry.get("reserved", False):
             families.add(entry["family"])
             parents.add(entry["parent_sha256"])
     frame = defaultdict(list)
@@ -192,6 +193,10 @@ def dispatch(root, args, plan, sha):
     for ref in plan["source_files"]:
         _verified_file(root, ref)
     target, case = selected_target(root, plan)
+    if plan["purpose"] not in {"natural_first_visit", "engineering_control"}:
+        raise ValueError("unknown visit purpose")
+    if args.run and plan["purpose"] != "natural_first_visit":
+        raise ValueError("engineering controls are offline only")
     if any(not _safe_id(plan[k]) for k in ("assignment_id", "attempt_id")):
         raise ValueError("invalid visit identity")
     policy = bound_json(root, plan["behavior_policy"], "frozen base behavior policy")
@@ -243,7 +248,7 @@ def dispatch(root, args, plan, sha):
         attempt_id=plan["attempt_id"],
         assignment_id=plan["assignment_id"],
         launch_plan_sha256=sha,
-        provenance="natural",
+        provenance="natural" if plan["purpose"] == "natural_first_visit" else "engineering_control",
         policy_sha256=plan["behavior_policy"]["sha256"],
         assessor_sha256=plan["assessor_sha256"],
         checks=plan["checks"],
@@ -321,6 +326,19 @@ def dispatch(root, args, plan, sha):
         )
     ):
         raise ValueError("approval or actual allocation differs from first visit")
+    from scripts.train_sceneexpert_repair_sft import processor_digest
+
+    if processor_digest(Path(plan["processor_path"])) != policy["processor_sha256"]:
+        raise ValueError("installed processor differs from the frozen policy")
+    if any(
+        os.getenv(k)
+        for k in (
+            "SCENEEXPERT_GROUP_DEPLOY",
+            "SCENEEXPERT_CHOICE_FORK",
+            "SCENEEXPERT_GROUP_OUTPUT",
+        )
+    ):
+        raise ValueError("natural visit inherited an experimental intervention")
     launch = launch_receipt(
         plan, sha, target, case, output, policy, allocation, json.loads(admission)
     )

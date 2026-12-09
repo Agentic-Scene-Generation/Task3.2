@@ -40,7 +40,12 @@ def partition(assignments: list[dict]) -> None:
 
 
 def reviewed_calls(
-    root: Path, allocation: dict, decision: dict, policy: dict
+    root: Path,
+    allocation: dict,
+    decision: dict,
+    policy: dict,
+    *,
+    allow_partial: bool = False,
 ) -> list[dict]:
     """Join the independent Worker inventory to every application HTTP request.
 
@@ -62,7 +67,7 @@ def reviewed_calls(
         or launch["repair_policy"] != policy
         or not launch.get("job_uid")
         or not launch.get("worker_uid")
-        or server.get("complete") is not True
+        or (not allow_partial and server.get("complete") is not True)
         or server.get("assignment_id") != allocation["assignment_id"]
         or server.get("case_id") != case
         or any(
@@ -82,7 +87,8 @@ def reviewed_calls(
     if (
         any(not re.fullmatch("[a-f0-9]{32}", i) for i in ids)
         or len(set(ids)) != len(ids)
-        or disk != set(ids)
+        or not set(ids) <= disk
+        or (server.get("complete") is True and disk != set(ids))
     ):
         raise ValueError("application and Worker inventories differ")
     rows = []
@@ -248,6 +254,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         reason, calls, errors = "missing visit evidence", [], []
         moves = dict(accepted=0, rejected=0, unknown=0)
         eligible = False
+        inventory_complete = False
         try:
             if decision and decision["attempt_id"] != item["attempt_id"]:
                 raise ValueError("wrong first visit attempt")
@@ -272,11 +279,15 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 reach, closed = role_reach(run, launch, item["case_id"])
                 if decision.get("worker_inventory"):
                     try:
-                        calls = reviewed_calls(root, item, decision, behavior)
+                        inventory = original(root, decision["worker_inventory"])
+                        calls = reviewed_calls(
+                            root, item, decision, behavior, allow_partial=True
+                        )
+                        inventory_complete = inventory.get("complete") is True
                         moves = movement_counts(calls, run, launch, item["case_id"])
                     except (ValueError, OSError, KeyError, TypeError) as exc:
                         errors.append(str(exc))
-                if reach == "no" and (errors or not decision.get("worker_inventory")):
+                if reach == "no" and (errors or not inventory_complete):
                     reach = "unknown"
                 measured = (
                     original(root, decision["measurement"])
@@ -296,6 +307,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 )
                 eligible = bool(
                     memory_verified
+                    and inventory_complete
                     and state == "success"
                     and reach == "yes"
                     and closed
@@ -325,7 +337,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 delivery=state,
                 reason=reason,
                 integrity_errors=errors,
-                complete_responses=len(calls),
+                complete_responses=len(calls) if inventory_complete else None,
+                verified_responses=len(calls),
                 coordinate_moves=sum(moves.values()),
                 tool_returns=moves,
                 sft_eligible=eligible,
