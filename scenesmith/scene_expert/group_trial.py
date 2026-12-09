@@ -18,6 +18,7 @@ from scenesmith.scene_expert.policy_pair import _safe_id
 from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
 from scenesmith.scene_expert.slow_memory.paired import (
     EXPECTED_MODEL,
+    digest,
     read_json,
     write_json,
 )
@@ -74,6 +75,8 @@ CODE.update(
 CODE.update(
     {
         "scenesmith/scene_expert/slow_memory/paired_wire.py",
+        "scenesmith/scene_expert/slow_memory/paired_restoration.py",
+        "scenesmith/scene_expert/slow_memory/decision_pair.py",
         "scenesmith/scene_expert/slow_memory/paired_scoring.py",
         "scenesmith/scene_expert/slow_memory/paired.py",
         "scenesmith/scene_expert/memory/coverage.py",
@@ -297,6 +300,36 @@ def verify_repair_calibration(root, plan, cohort):
         raise ValueError("repair calibration reuses a parent or assigned family")
 
 
+def decision_budget(plan: dict) -> dict:
+    """Resolve and validate the exact opportunity contract before either allocation."""
+    b = plan.get("decision_budget", plan["budget"])
+    if not isinstance(b, dict) or (plan["kind"] == "decision" and b != plan["budget"]):
+        raise ValueError("missing or conflicting decision budget")
+    for key in ("tokens", "model_calls", "tool_calls", "wall_seconds", "resample_slots",
+                "hint_chars", "required_free_bytes", "model_context_tokens"):
+        if type(b.get(key)) is not int or b[key] <= 0:
+            raise ValueError(f"invalid decision budget {key}")
+    slots = b["resample_slots"]
+    seeds = b.get("seeds")
+    if (not isinstance(seeds, list) or len(seeds) != slots
+            or any(type(s) is not int or not 0 <= s < 2**31 for s in seeds)
+            or len(set(seeds)) != slots or not 4 <= slots <= 12
+            or b["model_context_tokens"] > b["tokens"] or b["wall_seconds"] > 14400):
+        raise ValueError("invalid preregistered sampling or token reservation")
+    if "joint_action_policy" in plan:
+        policy = plan["joint_action_policy"]
+        if (slots != 4 or type(policy.get("tool_calls")) is not int
+                or not 0 < policy["tool_calls"] <= b["tool_calls"]
+                or type(policy.get("seconds")) is not int or not 0 < policy["seconds"] <= b["wall_seconds"]):
+            raise ValueError("invalid joint decision reservation")
+    if plan.get("purpose") == "reviewed_train_choice" and (
+        b["tokens"] // slots < b["model_context_tokens"]
+        or b["model_calls"] // slots < 2 or b["tool_calls"] // slots < 2
+    ):
+        raise ValueError("each TRAIN slot must afford a menu and choice")
+    return b
+
+
 def preflight(root, plan, *, live=True):
     cohort = check_assignment(root, plan)
     if plan["kind"] == "source":
@@ -386,6 +419,16 @@ def preflight(root, plan, *, live=True):
         )
     if not spec["protected_checks"]:
         raise ValueError("a furniture group requires preregistered protection checks")
+    if plan.get("choice_fork") is not None and (
+        plan["choice_fork"] != "offered_request.v1" or plan.get("purpose") != "reviewed_train_choice"
+        or plan["kind"] != "decision" or "joint_action_policy" not in plan
+    ):
+        raise ValueError("choice forks require a signed TRAIN choice allocation")
+    if plan.get("checkpoint_protocol") is not None and (
+        plan["checkpoint_protocol"] != "post_initial_design_safety.v1"
+        or plan["kind"] not in {"checkpoint", "decision"} or not frozen_repair
+    ):
+        raise ValueError("unsupported post-initial decision protocol")
     if plan["kind"] == "checkpoint" and plan.get("capture_checkpoint") is not True:
         raise ValueError("checkpoint assignment must capture a native decision")
     refs = plan["source_files"]
@@ -449,6 +492,8 @@ def preflight(root, plan, *, live=True):
         or host.fragment
     ):
         raise ValueError("unsupported model or local service")
+    if plan["kind"] == "decision" or (plan["kind"] == "checkpoint" and "repair_target" in spec):
+        decision_budget(plan)
     b = plan["budget"]
     for key in (
         "tokens",
@@ -528,15 +573,6 @@ def preflight(root, plan, *, live=True):
     if plan["kind"] == "decision":
         from scenesmith.scene_expert.group_decision import context
 
-        seeds = b["seeds"]
-        if (
-            len(seeds) != b["resample_slots"]
-            or any(type(s) is not int or not 0 <= s < 2**31 for s in seeds)
-            or len(set(seeds)) != len(seeds)
-            or type(b["model_context_tokens"]) is not int
-            or not 0 < b["model_context_tokens"] <= b["tokens"]
-        ):
-            raise ValueError("invalid preregistered sampling or token reservation")
         if executor_only and entries:
             raise ValueError("executor comparison requires an empty frozen TRAIN bank")
         if not executor_only and len(positive) < 2:
@@ -554,12 +590,7 @@ def preflight(root, plan, *, live=True):
                 root, plan["calibration"], "TRAIN geometry calibration"
             )
             validate_calibration(root, cohort, spec, calibration)
-        if plan.get("purpose") == "reviewed_train_choice" and (
-            b["tokens"] // 4 < b["model_context_tokens"]
-            or b["model_calls"] // 4 < 2
-            or b["tool_calls"] // 4 < 2
-        ):
-            raise ValueError("each TRAIN slot must afford a menu and choice")
+
         context(root, plan)
     if plan["kind"] == "scene":
         from scenesmith.scene_expert.group_scene import validate_deployment
@@ -676,6 +707,9 @@ def model_load(root, plan, sha, arm, allocation):
 
 
 def run(root, path, args, plan, sha, entries):
+    if ("repair_target" in plan["spec"] and plan["kind"] in {"checkpoint", "decision"}
+            and plan.get("checkpoint_protocol") != "post_initial_design_safety.v1"):
+        raise ValueError("new repair allocations require a signed post-initial observation point")
     if plan["kind"] == "source":
         from scenesmith.scene_expert.group_source import source_mode
 
@@ -739,6 +773,11 @@ def run(root, path, args, plan, sha, entries):
         job_uid=allocation["job_uid"],
         worker_uid=allocation["worker_uid"],
     )
+    if plan.get("checkpoint_protocol"):
+        from scenesmith.scene_expert.group_checkpoint import POST_INITIAL
+        if plan["checkpoint_protocol"] != POST_INITIAL:
+            raise ValueError("unsupported repair checkpoint protocol")
+        launch["decision_budget_sha256"] = digest(decision_budget(plan))
     write_json(out / "launch.json", launch)
     env = {
         k: v
@@ -785,6 +824,8 @@ def run(root, path, args, plan, sha, entries):
             CRITIC_PROBE_FINAL_VIEW_RESOLUTION="1536",
             CRITIC_PROBE_FINAL_VIEW_SAMPLES="4",
         )
+    if plan.get("checkpoint_protocol") and plan["kind"] == "checkpoint":
+        env["SCENEEXPERT_POST_INITIAL_CAPTURE"] = "1"
     if plan["kind"] == "checkpoint" and "joint_action_policy" in plan:
         from scenesmith.scene_expert.joint_decision import trial_environment
         env["SCENEEXPERT_JOINT_DECISION"] = trial_environment(root, out, plan, arm)
@@ -1001,6 +1042,8 @@ def inspect(root, plan, sha, blind=None, *, verify_sources=False):
             job_uid=allocation["job_uid"],
             worker_uid=allocation["worker_uid"],
         )
+        if plan.get("checkpoint_protocol"):
+            expected["decision_budget_sha256"] = digest(decision_budget(plan))
         if (
             reference(root, out / "plan.json")["sha256"] != sha
             or launch != expected
@@ -1320,7 +1363,16 @@ def batch(root, path):
                     conditional=conditional,
                     service_seconds=times,
                     service_ratio=ratio,
-                    resource_gate=len(aligned) == 4
+                    primary_delivery={
+                        pid: record["arms"][treatment]["decision"].get("hint_delivered")
+                        for pid, record in plans.items() if record["arm_order"] == primary_order
+                    },
+                    resource_gate=(executor_only or (
+                        result["matched_hint_controls"] and all(
+                            record["arms"][treatment]["decision"].get("hint_delivered") is True
+                            for record in plans.values() if record["arm_order"] == primary_order
+                        )
+                    )) and len(aligned) == 4
                     and summary["rescues"] >= 2
                     and summary["regressions"] == 0
                     and not summary["unknown_pairs"]

@@ -61,7 +61,7 @@ def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
     destination = _target.get()
     import os
     playback = None
-    if os.getenv("SCENEEXPERT_GROUP_OUTPUT"):
+    if os.getenv("SCENEEXPERT_GROUP_OUTPUT") or os.getenv("SCENEEXPERT_CHOICE_FORK"):
         from scenesmith.scene_expert.group_scene import transport
         playback = transport()
     if destination is None and not dispatch_hooks and playback is None:

@@ -362,6 +362,20 @@ class InitialPair:
         write_json(directory / "returned_state.json", state)
         write_json(directory / "safety.json", {"message": message})
         result = read_json(directory / "result.json")
+        returned_hash = digest(state)
+        if returned_hash != result["raw_state_hash"]:
+            from scenesmith.scene_expert.slow_memory.paired_scoring import (
+                save_scoring_proof, score_raw_candidate,
+            )
+            report, proof = score_raw_candidate(agent.scene, agent.cfg)
+            if proof["raw_state_sha256"] != returned_hash:
+                raise ValueError("safety-returned scene changed during measurement")
+            evidence = directory / "returned_evaluation"
+            write_json(evidence / "report.json", report)
+            source = Path(self.snapshot["source_scene_root"]) if candidate == "A" else directory / "scene"
+            files = copy_scene_tree(source, evidence / "scene")
+            save_scoring_proof(evidence, report, proof, files)
+            result["returned_files"] = files
         result.update(
             status="completed",
             returned_state_hash=digest(state),
@@ -396,7 +410,7 @@ class InitialPair:
 
         directory = self.group / candidate
         if (
-            self.snapshot.get("decision_boundary") == "first_mutation"
+            self.snapshot.get("decision_boundary") in {"first_mutation", "post_initial_design_safety.v1"}
             and candidate == "A"
         ):
             from scenesmith.scene_expert.slow_memory.decision_pair import (
@@ -704,7 +718,7 @@ def _shadow_designer_run_config(agent: Any, snapshot: dict[str, Any]) -> Any:
         seed = read_json(slot / "reservation.json")["seed"]
         agent.designer.model_settings.extra_body = {**(agent.designer.model_settings.extra_body or {}),"seed":seed}
         run_config.model_provider = metered_provider(run_config.model_provider, slot)
-    if snapshot.get("decision_boundary") == "first_mutation":
+    if snapshot.get("decision_boundary") in {"first_mutation", "post_initial_design_safety.v1"}:
         if not isinstance(snapshot["input"], list):
             raise ValueError("shadow decision requires complete native list input")
         # SDK 0.6.4 rejects list input with a session unless merging is explicit.
@@ -712,6 +726,27 @@ def _shadow_designer_run_config(agent: Any, snapshot: dict[str, Any]) -> Any:
         # another history onto the already prepared decision-time input.
         run_config.session_input_callback = _merge_shadow_decision_history
     return run_config
+
+
+def restore_post_initial_safety(agent, saved: dict) -> None:
+    """Restore native safety counters and rollback data before starting a new change."""
+    controller = agent.furniture_safety_controller
+    dynamic = {"design_change_calls", "move_calls", "active_designer_call",
+               "move_calls_this_call", "physics_checks_this_call", "blocked_tool_calls_this_call",
+               "moves_by_object_this_call", "generate_asset_calls", "asset_generation_recovery_calls",
+               "last_asset_generation_had_failures", "rescale_counts", "should_finish",
+               "best_scene_state", "best_scores", "best_render_dir", "best_weighted_score",
+               "best_reasons", "best_plausibility_report"}
+    for name in dynamic:
+        value = saved[name]
+        if name == "best_scores" and value is not None:
+            from scenesmith.agent_utils.scoring import FurnitureCritiqueWithScores
+            value = FurnitureCritiqueWithScores.model_validate(value)
+        if name == "best_render_dir" and value is not None:
+            value = Path(value)
+        setattr(controller, name, value)
+    if json_value(vars(controller)) != saved:
+        raise ValueError("restored post-initial safety policy or counters differ")
 
 
 async def run_shadow(group: Path, candidate: str = "B") -> None:
@@ -746,11 +781,17 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
     destination.mkdir(exist_ok=True)
     private_root = destination / "scene"
     # Preserve any interrupted execution; a fresh group is required for retry.
-    copy_scene_tree(group / "input_scene", private_root)
+    if copy_scene_tree(group / "input_scene", private_root) != snapshot["files"]:
+        raise ValueError("private input files differ from signed inventory")
+    from scenesmith.scene_expert.slow_memory.paired_restoration import (
+        compare_executable_state, private_executable_state,
+    )
     mapped = rebase(snapshot, snapshot["source_scene_root"], str(private_root))
     room_dir = private_root / snapshot["room_relative"]
     room_dir.mkdir(parents=True, exist_ok=True)
-    state = mapped["state"]
+    state, _ = private_executable_state(
+        snapshot["state"], snapshot, group / "input_scene", private_root
+    )
     scene = RoomScene(
         room_geometry=RoomGeometry.from_dict(
             state["room_geometry"], scene_dir=room_dir
@@ -766,13 +807,11 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
     for key, value in mapped["scene_attributes"].items():
         setattr(scene, key, value)
     # Whole executable state is included in pairing, rather than a bounded summary.
-    restored = rebase(
-        json_value(scene.to_state_dict()),
-        str(private_root),
-        snapshot["source_scene_root"],
+    restored = json_value(scene.to_state_dict())
+    comparison = compare_executable_state(
+        snapshot["state"], restored, snapshot, group / "input_scene", private_root
     )
-    if restored != snapshot["state"]:
-        raise ValueError("restored scene differs from initial snapshot")
+    write_json(destination / "initial_restoration.json", comparison)
     house = (
         HouseLayout.from_dict(mapped["house_layout"], house_dir=private_root)
         if mapped["house_layout"]
@@ -819,6 +858,9 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
             or await agent.critic_session.get_items()
         ):
             raise ValueError("shadow sessions must be empty")
+        post_initial = snapshot.get("decision_boundary") == "post_initial_design_safety.v1"
+        if post_initial:
+            restore_post_initial_safety(agent, mapped["safety_controller"])
         transaction = agent._begin_furniture_design_transaction(call_kind=(
             "change" if snapshot.get("group_designer_event") == "request_design_change" else "initial"))
         restored_controller = rebase(
@@ -826,10 +868,10 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
             str(private_root),
             snapshot["source_scene_root"],
         )
-        if restored_controller != snapshot["safety_controller"]:
+        if not post_initial and restored_controller != snapshot["safety_controller"]:
             raise ValueError("restored safety-controller state differs")
         restore_random_state(snapshot["random_state"])
-        if snapshot.get("decision_boundary") == "first_mutation":
+        if snapshot.get("decision_boundary") in {"first_mutation", "post_initial_design_safety.v1"}:
             from scenesmith.scene_expert.slow_memory.decision_pair import (
                 restore_workflow,
             )
@@ -841,12 +883,18 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
             scope_sampler = ShadowScopeSampler(
                 destination, read_json(group / "A/first_request.json"), snapshot["shadow_sampling"],
             )
-        with capture_wire(
+        from contextlib import nullcontext
+        fork = nullcontext()
+        if os.getenv("SCENEEXPERT_CHOICE_FORK"):
+            from scenesmith.scene_expert.choice_fork import ChoiceFork
+            from scenesmith.scene_expert.group_scene import scene_transport
+            fork = scene_transport(ChoiceFork(group))
+        with fork, capture_wire(
             destination,
             scope_sampler=scope_sampler,
             expected_request=(
                 read_json(group / "A/first_request.json")
-                if snapshot.get("decision_boundary") == "first_mutation"
+                if snapshot.get("decision_boundary") in {"first_mutation", "post_initial_design_safety.v1"}
                 else None
             ),
         ):

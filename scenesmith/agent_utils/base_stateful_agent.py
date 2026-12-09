@@ -4131,18 +4131,8 @@ class BaseStatefulAgent(ABC):
             Prompt enum for domain-specific design change instruction.
         """
 
-    async def _request_design_change_impl(self, instruction: str) -> str:
-        """Implementation for design change request.
-
-        Args:
-            instruction: Specific changes to make based on critique feedback.
-
-        Returns:
-            Designer's report of what was changed.
-        """
-        console_logger.info("Tool called: request_design_change")
-        transaction = self._begin_furniture_design_transaction(call_kind="change")
-
+    def _prepare_design_change_instruction(self, instruction: str) -> str:
+        """Prepare the native change instruction for execution or checkpoint capture."""
         # Get instruction from prompt registry with domain-specific enum.
         prompt_enum = self._get_design_change_prompt_enum()
         full_instruction = self.prompt_registry.get_prompt(
@@ -4159,6 +4149,22 @@ class BaseStatefulAgent(ABC):
         )
         if context_block:
             full_instruction += "\n\n" + context_block
+
+        return full_instruction
+
+    async def _request_design_change_impl(self, instruction: str) -> str:
+        """Implementation for design change request.
+
+        Args:
+            instruction: Specific changes to make based on critique feedback.
+
+        Returns:
+            Designer's report of what was changed.
+        """
+        console_logger.info("Tool called: request_design_change")
+        transaction = self._begin_furniture_design_transaction(call_kind="change")
+
+        full_instruction = self._prepare_design_change_instruction(instruction)
 
         # Designer run with critique-based instruction.
         designer_start = time.time()
@@ -4387,4 +4393,7 @@ class BaseStatefulAgent(ABC):
             event="initial_design",
             text=(result.final_output or "") + safety_msg,
         )
+        if os.getenv("SCENEEXPERT_POST_INITIAL_CAPTURE") and self.agent_type.value == "furniture":
+            from scenesmith.scene_expert.group_checkpoint import capture_post_initial
+            await capture_post_initial(self)
         return (result.final_output or "") + safety_msg

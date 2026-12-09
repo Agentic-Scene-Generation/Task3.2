@@ -48,6 +48,9 @@ def reconstruct(root: Path, plan_ref: dict, arm: str, index: int) -> dict:
     slot = out / f"slot_{index:02}"
     payload = read_json(slot / "B/candidate_payload.json")
     unit = choice_evidence(slot, payload["agent_trace"])
+    if plan.get("choice_fork") == "offered_request.v1":
+        from scenesmith.scene_expert.choice_fork import verify_branch
+        unit["fork_sha256"] = verify_branch(slot, unit)
     action = unit["action_selected"]
     wire = read_json(slot / "http_bodies.json")
     turns = [
@@ -106,6 +109,11 @@ def reconstruct(root: Path, plan_ref: dict, arm: str, index: int) -> dict:
         remaining["tool_calls"] -= len(
             response["choices"][0]["message"].get("tool_calls") or []
         )
+    returned_files = ["B/returned_state.json", "B/safety.json"]
+    if (slot / "B/returned_evaluation/evaluation_proof.json").exists():
+        returned_files.extend("B/returned_evaluation/" + n for n in (
+            "evaluation_proof.json", "physics.json", "report.json"
+        ))
     originals = {
         name: reference(root, slot / name)
         for name in (
@@ -115,6 +123,7 @@ def reconstruct(root: Path, plan_ref: dict, arm: str, index: int) -> dict:
             "http_bodies.json",
             "B/report.json",
             "B/raw_state.json",
+            *returned_files,
             "reservation.json",
         )
     }
@@ -164,23 +173,67 @@ def reviewed(root: Path, entry: dict) -> dict:
     return saved
 
 
-def preference(a: dict, b: dict) -> dict | None:
+def same_prefix(left: dict, right: dict, tokenizer=None) -> bool:
+    """Allow transport-ID renaming only after checking linkage and actual training tokens."""
+    from copy import deepcopy
+    from scenesmith.scene_expert.choice_fork import without_seed
+
+    a, b = without_seed(left), without_seed(right)
+    if a == b:
+        return True
+
+    def linked(body):
+        record = deepcopy(body)
+        ids = {}
+        seen = set()
+        for message in record["messages"]:
+            for call in message.get("tool_calls") or []:
+                identity = call["id"]
+                if not isinstance(identity, str) or identity in ids:
+                    raise ValueError("ambiguous tool call identity")
+                ids[identity] = len(ids)
+                call["id"] = ids[identity]
+            if message.get("role") == "tool":
+                identity = message["tool_call_id"]
+                if identity not in ids or identity in seen:
+                    raise ValueError("unmatched tool result")
+                seen.add(identity)
+                message["tool_call_id"] = ids[identity]
+        return record
+
+    if tokenizer is None:
+        return False
+    try:
+        if linked(a) != linked(b):
+            return False
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    from scripts.train_sceneexpert_dpo import _normalize_tool_arguments
+
+    def tokens(body):
+        return tokenizer.apply_chat_template(
+            _normalize_tool_arguments(body["messages"]), tools=body["tools"],
+            tokenize=True, add_generation_prompt=True, enable_thinking=False,
+        )
+    return tokens(a) == tokens(b)
+
+
+def preference(a: dict, b: dict, *, tokenizer=None) -> dict | None:
     """Adjudicate two reconstructed choices; only the choice turn is a completion."""
     x, y = a["unit"], b["unit"]
-    def prefix(unit):
-        # The assigned sampling seed affects the draw, not the decision input tokens.
-        return {k: v for k, v in unit["request"].items() if k != "seed"}
-
+    common_fork = x.get("fork_sha256") and x["fork_sha256"] == y.get("fork_sha256")
     if (
-        x["action_selected"] is None
+        bool(x.get("fork_sha256") or y.get("fork_sha256")) and not common_fork
+        or x["action_selected"] is None
         or y["action_selected"] is None
         or a["task"] != b["task"]
         or a["cohort"] != b["cohort"]
         or a["spec"] != b["spec"]
         or a["opportunity"] != b["opportunity"]
         or x["action_selected"] == y["action_selected"]
-        or prefix(x) != prefix(y)
-        or any(x[k] != y[k] for k in ("before", "report_before", "menu", "budget"))
+        or not same_prefix(x["request"], y["request"], tokenizer)
+        or any(x[k] != y[k] for k in ("menu", "budget"))
+        or (not common_fork and any(x[k] != y[k] for k in ("before", "report_before")))
         or any(
             not q["grade"]["result_state_verified"]
             or q["grade"]["before"]["guard"] != "pass"
@@ -219,6 +272,7 @@ def main() -> None:
         type=Path,
         help="JSON list of two independently reviewed source entries",
     )
+    pair.add_argument("--tokenizer", type=Path, help="Local allocated Qwen tokenizer for transport-ID equivalence")
     for p in (pair, source):
         p.add_argument("output", type=Path)
     args = parser.parse_args()
@@ -230,7 +284,11 @@ def main() -> None:
     else:
         entries = read_json(args.entries)
         a, b = (reviewed(root, e) for e in entries)
-        row = preference(a, b)
+        tokenizer = None
+        if args.tokenizer:
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+        row = preference(a, b, tokenizer=tokenizer)
         value = dict(
             schema_version="sceneexpert.reviewed_choice_preferences.v1",
             sources=entries,

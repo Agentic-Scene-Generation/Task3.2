@@ -102,6 +102,57 @@ def equivalent_restored_state(
     return adjustments
 
 
+def private_executable_state(state, snapshot, source_copy: Path, private: Path):
+    """Relocate only declared native asset fields backed by both copies of the signed file."""
+    import hashlib
+
+    mapped = copy.deepcopy(state)
+    original = Path(snapshot["source_scene_root"])
+    private = private.resolve()
+    bindings = []
+    verified = set()
+    fields = [(base + [key], obj[key]) for base, obj in _objects(state)
+              for key in ("geometry_path", "sdf_path", "image_path") if obj.get(key)]
+    geometry = state.get("room_geometry") or {}
+    if geometry.get("sdf_path"):
+        fields.append((["room_geometry", "sdf_path"], geometry["sdf_path"]))
+    for field, value in fields:
+        path = Path(value)
+        if not path.is_absolute():
+            continue
+        if path.is_relative_to(original):
+            relative = path.relative_to(original)
+        elif path.is_relative_to(private):
+            relative = path.relative_to(private)
+        else:
+            raise ValueError(f"unbound executable asset at {field}")
+        key = relative.as_posix()
+        sha = snapshot["files"].get(key)
+        if key not in verified:
+            for root in (source_copy.resolve(), private):
+                target = root / relative
+                if not sha or not target.resolve().is_relative_to(root) or not target.is_file():
+                    raise ValueError(f"missing or escaped executable asset {key}")
+                with target.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != sha:
+                        raise ValueError(f"executable asset content differs at {key}")
+            verified.add(key)
+        dest = str(private / relative)
+        _get(mapped, field[:-1])[field[-1]] = dest
+        bindings.append(dict(field=field, relative=key, sha256=sha, source=value, private=dest))
+    return mapped, bindings
+
+
+def compare_executable_state(expected, actual, snapshot, source_copy: Path, private: Path):
+    """Return a reproducible equivalence witness for one archived-to-private transition."""
+    mapped, bindings = private_executable_state(expected, snapshot, source_copy, private)
+    rotations = equivalent_restored_state(mapped, actual)
+    return dict(protocol="sceneexpert.executable_state.v1", expected_sha256=digest(expected),
+                actual_sha256=digest(actual), mapped_sha256=digest(mapped),
+                original_root=snapshot["source_scene_root"], private_root=str(private.resolve()),
+                inventory_sha256=digest(snapshot["files"]), assets=bindings, rotations=rotations)
+
+
 def relocate_raw_assets(
     state: dict[str, Any],
     directory: Path,

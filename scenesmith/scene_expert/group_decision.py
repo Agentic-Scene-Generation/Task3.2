@@ -100,7 +100,14 @@ def context(root: Path, plan: dict) -> tuple:
     observation = bound_json(root, plan["observation"], "native prestate measurement")
     boundary = bound_json(root, plan["boundary"], "native decision boundary")
     if (
-        snap.get("decision_boundary") != "first_mutation"
+        snap.get("decision_boundary") != plan.get("checkpoint_protocol", "first_mutation")
+        or parent.get("checkpoint_protocol") != plan.get("checkpoint_protocol")
+        or (plan.get("checkpoint_protocol") and (
+            boundary.get("protocol") != plan["checkpoint_protocol"]
+            or boundary.get("decision_budget_sha256") != digest(plan["budget"])
+            or boundary.get("event") != "request_design_change"
+            or boundary.get("prefix_model_turns") != 0
+        ))
         or not isinstance(snap["input"], list)
         or digest(snap["state"])
         != observation["case_pack"]["physics_evidence"]["raw_state_sha256"]
@@ -231,6 +238,8 @@ def decision_run(
         if "joint_action_policy" in plan:
             from scenesmith.scene_expert.joint_decision import trial_environment
             env["SCENEEXPERT_JOINT_DECISION"] = trial_environment(root, slot, plan, arm)
+        if plan.get("choice_fork") == "offered_request.v1":
+            env["SCENEEXPERT_CHOICE_FORK"] = plan["choice_fork"]
         command = [
             sys.executable,
             str(root / "scripts/collect_sceneexpert_initial_pairs.py"),
@@ -425,6 +434,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     accounted = True
     prefix = None
     joint_delivery = False
+    hint_evidence = []
     for i in range(n):
         folder = output / f"slot_{i:02}"
         receipt = read_json(folder / "slot.json")
@@ -511,6 +521,8 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                     raise ValueError("recorded action differs from the SDK selection")
                 if inner != receipt.get("inner_moves") or delivered != receipt.get("joint_hint_delivered"):
                     raise ValueError("joint slot accounting differs from original tool receipts")
+                hint_evidence.append(dict(slot=i, retrieved=unit.get("retrieved"),
+                                          delivered=delivered, action=unit["action_selected"]))
                 joint_delivery |= delivered
                 measured["tool_calls"] += inner
             if any(receipt.get(k) != v for k, v in measured.items()):
@@ -573,6 +585,29 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                             )
                     else:
                         grade["action_selected"] = "ordinary_native_tools"
+                    raw_grade = dict(grade)
+                    returned = read_json(dest / "returned_state.json")
+                    if result["returned_state_hash"] != result["raw_state_hash"]:
+                        evidence = dest / "returned_evaluation"
+                        if grade["result_state_verified"] and (evidence / "evaluation_proof.json").is_file():
+                            files = result.get("returned_files")
+                            if tree_hashes(evidence / "scene") != files:
+                                raise ValueError("safety-returned asset inventory differs")
+                            validate_scoring_proof(evidence, dict(
+                                result, raw_files=files, raw_state_hash=digest(returned),
+                                evaluation_state_hash=digest(returned),
+                            ))
+                            grade = transition(initial, measure(
+                                read_json(evidence / "report.json"), returned, plan["spec"]
+                            ))
+                            grade["action_selected"] = raw_grade["action_selected"]
+                        else:
+                            grade.update(result_state_verified=False, rescued=None, harm=None,
+                                         retained_quality=None, reason="unverified_returned_state")
+                    grade.update(raw_grade=raw_grade, raw_rescue=raw_grade["rescued"],
+                                 returned_rescue=grade["rescued"], returned_sha256=digest(returned))
+                    if unit.get("restoration"):
+                        grade["initial_restoration"] = unit["restoration"]
                     repair_choices[str(i)] = grade
                     if i == decision_index:
                         repair_grade = grade
@@ -653,6 +688,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         accounted=accounted,
         costs=costs,
         choice=choice,
+        hint_evidence=hint_evidence,
         hint_delivered=bool(prefix and (selection["text"] or joint_delivery)),
         prefix_sha256=prefix,
         research_bounds=outcome_bounds(

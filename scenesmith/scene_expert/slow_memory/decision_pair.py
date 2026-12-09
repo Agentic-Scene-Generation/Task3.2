@@ -247,6 +247,8 @@ class DecisionModel(Model):
         self.model, self.observer = model, observer
 
     async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+        if callable(getattr(self.observer, "prepare", None)):
+            self.observer.prepare(args, kwargs)
         response = await self.model.get_response(*args, **kwargs)
         await self.observer.observe_response(response, args, kwargs)
         return response

@@ -21,6 +21,9 @@ SOURCES = {
         "joint_memory.py",
         "repair_endpoint.py",
         "joint_experience.py",
+        "choice_fork.py",
+        "slow_memory/paired_restoration.py",
+        "slow_memory/decision_pair.py",
         "research_endpoint.py",
         "reviewed_obligations.json",
         "slow_memory/pareto.py",
@@ -135,6 +138,7 @@ def choice_evidence(folder: Path, trace: dict) -> dict:
             inner_moves=0,
             adopted=False,
             action_selected=None,
+            retrieved=offer["memory"].get("selected"),
             delivered=bool(
                 offer["memory"]["text"] and any(received(t["request"]) for t in wire)
             ),
@@ -178,6 +182,7 @@ def choice_evidence(folder: Path, trace: dict) -> dict:
     return dict(
         inner_moves=count,
         adopted=outcome["reason"] == "protected_improvement",
+        retrieved=offer["memory"].get("selected"),
         delivered=bool(offer["memory"]["text"]),
         action_selected=action,
         reason=outcome["reason"],
@@ -205,7 +210,7 @@ def verify_choice_states(folder, unit, expected, initial, final, spec, actions, 
     from scenesmith.scene_expert.repair_endpoint import measure
     from scenesmith.scene_expert.slow_memory.paired import read_json
     from scenesmith.scene_expert.slow_memory.paired_restoration import (
-        equivalent_restored_state,
+        compare_executable_state, equivalent_restored_state,
     )
 
     (directory,) = (folder / "joint_decisions").glob("*/offer.json")
@@ -225,7 +230,12 @@ def verify_choice_states(folder, unit, expected, initial, final, spec, actions, 
     ):
         return False
     try:
-        equivalent_restored_state(expected, before)
+        if (folder / "snapshot.json").is_file():
+            unit["restoration"] = compare_executable_state(
+                expected, before, read_json(folder / "snapshot.json"), folder / "input_scene", folder / "B/scene"
+            )
+        else:
+            equivalent_restored_state(expected, before)
         option = unit["action_selected"]
         if option == "native_repair" and actions:
             ids = [c["id"] for c in trace["tool_calls"]]
@@ -326,6 +336,9 @@ def designer_tools(owner):
         decision = digest(
             [settings["plan_sha"], task, digest(state), digest(before), policy]
         )
+        if os.getenv("SCENEEXPERT_CHOICE_FORK"):
+            from scenesmith.scene_expert.choice_fork import offered_identity
+            decision = offered_identity(Path(settings["output"]), state, decision)
         offer = dict(
             decision_id=decision,
             options=memory["order"],

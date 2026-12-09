@@ -71,6 +71,7 @@ async def capture_designer(invoke, owner, *, role: str, event: str, **kwargs):
             dest = output / "decision_checkpoint"
             if (
                 config.get("capture_checkpoint")
+                and config.get("checkpoint_protocol", "first_mutation") == "first_mutation"
                 and not dest.exists()
                 and any(
                     item.type == "function_call" and item.name in DESIGN_TOOLS
