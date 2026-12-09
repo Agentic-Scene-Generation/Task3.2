@@ -372,6 +372,9 @@ def preflight(root, plan, *, live=True):
     frozen_repair = "joint_action_policy" in plan and (live or "repair_target" in spec)
     if frozen_repair and plan["kind"] == "checkpoint":
         verify_repair_calibration(root, plan, cohort)
+    opportunity = plan["budget"]
+    if plan["kind"] == "decision" or (frozen_repair and plan["kind"] == "checkpoint"):
+        opportunity = decision_budget(plan)
     constraint = spec["constraint"]
     if (
         spec["rule"] != RULE
@@ -454,9 +457,9 @@ def preflight(root, plan, *, live=True):
                 }
                 for a in plan["arm_order"]
             )
-            or plan["budget"]["resample_slots"] != 4
-            or plan["joint_action_policy"]["tool_calls"] > plan["budget"]["tool_calls"]
-            or plan["joint_action_policy"]["seconds"] > plan["budget"]["wall_seconds"]
+            or opportunity["resample_slots"] != 4
+            or plan["joint_action_policy"]["tool_calls"] > opportunity["tool_calls"]
+            or plan["joint_action_policy"]["seconds"] > opportunity["wall_seconds"]
         ):
             raise ValueError(
                 "joint comparison requires matched four-slot opportunities and bounded native cost"
@@ -492,8 +495,6 @@ def preflight(root, plan, *, live=True):
         or host.fragment
     ):
         raise ValueError("unsupported model or local service")
-    if plan["kind"] == "decision" or (plan["kind"] == "checkpoint" and "repair_target" in spec):
-        decision_budget(plan)
     b = plan["budget"]
     for key in (
         "tokens",
@@ -1367,11 +1368,9 @@ def batch(root, path):
                         pid: record["arms"][treatment]["decision"].get("hint_delivered")
                         for pid, record in plans.items() if record["arm_order"] == primary_order
                     },
-                    resource_gate=(executor_only or (
-                        result["matched_hint_controls"] and all(
-                            record["arms"][treatment]["decision"].get("hint_delivered") is True
-                            for record in plans.values() if record["arm_order"] == primary_order
-                        )
+                    resource_gate=(executor_only or all(
+                        record["arms"][treatment]["decision"].get("hint_delivered") is True
+                        for record in plans.values() if record["arm_order"] == primary_order
                     )) and len(aligned) == 4
                     and summary["rescues"] >= 2
                     and summary["regressions"] == 0

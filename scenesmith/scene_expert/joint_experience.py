@@ -247,8 +247,9 @@ def preference(a: dict, b: dict, *, tokenizer=None) -> dict | None:
         return None
     chosen, rejected = (a, b) if labels[0] else (b, a)
     return dict(
-        prompt=x["request"]["messages"],
-        tools=x["request"]["tools"],
+        endpoint="safety_returned.v1",
+        prompt=chosen["unit"]["request"]["messages"],
+        tools=chosen["unit"]["request"]["tools"],
         chosen=[chosen["completion"]],
         rejected=[rejected["completion"]],
         family=a["task"]["family"],

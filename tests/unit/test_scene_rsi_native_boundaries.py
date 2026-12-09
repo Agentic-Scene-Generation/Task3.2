@@ -52,6 +52,13 @@ def test_private_assets_and_rotation_are_the_only_equivalences(tmp_path):
     with pytest.raises(ValueError):
         check()
     actual["description"] = str(original)
+    state["room_geometry"]["sdf_path"] = "floor.sdf"
+    actual["room_geometry"]["sdf_path"] = "floor.sdf"
+    assert check()["assets"][0]["relative"] == "floor.sdf"
+    state["room_geometry"]["sdf_path"] = "../other/place.sdf"
+    with pytest.raises(ValueError):
+        check()
+    state["room_geometry"]["sdf_path"] = "floor.sdf"
     (private / "floor.sdf").write_bytes(b"other")
     with pytest.raises(ValueError):
         check()
@@ -233,3 +240,23 @@ def test_post_safety_checkpoint_seals_one_real_sdk_repair_request(
     assert meta["decision_budget_sha256"] == digest(budget)
     assert meta["wire_request_sha256"] == digest(wire)
     assert not list(out.glob("checkpoint_preparing_*"))
+
+
+def test_raw_success_cannot_replace_a_missing_safety_return(tmp_path):
+    from scenesmith.scene_expert.group_decision import safety_returned_grade
+    from scenesmith.scene_expert.slow_memory.paired import digest
+
+    state = {"objects": []}
+    receipt = dict(raw_state_hash=digest(state), returned_state_hash=digest(state))
+    raw = dict(result_state_verified=True, rescued=True, harm=False, retained_quality=True)
+    actual = safety_returned_grade(tmp_path, receipt, raw, {}, {}, state, {})
+    assert actual["raw_rescue"] is actual["returned_rescue"] is True
+    for returned, safety in ((None, {}), (state, None)):
+        grade = safety_returned_grade(tmp_path, receipt, raw, {}, {}, returned, safety)
+        assert grade["raw_rescue"] is True and grade["returned_rescue"] is None
+    other = {"objects": ["changed"]}
+    with pytest.raises(ValueError):
+        safety_returned_grade(tmp_path, receipt, raw, {}, {}, other, {})
+    receipt["returned_state_hash"] = digest(other)
+    grade = safety_returned_grade(tmp_path, receipt, raw, {}, {}, other, {})
+    assert grade["returned_rescue"] is None and raw["result_state_verified"]

@@ -119,8 +119,17 @@ def private_executable_state(state, snapshot, source_copy: Path, private: Path):
     for field, value in fields:
         path = Path(value)
         if not path.is_absolute():
-            continue
-        if path.is_relative_to(original):
+            room = private / snapshot.get("room_relative", ".")
+            target = (room / path).resolve()
+            if not room.resolve().is_relative_to(private) or not target.is_relative_to(private):
+                raise ValueError(f"relative executable asset escapes private scene at {field}")
+            relative = target.relative_to(private)
+            # Native asset selection may retain a missing preview name. Keep its
+            # literal value; never use an unbound preview for a relocated input.
+            if (field[-1] == "image_path" and relative.as_posix() not in snapshot["files"]
+                    and not target.exists() and not (source_copy / relative).exists()):
+                continue
+        elif path.is_relative_to(original):
             relative = path.relative_to(original)
         elif path.is_relative_to(private):
             relative = path.relative_to(private)
@@ -137,7 +146,7 @@ def private_executable_state(state, snapshot, source_copy: Path, private: Path):
                     if hashlib.file_digest(stream, "sha256").hexdigest() != sha:
                         raise ValueError(f"executable asset content differs at {key}")
             verified.add(key)
-        dest = str(private / relative)
+        dest = str(private / relative) if path.is_absolute() else value
         _get(mapped, field[:-1])[field[-1]] = dest
         bindings.append(dict(field=field, relative=key, sha256=sha, source=value, private=dest))
     return mapped, bindings

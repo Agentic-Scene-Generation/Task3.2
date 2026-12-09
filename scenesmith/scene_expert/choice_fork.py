@@ -117,8 +117,12 @@ def verify_branch(slot: Path, unit: dict) -> str:
     wire = read_json(slot / "http_bodies.json")
     seal = build_seal(slot, wire[1]["request"], wire[0])
     first = slot.parent / "slot_00"
+    first_wire = read_json(first / "http_bodies.json")
+    source_seal = build_seal(first, first_wire[1]["request"], first_wire[0])
     if (
-        wire[1]["request"] != unit["request"]
+        source_seal != seal or branch["source_slot"] != first.name
+        or branch["inspection"] != ("sampled" if slot == first else "replayed")
+        or wire[1]["request"] != unit["request"]
         or seal != read_json(first / "offered_request.json")
         or branch["seal_sha256"] != digest(seal)
         or branch["choosing_request_sha256"] != digest(unit["request"])

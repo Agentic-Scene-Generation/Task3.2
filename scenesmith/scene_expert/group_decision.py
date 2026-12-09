@@ -370,6 +370,38 @@ def verified_budget_stop(
     return exhausted and {v.name for v in folder.iterdir()} == {"slot.json"}
 
 
+def safety_returned_grade(dest, result, raw_grade, initial, spec, returned, safety):
+    """Grade the delivered layout; preserve the raw endpoint for action attribution."""
+    from scenesmith.scene_expert.repair_endpoint import measure, transition
+    from scenesmith.scene_expert.slow_memory.paired_scoring import validate_scoring_proof
+
+    grade = dict(raw_grade)
+    returned_sha = digest(returned) if returned is not None else None
+    missing = returned is None or safety is None
+    if not missing and returned_sha != result["returned_state_hash"]:
+        raise ValueError("returned scene differs from its result receipt")
+    if missing or returned_sha != result["raw_state_hash"]:
+        evidence = dest / "returned_evaluation"
+        available = not missing and (evidence / "scene").is_dir() and all(
+            (evidence / name).is_file() for name in ("evaluation_proof.json", "report.json", "physics.json")
+        )
+        if raw_grade["result_state_verified"] and available:
+            files = result.get("returned_files")
+            if tree_hashes(evidence / "scene") != files:
+                raise ValueError("safety-returned asset inventory differs")
+            validate_scoring_proof(evidence, dict(
+                result, raw_files=files, raw_state_hash=returned_sha, evaluation_state_hash=returned_sha,
+            ))
+            grade = transition(initial, measure(read_json(evidence / "report.json"), returned, spec))
+            grade["action_selected"] = raw_grade["action_selected"]
+        else:
+            grade.update(result_state_verified=False, rescued=None, harm=None, retained_quality=None,
+                         reason="missing_safety_return" if missing else "unverified_returned_state")
+    grade.update(endpoint="safety_returned.v1", raw_grade=raw_grade, raw_rescue=raw_grade["rescued"],
+                 returned_rescue=grade["rescued"], returned_sha256=returned_sha)
+    return grade
+
+
 def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     """Read native slot originals, including unexecuted and failed attempts."""
     from scenesmith.scene_expert.slow_memory.paired_scoring import (
@@ -467,14 +499,18 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 raise ValueError("candidate result refers to another state or snapshot")
             payload_path = dest / "candidate_payload.json"
             payload_sha = hashlib.sha256(payload_path.read_bytes()).hexdigest()
+            returned_path = dest / "returned_state.json"
+            safety_path = dest / "safety.json"
+            returned = read_json(returned_path) if returned_path.is_file() else None
+            safety = read_json(safety_path) if safety_path.is_file() else None
             if (
                 result.get("status") != "completed"
                 or result.get("candidate_payload_sha256") != payload_sha
                 or receipt.get("payload_sha256") != payload_sha
                 or tree_hashes(dest / "raw_scene") != result["raw_files"]
-                or result["returned_state_hash"]
-                != digest(read_json(dest / "returned_state.json"))
-                or result["safety_hash"] != digest(read_json(dest / "safety.json"))
+                or (returned_path.is_file() and result["returned_state_hash"] != digest(returned))
+                or (safety_path.is_file() and result["safety_hash"] != digest(safety))
+                or (not repair and (returned is None or safety is None))
             ):
                 raise ValueError("slot originals differ from the native result")
             payload = read_json(payload_path)
@@ -585,27 +621,9 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                             )
                     else:
                         grade["action_selected"] = "ordinary_native_tools"
-                    raw_grade = dict(grade)
-                    returned = read_json(dest / "returned_state.json")
-                    if result["returned_state_hash"] != result["raw_state_hash"]:
-                        evidence = dest / "returned_evaluation"
-                        if grade["result_state_verified"] and (evidence / "evaluation_proof.json").is_file():
-                            files = result.get("returned_files")
-                            if tree_hashes(evidence / "scene") != files:
-                                raise ValueError("safety-returned asset inventory differs")
-                            validate_scoring_proof(evidence, dict(
-                                result, raw_files=files, raw_state_hash=digest(returned),
-                                evaluation_state_hash=digest(returned),
-                            ))
-                            grade = transition(initial, measure(
-                                read_json(evidence / "report.json"), returned, plan["spec"]
-                            ))
-                            grade["action_selected"] = raw_grade["action_selected"]
-                        else:
-                            grade.update(result_state_verified=False, rescued=None, harm=None,
-                                         retained_quality=None, reason="unverified_returned_state")
-                    grade.update(raw_grade=raw_grade, raw_rescue=raw_grade["rescued"],
-                                 returned_rescue=grade["rescued"], returned_sha256=digest(returned))
+                    grade = safety_returned_grade(
+                        dest, result, grade, initial, plan["spec"], returned, safety
+                    )
                     if unit.get("restoration"):
                         grade["initial_restoration"] = unit["restoration"]
                     repair_choices[str(i)] = grade
@@ -678,6 +696,8 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         repair_grade.update(
             result_state_verified=False, rescued=None, harm=None, retained_quality=None
         )
+    if repair_grade is not None:
+        repair_grade.update(endpoint="safety_returned.v1", returned_rescue=repair_grade["rescued"])
     return dict(
         repair_grade=repair_grade,
         repair_choices=repair_choices if accounted else {},
