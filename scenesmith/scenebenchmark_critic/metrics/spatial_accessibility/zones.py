@@ -64,7 +64,7 @@ def _access_zones(
         long_span * 0.55,
         depth * 0.5,
     )
-    if affordance == "openable":
+    if affordance in {"openable", "open_shelf_front"}:
         return [front]
     if affordance in {"sittable", "supportable", "graspable", ""} or object_affordances(
         subject

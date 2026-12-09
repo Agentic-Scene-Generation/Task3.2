@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +32,19 @@ def score_raw_candidate(scene: Any, cfg: Any) -> tuple[dict[str, Any], dict[str,
     config = critic_config_from_any(cfg)
     if not config.enabled or "physics_collision" not in config.metrics:
         raise ValueError("raw candidate scoring requires the Main physics metric")
+    # Contract migration and Drake's composite-model name cache both write metadata.
+    scoring_scene = copy(scene)
+    scoring_scene.metadata = deepcopy(scene.metadata)
+    if hasattr(scene, "scenebenchmark_intent_contract"):
+        scoring_scene.scenebenchmark_intent_contract = deepcopy(
+            scene.scenebenchmark_intent_contract
+        )
+    scoring_scene.objects = {key: copy(obj) for key, obj in scene.objects.items()}
+    for obj in scoring_scene.objects.values():
+        obj.metadata = deepcopy(obj.metadata)
     settings = cfg.physics_validation
     collisions = compute_scene_collisions(
-        scene=scene,
+        scene=scoring_scene,
         penetration_threshold=settings.object_penetration_threshold_m,
         floor_penetration_tolerance=settings.floor_penetration_tolerance_m,
         manipuland_furniture_tolerance_m=settings.manipuland_furniture_tolerance_m,
@@ -58,10 +68,8 @@ def score_raw_candidate(scene: Any, cfg: Any) -> tuple[dict[str, Any], dict[str,
             for c in collisions
         ],
     }
-    # Main's adapter normally consumes a cached observation. Replace only the
-    # detached case pack's evidence; do not refresh live scene metadata or budgets.
     case_pack = deepcopy(
-        room_scene_to_case_pack(scene, stage="furniture", metrics=list(config.metrics))
+        room_scene_to_case_pack(scoring_scene, stage="furniture", metrics=list(config.metrics))
     )
     case_pack["physics_evidence"] = physics
     calibrate_contract(case_pack)

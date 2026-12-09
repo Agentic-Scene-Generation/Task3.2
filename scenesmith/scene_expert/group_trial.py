@@ -128,6 +128,9 @@ def check_assignment(root, plan):
     if not _safe_id(plan["pair_id"]) or plan["arm_order"] not in ARM_SETS[kind]:
         raise ValueError("invalid allocation identity or comparison")
     cohort = bound_json(root, plan["cohort"], "frozen semantic families")
+    from scenesmith.scene_expert import prospective_sources
+    if plan["task"]["namespace"] == prospective_sources.NAMESPACE:
+        return prospective_sources.check_assignment(root, cohort, plan)
     official = {r["task_id"]: r for r in census(root / SOURCE)["candidates"]}
     families, tasks, ids = set(), [], set()
     for task in cohort["tasks"]:
@@ -337,6 +340,43 @@ def decision_budget(plan: dict) -> dict:
     return b
 
 
+def _check_official_group(root, plan, spec, constraint):
+    from collections import Counter
+
+    row = next(
+        r
+        for r in census(root / SOURCE)["candidates"]
+        if r["task_id"] == plan["task"]["task_id"]
+    )
+    groups = [
+        g
+        for g in row["groups"]
+        if g["original"].strip() == spec["official_group"].strip()
+    ]
+
+    def category(value):
+        return value.strip().casefold().replace(" ", "_")
+
+    members = constraint["subjects"]
+    counts = Counter({category(members["category"]): members["count"]})
+    if members.get("secondary_category"):
+        counts[category(members["secondary_category"])] += members["secondary_count"]
+    if (
+        not constraint.get("evidence_span")
+        or constraint["evidence_span"] not in row["description"]
+        or len(groups) != 1
+        or row["scene_scope"] != "single_room"
+        or category(groups[0]["anchor"].partition(":")[0])
+        != category(constraint["targets"]["category"])
+        or len(set(groups[0]["members"])) != len(groups[0]["members"])
+        or counts
+        != Counter(category(v.partition(":")[0]) for v in groups[0]["members"])
+    ):
+        raise ValueError(
+            "group roles or counts differ from original official annotation"
+        )
+
+
 def preflight(root, plan, *, live=True):
     cohort = check_assignment(root, plan)
     if plan["kind"] == "source":
@@ -393,40 +433,9 @@ def preflight(root, plan, *, live=True):
         or len(spec["protected_checks"]) != len(set(spec["protected_checks"]))
     ):
         raise ValueError("invalid signed furniture requirement")
-    from collections import Counter
-
-    row = next(
-        r
-        for r in census(root / SOURCE)["candidates"]
-        if r["task_id"] == plan["task"]["task_id"]
-    )
-    groups = [
-        g
-        for g in row["groups"]
-        if g["original"].strip() == spec["official_group"].strip()
-    ]
-
-    def category(value):
-        return value.strip().casefold().replace(" ", "_")
-
-    members = constraint["subjects"]
-    counts = Counter({category(members["category"]): members["count"]})
-    if members.get("secondary_category"):
-        counts[category(members["secondary_category"])] += members["secondary_count"]
-    if (
-        not constraint.get("evidence_span")
-        or constraint["evidence_span"] not in row["description"]
-        or len(groups) != 1
-        or row["scene_scope"] != "single_room"
-        or category(groups[0]["anchor"].partition(":")[0])
-        != category(constraint["targets"]["category"])
-        or len(set(groups[0]["members"])) != len(groups[0]["members"])
-        or counts
-        != Counter(category(v.partition(":")[0]) for v in groups[0]["members"])
-    ):
-        raise ValueError(
-            "group roles or counts differ from original official annotation"
-        )
+    from scenesmith.scene_expert.prospective_sources import NAMESPACE
+    if plan["task"]["namespace"] != NAMESPACE:
+        _check_official_group(root, plan, spec, constraint)
     if not spec["protected_checks"]:
         raise ValueError("a furniture group requires preregistered protection checks")
     if plan.get("choice_fork") is not None and (
@@ -443,6 +452,8 @@ def preflight(root, plan, *, live=True):
         raise ValueError("checkpoint assignment must capture a native decision")
     refs = plan["source_files"]
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    if plan.get("task", {}).get("namespace") == "scenersi_prospective_source_v1":
+        required = required | {"scenesmith/scene_expert/prospective_sources.py"}
     executor_only = plan["arm_order"] == EXECUTOR_PAIR
     idx = None
     if executor_only and "joint_action_policy" not in plan:
@@ -899,6 +910,8 @@ def source_mismatches(root, plan):
     from scenesmith.scene_expert.replay_provenance import inside
 
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
+    if plan.get("task", {}).get("namespace") == "scenersi_prospective_source_v1":
+        required = required | {"scenesmith/scene_expert/prospective_sources.py"}
     refs = plan["source_files"]
     paths = {r["path"] for r in refs}
     if len(paths) != len(refs) or not required.issubset(paths):

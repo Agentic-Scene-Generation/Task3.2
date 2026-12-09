@@ -244,6 +244,13 @@ def preference(a: dict, b: dict, *, tokenizer=None) -> dict | None:
         )
     ):
         return None
+    if a["task"].get("namespace") == "scenersi_prospective_source_v1":
+        if (not common_fork or a["sampling_seed"] == b["sampling_seed"]
+                or any(q["grade"].get("harm") is not False
+                       or q["grade"].get("after", {}).get("guard") != "pass"
+                       or q["grade"]["returned_sha256"] != q["grade"]["after"].get("state_sha256")
+                       for q in (a, b))):
+            return None
     labels = [q["grade"]["retained_quality"] for q in (a, b)]
     if any(type(v) is not bool for v in labels) or labels[0] == labels[1]:
         return None
