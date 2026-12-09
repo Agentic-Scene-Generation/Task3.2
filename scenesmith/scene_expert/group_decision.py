@@ -385,7 +385,7 @@ def safety_returned_grade(dest, result, raw_grade, initial, spec, returned, safe
         available = not missing and (evidence / "scene").is_dir() and all(
             (evidence / name).is_file() for name in ("evaluation_proof.json", "report.json", "physics.json")
         )
-        if raw_grade["result_state_verified"] and available:
+        if raw_grade.get("reason") != "choice_state_mismatch" and available:
             files = result.get("returned_files")
             if tree_hashes(evidence / "scene") != files:
                 raise ValueError("safety-returned asset inventory differs")

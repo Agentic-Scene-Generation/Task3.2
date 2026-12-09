@@ -32,6 +32,32 @@ def offered_identity(slot: Path, state: dict, local_identity: str) -> str:
     return seal["menu"]["decision_id"]
 
 
+def embedded_images(messages):
+    """Yield original model-input images in message order, rejecting mutable references."""
+    import base64
+    import hashlib
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if part.get("type") in {"text", "input_text", "output_text"}:
+                continue
+            if part.get("type") not in {"image_url", "input_image"}:
+                raise ValueError("unsupported modality at the choosing request")
+            url = part.get("image_url")
+            url = url.get("url") if isinstance(url, dict) else url
+            if not isinstance(url, str) or not url.startswith("data:image/"):
+                raise ValueError("choice media requires immutable inline image bytes")
+            mime, sep, encoded = url.partition(";base64,")
+            if not sep:
+                raise ValueError("choice media lacks its base64 payload")
+            data = base64.b64decode(encoded, validate=True)
+            if not data:
+                raise ValueError("empty choice image")
+            yield part, data, dict(mime=mime[5:], sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+
+
 def build_seal(slot: Path, body: dict, prior: dict) -> dict:
     """Verify the actual SDK inspect reply, its tool result and the native remaining budget."""
     (offer_file,) = (slot / "joint_decisions").glob("*/offer.json")
@@ -63,6 +89,7 @@ def build_seal(slot: Path, body: dict, prior: dict) -> dict:
         first_request=without_seed(prior["request"]),
         inspect_response=prior["response"],
         choice_request=without_seed(body),
+        media=[ref for _, _, ref in embedded_images(body["messages"])],
         menu=offer["offer"],
         task=offer["task"],
         remaining=remaining,

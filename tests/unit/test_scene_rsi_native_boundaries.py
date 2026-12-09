@@ -260,3 +260,29 @@ def test_raw_success_cannot_replace_a_missing_safety_return(tmp_path):
     receipt["returned_state_hash"] = digest(other)
     grade = safety_returned_grade(tmp_path, receipt, raw, {}, {}, other, {})
     assert grade["returned_rescue"] is None and raw["result_state_verified"]
+
+
+def test_choice_training_reader_uses_the_exact_ordered_inline_images(tmp_path):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from scripts.train_sceneexpert_dpo import _read_rows
+    from scenesmith.scene_expert.choice_fork import embedded_images
+
+    parts = []
+    for color in ("red", "blue"):
+        buffer = BytesIO()
+        Image.new("RGB", (2, 1), color).save(buffer, format="PNG")
+        uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        parts.append(dict(type="image_url", image_url=dict(url=uri)))
+    messages = [dict(role="user", content=parts)]
+    assert len({ref["sha256"] for _, _, ref in embedded_images(messages)}) == 2
+    path = tmp_path / "fixture.jsonl"
+    path.write_text(json.dumps(dict(endpoint="safety_returned.v1", prompt=messages,
+                                    chosen=[], rejected=[], tools=[])), encoding="utf-8")
+    row, = _read_rows(path, dataset_dir=tmp_path)
+    assert row["prompt"][0]["content"] == [{"type": "image"}] * 2
+    assert [img.getpixel((0, 0)) for img in row["images"]] == [(255,0,0),(0,0,255)]
+    parts[0]["image_url"]["url"] = "https://example.invalid/mutable.png"
+    with pytest.raises(ValueError):
+        list(embedded_images(messages))

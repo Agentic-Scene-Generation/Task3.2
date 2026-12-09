@@ -153,6 +153,19 @@ def _read_rows(path: Path, *, dataset_dir: Path) -> list[dict[str, Any]]:
         row["images"] = [
             load_image(dataset_dir / str(image_path)) for image_path in image_paths
         ]
+        if payload.get("endpoint") == "safety_returned.v1":
+            from io import BytesIO
+            from scenesmith.scene_expert.choice_fork import embedded_images
+
+            for part, data, ref in embedded_images(row["prompt"]):
+                if image_paths:
+                    raise ValueError("choice image supplied both inline and by path")
+                with Image.open(BytesIO(data)) as image:
+                    if Image.MIME.get(image.format) != ref["mime"]:
+                        raise ValueError("choice image metadata differs from its content")
+                    row["images"].append(image.convert("RGB"))
+                part.clear()
+                part["type"] = "image"
         rows.append(row)
     return rows
 

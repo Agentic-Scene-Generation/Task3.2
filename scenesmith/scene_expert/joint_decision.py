@@ -29,7 +29,7 @@ SOURCES = {
         "slow_memory/pareto.py",
         "slow_memory/paired_scoring.py",
     )
-} | {"scenesmith/furniture_agents/tools/furniture_tools.py"}
+} | {"scenesmith/furniture_agents/tools/furniture_tools.py", "scripts/train_sceneexpert_dpo.py"}
 
 
 def trial_environment(root, output, plan, arm):
