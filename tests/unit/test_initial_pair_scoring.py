@@ -52,6 +52,9 @@ def _boundaries(
                 "metadata": {"physics": {"collisions": list(range(cached))}},
             }
 
+            self.metadata = self.state["metadata"]
+            self.objects = {}
+
         def to_state_dict(self):
             return self.state
 
@@ -71,7 +74,9 @@ def _boundaries(
 
     def compute(**kwargs):
         calls.append("physics")
-        assert kwargs["scene"] is scene
+        assert kwargs["scene"] is not scene
+        assert kwargs["scene"].metadata == scene.metadata
+        assert kwargs["scene"].metadata is not scene.metadata
         assert kwargs["penetration_threshold"] == 0.001
         if failure == "physics_error":
             raise RuntimeError("Drake unavailable")
@@ -95,7 +100,10 @@ def _boundaries(
 
     def pack(*args, **kwargs):
         calls.append("adapter")
-        return {"physics_evidence": copy.deepcopy(scene.state["metadata"]["physics"])}
+        scoring_scene, = args
+        scoring_scene.metadata["migrated_contract"] = True
+        assert "migrated_contract" not in scene.metadata
+        return {"physics_evidence": copy.deepcopy(scoring_scene.metadata["physics"])}
 
     adapter.room_scene_to_case_pack = pack
     config = ModuleType("scenesmith.scenebenchmark_critic.config")

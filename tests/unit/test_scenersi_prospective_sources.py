@@ -18,7 +18,7 @@ def test_unallocated_fixed_reply_cannot_be_sealed(tmp_path):
         reconstruct(tmp_path, reference(tmp_path, path), "native", 0)
 
 
-def test_controlled_sources_bind_count_parent_and_fold():
+def test_controlled_sources_bind_count_parent_and_fold(tmp_path):
     root = Path.cwd()
     if not (root / "tmp/local_only/pi_evidence/20261209_independent_sources_v1/six_roster.json").exists():
         pytest.skip("PI TRAIN fixtures are external to the checkout")
@@ -38,6 +38,17 @@ def test_controlled_sources_bind_count_parent_and_fold():
     cohort = dict(tasks=[task], source_protocol=NAMESPACE, train_choice_assignments=["first"],
                   assignments=dict(first=["decision", task["family"], plan["arm_order"]]))
     assert check_assignment(root, cohort, plan) == cohort
+    from scenesmith.scene_expert.group_trial import command
+    from scenesmith.scene_expert.prospective_sources import write_worker_input
+    import csv
+    args = command(root, dict(plan, kind="checkpoint"), "capture")
+    assert "--prompt-csv" in args and "--scene-eval" not in args
+    visible = tmp_path / "worker_input.csv"
+    write_worker_input(root, task, visible)
+    with visible.open(encoding="utf8") as stream:
+        only, = csv.DictReader(stream)
+    assert only["Description"] == task["prompt"]
+    assert only.keys() == {"ID", "Description", "Difficulty", "SceneScope", "CriticGoal"}
     for change in [dict(parent_sha256="cross-fold-parent"), dict(optimizer_fold="validation"), dict(prompt=row["addition"])]:
         other = dict(task, **change)
         with pytest.raises(ValueError):

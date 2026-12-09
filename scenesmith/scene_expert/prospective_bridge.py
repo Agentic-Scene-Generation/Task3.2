@@ -18,10 +18,8 @@ from scenesmith.scene_expert.prospective_sources import verified_bytes
 from scenesmith.scene_expert.slow_memory.paired import digest, write_json
 from scenesmith.scene_expert.slow_memory.paired_runtime import json_value
 from scenesmith.scene_expert.slow_memory.paired_scoring import score_raw_candidate
-from scenesmith.scenebenchmark_critic.config import critic_config_from_any
 from scenesmith.scenebenchmark_critic.core.geometry import front_vector
 from scenesmith.scenebenchmark_critic.core.surround import evaluate_ring
-from scenesmith.scenebenchmark_critic.metrics.spatial_accessibility.evaluator import evaluate_spatial_accessibility
 
 BRIDGE = "918d22fd3e4d1ced0bec70f578a79273d1db3e1c5b60c0b710d3682a54cb8edb"
 PROMPT = ("Arrange one puzzle table surrounded by six triangular stools. "
@@ -81,14 +79,27 @@ def import_condition(source: Path, condition: str, dest: Path) -> tuple[RoomScen
                 raise ValueError("open bookcase face or dimensions unbound")
         name = key.replace("_", " ")
         transform = RigidTransform(RollPitchYaw(pose[3:]), pose[:3])
+        sdf_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        metadata = {}
+        if key == "open_bookcase":
+            metadata["assigned_use_site"] = dict(protocol="scenersi.open_shelf_front.v1",
+                                                 object_id=key, sdf_sha256=sdf_sha, local_axis="+Y")
         room.add_object(SceneObject(UniqueID(key), ObjectType.FURNITURE, name, name, transform,
-                                    sdf_path=path, bbox_min=lo, bbox_max=hi))
+                                    sdf_path=path, bbox_min=lo, bbox_max=hi, metadata=metadata))
         instances[key] = dict(pose=pose, bbox=[lo.tolist(), hi.tolist()],
-                              native_sdf_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                              native_sdf_sha256=sdf_sha)
     if list(instances) != record["model_names"]:
         raise ValueError("native inventory differs from source")
+    shifts = []
+    for member in manifest["input_group"]:
+        pose = instances[member["id"]]["pose"]
+        if not np.allclose(pose[2:], [0., 0., 0., member["yaw"]], atol=1e-8):
+            raise ValueError("native seating orientation differs from its donor")
+        shifts.append(np.array(pose[:2]) - [member["x"], member["y"]])
+    if not np.allclose(shifts, shifts[0], atol=1e-8, rtol=0.):
+        raise ValueError("native group is not one rigid translation of its donor")
     builder = DiagramBuilder()
-    plant, graph = create_drake_plant_and_scene_graph_from_scene(scene=room, builder=builder)
+    _, graph = create_drake_plant_and_scene_graph_from_scene(scene=room, builder=builder)
     inspector = graph.model_inspector()
     # The fixed reference floor contributes one additional collision geometry.
     proximity = inspector.NumGeometriesWithRole(Role.kProximity)
@@ -122,9 +133,6 @@ def observe_return(owner: Any, scene: RoomScene, directory: Path) -> dict:
     axis = owner.scene.objects[UniqueID("open_bookcase")].transform.rotation().matrix()[:2, 1]
     if not np.allclose(axis, front_vector(shelf)):
         raise ValueError("native front disagrees with open SDF face")
-    check = dict(check_id="controlled.open_shelf_front", subject_id=shelf["id"],
-                 affordance="open_shelf_front")
-    access = evaluate_spatial_accessibility(pack, check, critic_config_from_any(owner.cfg))
     members = [f"triangular_stool_{i}" for i in range(1, 7)]
     ring = evaluate_ring(members, ["puzzle_table"], objects, dict(quantifier="exactly", count=6))
     hard = owner._evaluate_current_furniture_hard_state()
@@ -132,6 +140,9 @@ def observe_return(owner: Any, scene: RoomScene, directory: Path) -> dict:
     write_json(directory / "proof.json", proof)
     native_rows = [r for r in report["results"] if r.get("primary_object") == shelf["id"]
                    and r.get("metric") == "spatial_accessibility" and r.get("scoring_tier") == "core"]
+    if len(native_rows) != 1 or native_rows[0].get("diagnostics", {}).get("access_side") != "front":
+        raise ValueError("assigned shelf face lacks a unique native core access measurement")
+    access = native_rows[0]
     return dict(safety=safety, hard_valid=hard.hard_valid if hard else None,
                 before_sha256=digest(before), returned_sha256=digest(state),
                 scoring_sha256=proof["raw_state_sha256"], access=access, native_core_rows=native_rows,

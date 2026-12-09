@@ -93,6 +93,17 @@ def check_assignment(root: Path, cohort: dict, plan: dict) -> dict:
     return cohort
 
 
+def write_worker_input(root: Path, task: dict, path: Path) -> None:
+    """Publish the authenticated task to the native prompt-CSV loader, without assessor fields."""
+    row = training_sources(root).get(task["task_id"])
+    if row is None or row["task"] != task:
+        raise ValueError("unverified prospective Worker input")
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["ID", "Description", "Difficulty", "SceneScope", "CriticGoal"])
+        writer.writerow([task["task_id"], task["prompt"], "hard", "single_room", "Follow the room brief."])
+
+
 def main() -> None:
     """Print a private preparation record or the single allowed task text."""
     parser = argparse.ArgumentParser(description=__doc__)

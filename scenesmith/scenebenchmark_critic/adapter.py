@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 import re
 
 from typing import Any
@@ -624,6 +625,15 @@ def _object_to_geometry(
         "object_function_profile": _object_function_profile(obj, category),
         "metadata": dict(obj.metadata),
     }
+    site = obj.metadata.get("assigned_use_site")
+    if isinstance(site, dict) and site.get("protocol") == "scenersi.open_shelf_front.v1":
+        from hashlib import sha256
+
+        if (category != "bookshelf" or site.get("object_id") != str(obj.object_id)
+                or site.get("local_axis") != "+Y" or not obj.sdf_path
+                or sha256(Path(obj.sdf_path).read_bytes()).hexdigest() != site.get("sdf_sha256")):
+            raise ValueError("assigned open shelf face does not match the current asset")
+        functional_hints["assigned_open_shelf_front"] = True
     record["nav_obstacle_class"] = _nav_obstacle_class(record)
     interaction_height = record["functional_hints"].get("interaction_height_m")
     if isinstance(interaction_height, dict):

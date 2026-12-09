@@ -120,7 +120,12 @@ def main() -> None:
                                    for k, v in sources.items()}
         result["readonly"] = readonly_replay(root, out)
         result["bridge"] = bridge_pair(root, args.bridge.resolve(), out)
+        conditions = result["bridge"]["conditions"]
+        result["fixture_polarity_matched"] = (conditions["near"]["access"] == "fail"
+                                             and conditions["far"]["access"] == "pass")
         result["status"] = "measured"
+        result["next_stage"] = ("review_complete_context_protections" if result["fixture_polarity_matched"]
+                                else "hold_at_fixture_measurement")
     except Exception as exc:
         result.update(status="blocked", error=f"{type(exc).__name__}: {exc}")
         raise

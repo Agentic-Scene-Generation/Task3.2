@@ -295,6 +295,8 @@ def build_functional_dependency_checks(
 
 
 def _spatial_access_affordance(obj: dict[str, Any]) -> str | None:
+    if (obj.get("functional_hints") or {}).get("assigned_open_shelf_front") is True:
+        return "open_shelf_front"
     policy = _accessibility_policy(obj)
     if policy in {"ignored", "optional"}:
         return None

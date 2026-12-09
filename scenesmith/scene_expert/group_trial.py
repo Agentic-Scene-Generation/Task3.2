@@ -453,7 +453,9 @@ def preflight(root, plan, *, live=True):
     refs = plan["source_files"]
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
     if plan.get("task", {}).get("namespace") == "scenersi_prospective_source_v1":
-        required = required | {"scenesmith/scene_expert/prospective_sources.py"}
+        required = required | {"scenesmith/scene_expert/prospective_sources.py",
+                               "scenesmith/scenebenchmark_critic/metrics/spatial_accessibility/zones.py",
+                               "scenesmith/scenebenchmark_critic/metrics/functional_dependency/builder.py"}
     executor_only = plan["arm_order"] == EXECUTOR_PAIR
     idx = None
     if executor_only and "joint_action_policy" not in plan:
@@ -662,11 +664,13 @@ def command(root, plan, arm):
             ]
     if plan["kind"] == "decision":
         return ["native_decision_replay", arm, plan["snapshot"]["sha256"]]
+    source = ["--scene-eval", "500"]
+    if plan["task"].get("namespace") == "scenersi_prospective_source_v1":
+        source = ["--prompt-csv", str(output_dir(root, plan, arm) / "worker_input.csv")]
     return [
         "bash",
         "scripts/run_parallel_critic_on.sh",
-        "--scene-eval",
-        "500",
+        *source,
         "--scenes",
         str(plan["task"]["task_id"]),
         "--parallelism",
@@ -865,6 +869,9 @@ def run(root, path, args, plan, sha, entries):
             )
             rc = 0
         else:
+            if plan["task"].get("namespace") == "scenersi_prospective_source_v1":
+                from scenesmith.scene_expert.prospective_sources import write_worker_input
+                write_worker_input(root, plan["task"], out / "worker_input.csv")
             with (out / "native_worker.log").open("xb") as log:
                 rc = subprocess.run(
                     command(root, plan, arm),
@@ -911,7 +918,9 @@ def source_mismatches(root, plan):
 
     required = CODE | EXECUTION_CODE if "executable_start" in plan else CODE
     if plan.get("task", {}).get("namespace") == "scenersi_prospective_source_v1":
-        required = required | {"scenesmith/scene_expert/prospective_sources.py"}
+        required = required | {"scenesmith/scene_expert/prospective_sources.py",
+                               "scenesmith/scenebenchmark_critic/metrics/spatial_accessibility/zones.py",
+                               "scenesmith/scenebenchmark_critic/metrics/functional_dependency/builder.py"}
     refs = plan["source_files"]
     paths = {r["path"] for r in refs}
     if len(paths) != len(refs) or not required.issubset(paths):
