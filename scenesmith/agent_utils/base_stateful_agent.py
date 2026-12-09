@@ -61,7 +61,7 @@ from scenesmith.agent_utils.scoring import (
 )
 from scenesmith.agent_utils.stage_working_memory import StageWorkingMemory
 from scenesmith.scene_expert.context_bundle import build_stage_context_bundle
-from scenesmith.scene_expert.routing_dispatch import async_dispatch_hooks, routed_invocation
+from scenesmith.scene_expert.routing_dispatch import async_dispatch_hooks, repair_model_for, routed_invocation
 from scenesmith.scene_expert.slow_memory.paired_wire import (
     capture_wire,
     client_options,
@@ -122,6 +122,12 @@ async def _invoke_routed_agent(
         run_config = owner._create_run_config(role=role, event=event)
     if not os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT"):
         return await Runner.run(run_config=run_config, **runner_kwargs), None
+    model = repair_model_for(owner.agent_type.value, role, event)
+    if model is not None:
+        # RunConfig overrides the named agent model for this invocation alone.
+        # Keep the caller's provider, image filters and turn settings.
+        from dataclasses import replace
+        run_config = replace(run_config, model=model)
     with routed_invocation(
         owner.logger.output_dir, stage=owner.agent_type.value, role=role, event=event
     ) as decision_id:

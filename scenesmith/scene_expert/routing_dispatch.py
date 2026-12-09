@@ -38,6 +38,18 @@ def _capture() -> tuple[Path, dict] | None:
     return root, launch
 
 
+def repair_model_for(stage: str, role: str, event: str) -> str | None:
+    """Select the served model only for a launch with explicit repair policy."""
+    capture = _capture()
+    if capture is None or "repair_policy" not in capture[1]:
+        return None
+    from scenesmith.scene_expert.slow_memory.repair_policy import model_for
+
+    if os.getenv("SCENEEXPERT_GROUP_OUTPUT") or os.getenv("SCENEEXPERT_CHOICE_FORK"):
+        raise ValueError("repair policy requires the normal entry point")
+    return model_for(capture[1]["repair_policy"], stage, role, event)
+
+
 def _decision(launch: dict, path: Path, stage: str, role: str, event: str) -> dict:
     scenes = launch["dispatch_capture"]["cases_by_scene"]
     scene = next(
@@ -82,6 +94,9 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
         "request_id": request_id,
         "request_sha256": hashlib.sha256(request.content).hexdigest(),
     }
+    if "repair_policy" in launch:
+        from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
+        capture_request(root, launch["repair_policy"], row, request)
     _write(root, row["case_id"], request_id, "dispatch", row)
     # Correlation identifiers only. Never copy authorization headers or bodies.
     for key in (*context, "request_id"):
@@ -93,6 +108,8 @@ def _respond(root: Path, response: Any) -> None:
     receipt = response.request.extensions.get(CAPTURE_SCHEMA)
     if receipt is not None:
         case_id, request_id = receipt
+        from scenesmith.scene_expert.slow_memory.repair_policy import capture_response
+        extra = capture_response(root, case_id, request_id, response)
         _write(
             root,
             case_id,
@@ -102,6 +119,7 @@ def _respond(root: Path, response: Any) -> None:
                 "case_id": case_id,
                 "request_id": request_id,
                 "http_status": response.status_code,
+                **extra,
             },
         )
 
@@ -117,6 +135,9 @@ def async_dispatch_hooks() -> dict:
         _begin(root, launch, value, _SCOPE.get())
 
     async def response(value: Any) -> None:
+        from scenesmith.scene_expert.slow_memory.repair_policy import SCHEMA
+        if SCHEMA in value.request.extensions:
+            await value.aread()
         _respond(root, value)
 
     return {"request": [request], "response": [response]}

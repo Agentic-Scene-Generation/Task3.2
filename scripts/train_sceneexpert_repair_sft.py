@@ -1,0 +1,199 @@
+"""Fit only complete repair-Designer responses, summing token NLL per trajectory."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import sys
+from io import BytesIO
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scenesmith.scene_expert.choice_fork import embedded_images
+from scenesmith.scene_expert.prospective_sources import verified_bytes
+from scripts.train_sceneexpert_dpo import _load_processor, _normalize_tool_arguments
+
+
+def processor_digest(model: Path) -> str:
+    """Bind the template, tokenizer and modality settings used by the local processor."""
+    files = sorted(
+        {
+            *model.glob("*config.json"),
+            *model.glob("*template*.jinja"),
+            *model.glob("tokenizer.json"),
+            *model.glob("*.tiktoken"),
+            *model.glob("vocab.json"),
+            *model.glob("merges.txt"),
+        }
+    )
+    if (
+        not (model / "chat_template.jinja").is_file()
+        or not (model / "tokenizer.json").is_file()
+    ):
+        raise ValueError("local Qwen tokenizer and chat template required")
+    inventory = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in files]
+    return hashlib.sha256(
+        json.dumps(inventory, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def encode_response(processor, row: dict) -> dict:
+    """Mask the complete generation prefix, including all expanded vision tokens."""
+    import torch
+    from PIL import Image
+
+    messages = _normalize_tool_arguments(row["prompt"])
+    (msg,) = _normalize_tool_arguments([row["assistant"]])
+    images = []
+    for part, data, expected in embedded_images(messages):
+        with Image.open(BytesIO(data)) as image:
+            if Image.MIME[image.format] != expected["mime"]:
+                raise ValueError("image mime differs from wire input")
+            images.append(image.convert("RGB"))
+        part.clear()
+        part["type"] = "image"
+    kwargs = dict(tools=row["tools"], tokenize=False, **row["chat_template_kwargs"])
+    prefix = processor.apply_chat_template(
+        messages, add_generation_prompt=True, **kwargs
+    )
+    complete = processor.apply_chat_template(
+        messages + [msg], add_generation_prompt=False, **kwargs
+    )
+    if not complete.startswith(prefix):
+        raise ValueError("rendered assistant response changed the visible prompt")
+    # A template silently dropping a reasoning field cannot supervise the complete response.
+    thought = msg.get("reasoning_content") or msg.get("reasoning")
+    if thought and thought not in complete[len(prefix) :]:
+        raise ValueError("processor discarded returned reasoning")
+
+    def encode(text):
+        return processor(
+            text=[text],
+            images=images or None,
+            return_tensors="pt",
+            add_special_tokens=False,
+        )
+
+    inputs, pre = encode(complete), encode(prefix)
+    n = pre["input_ids"].shape[-1]
+    if inputs["input_ids"].shape[-1] <= n or not torch.equal(
+        inputs["input_ids"][:, :n], pre["input_ids"]
+    ):
+        raise ValueError("processor token boundary differs at the response")
+    labels = inputs["input_ids"].clone()
+    labels[:, :n] = -100
+    inputs["labels"] = labels
+    return inputs
+
+
+def train(args, data, processor) -> None:
+    """One shuffled visit per accepted assignment per epoch, one trajectory per step."""
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForImageTextToText
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("training requires an allocated GPU")
+    torch.manual_seed(args.seed)
+    model = AutoModelForImageTextToText.from_pretrained(
+        args.model, local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}
+    )
+    model = get_peft_model(
+        model,
+        LoraConfig(
+            r=32,
+            lora_alpha=64,
+            lora_dropout=0,
+            target_modules=[
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ],
+            exclude_modules=".*(visual|vision_tower).*",
+            task_type="CAUSAL_LM",
+        ),
+    )
+    model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
+    )
+    model.config.use_cache = False
+    model.train()
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad), lr=args.lr
+    )
+    rows = list(data)
+    random.Random(args.seed).shuffle(rows)
+    for trajectory in rows:
+        optimizer.zero_grad(set_to_none=True)
+        for call in trajectory["calls"]:
+            batch = encode_response(processor, call).to(model.device)
+            count = (batch["labels"][:, 1:] != -100).sum()
+            # HF's native loss is a token mean. Undo that reduction. Each
+            # assignment supplies one gradient step irrespective of call count.
+            (model(**batch).loss * count).backward()
+        optimizer.step()
+    model.save_pretrained(args.output)
+    processor.save_pretrained(args.output)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export", type=Path, required=True)
+    parser.add_argument("--export-sha256", required=True)
+    parser.add_argument("--processor-sha256", required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--train", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    args = parser.parse_args()
+    payload = json.loads(verified_bytes(args.export, args.export_sha256))
+    if payload.get("schema") != "sceneexpert.success_trajectories.v1":
+        raise ValueError("expected a reviewed single-trajectory export")
+    rows = payload["trajectories"]
+    if not rows or any(not r["calls"] for r in rows):
+        raise ValueError("no complete successful repair trajectories")
+    if (
+        processor_digest(args.model) != args.processor_sha256
+        or payload["processor_sha256"] != args.processor_sha256
+    ):
+        raise ValueError("processor differs from the frozen behavior policy")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    processor = _load_processor(
+        {"model": {"multimodal": True, "trust_remote_code": False}}, str(args.model)
+    )
+    counts = []
+    for row in rows:
+        counts.append(
+            sum(
+                int((encode_response(processor, call)["labels"] != -100).sum())
+                for call in row["calls"]
+            )
+        )
+    if args.train:
+        if args.output is None:
+            parser.error("--train requires a new --output directory")
+        args.output.mkdir(parents=True, exist_ok=False)
+        train(args, rows, processor)
+    print(
+        json.dumps(
+            {
+                "trajectories": len(counts),
+                "supervised_tokens_per_trajectory": counts,
+                "trained": args.train,
+                "seed": args.seed,
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

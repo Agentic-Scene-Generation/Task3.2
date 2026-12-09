@@ -104,15 +104,29 @@ def write_worker_input(root: Path, task: dict, path: Path) -> None:
         writer.writerow([task["task_id"], task["prompt"], "hard", "single_room", "Follow the room brief."])
 
 
+def write_native_original(root: Path, key: str, destination: Path) -> None:
+    """Export only the original TRAIN task through SceneSmith's integer scene-index API."""
+    source = training_sources(root)[key]["original"]
+    with destination.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["scene_index", "prompt"])
+        writer.writerow([int(source["ID"]), source["Description"]])
+
+
 def main() -> None:
     """Print a private preparation record or the single allowed task text."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task")
-    parser.add_argument("--instruction-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--instruction-only", action="store_true")
+    mode.add_argument("--native-original-csv", type=Path)
     args = parser.parse_args()
     sources = training_sources(Path.cwd())
     if args.task not in sources:
         parser.error("expected a registered TRAIN card")
+    if args.native_original_csv:
+        write_native_original(Path.cwd(), args.task, args.native_original_csv)
+        return
     row = sources[args.task]
     print(row["task"]["prompt"] if args.instruction_only else json.dumps(row, ensure_ascii=False))
 
