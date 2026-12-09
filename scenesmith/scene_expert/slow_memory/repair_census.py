@@ -111,6 +111,134 @@ def archive_index() -> list[dict]:
     return output
 
 
+def selected_archive_reach(index: list[dict]) -> dict:
+    """Inspect only old official TRAIN selections with authorized medium/hard assignments.
+
+    These are selected DPO-source runs. An answered repair is affirmative
+    evidence of reach; a missing payload is not a witnessed absence. Keep the
+    external controlled sources and serialized branch outcomes sealed.
+    """
+    rows = []
+    for entry in index:
+        if entry["kind"] != "selected":
+            continue
+        selected = Path(entry["path"])
+        cases = selected.parent / "runs/assigned_cases.csv"
+        case_rows = []
+        if cases.is_file():
+            with cases.open(encoding="utf-8-sig", newline="") as stream:
+                case_rows = list(csv.DictReader(stream))
+        for t in json.loads(verified_bytes(selected, entry["sha256"])):
+            if (
+                t["split"] != "train"
+                or t.get("dataset_namespace", "sceneeval500") != "sceneeval500"
+                or t["difficulty"] not in {"medium", "hard"}
+                or int(t["sceneeval_id"]) <= 100
+                or int(t["sceneeval_id"]) == 411
+            ):
+                continue
+            matches = [
+                c
+                for c in case_rows
+                if c["prompt"] == t["prompt"]
+                and int(c["case_id"]) == int(t["sceneeval_id"])
+            ]
+            if len(matches) > 1:
+                raise ValueError("ambiguous selected archive allocation")
+            calls = []
+            row = dict(
+                selection=entry["path"],
+                selection_sha256=entry["sha256"],
+                task=t["sceneeval_id"],
+                namespace="sceneeval500",
+                split="train",
+                difficulty=t["difficulty"],
+                prompt_sha256=hashlib.sha256(t["prompt"].encode()).hexdigest(),
+                reach="unknown",
+                delivery="unknown",
+                calls=calls,
+            )
+            rows.append(row)
+            if not matches:
+                row["reason"] = "no matching Worker assignment"
+                continue
+            case = matches[0]
+            row["cases"] = ref(cases)
+            if not re.fullmatch(r"batch_\d+", case["batch_id"]):
+                raise ValueError("invalid archive batch")
+            scene = (
+                cases.parent
+                / "critic_on"
+                / case["batch_id"]
+                / "hydra"
+                / f"scene_{int(case['scene_index']):03d}"
+            )
+            row["complete_house_present"] = (
+                scene / "combined_house/house_state.json"
+            ).is_file()
+            row["reason"] = (
+                "no independently certified whole-room endpoint for this selection"
+            )
+            for f in sorted(
+                (scene / "scene_expert/audit/llm_payloads").glob(
+                    "*designer_request_design_change.json"
+                )
+            ):
+                body = f.read_bytes()
+                event = json.loads(body)
+                if (
+                    (event.get("stage"), event.get("agent_role"), event.get("event"))
+                    != ("furniture", "designer", "request_design_change")
+                    or event.get("error")
+                    or not (event.get("output") or event.get("raw_response"))
+                ):
+                    continue
+                row["reach"] = "yes"
+                trace = event.get("agent_trace") or {}
+                results = {
+                    r["tool_call_id"]: r.get("output")
+                    for r in trace.get("tool_results", [])
+                    if r.get("tool_call_id")
+                }
+                moves = []
+                for action in trace.get("tool_calls") or []:
+                    fn = action.get("function", {})
+                    if (
+                        fn.get("name") != "move_furniture_tool"
+                        or action.get("id") not in results
+                    ):
+                        continue
+                    args = fn.get("arguments")
+                    args = json.loads(args) if isinstance(args, str) else args
+                    if (
+                        not isinstance(args, dict)
+                        or not {"object_id", "x", "y"} <= args.keys()
+                    ):
+                        continue
+                    moves.append(
+                        dict(
+                            call_id=action["id"],
+                            arguments=args,
+                            returned=results[action["id"]],
+                        )
+                    )
+                calls.append(
+                    dict(
+                        path=f.as_posix(),
+                        sha256=hashlib.sha256(body).hexdigest(),
+                        recorded_moves_with_returns=len(moves),
+                        first_move=moves[0] if moves else None,
+                        sdk_input_items=len(trace.get("run_input") or []),
+                    )
+                )
+    return dict(
+        selections=rows,
+        attempted_selection_table=cross_table(rows),
+        distinct_tasks=len({r["task"] for r in rows}),
+        population_denominator=None,
+    )
+
+
 def session_shape(path: Path) -> dict | None:
     """Read a sealed SQLite original without materializing image or tool payloads."""
     if not path.is_file() or any(
@@ -416,6 +544,7 @@ def census() -> dict:
         schema="sceneexpert.repair_census.v1",
         assignment_frame="extended210 full native readiness plans",
         archive_metadata=archive,
+        selected_dpo_archive=selected_archive_reach(archive),
         task_visits={str(k): v for k, v in by_task.items()},
         first_visit_table=cross_table(first),
         attempt_table=cross_table(rows),
@@ -424,7 +553,10 @@ def census() -> dict:
         descriptive_first_visit_bounds=reach_interval(first),
         population_upper_95=None,
         representative_natural_denominator=None,
-        confirmed_current_policy_successes=0,
+        historical_reached_and_verified=sum(
+            r["reach"] == "yes" and r["delivery"] == "success" for r in rows
+        ),
+        current_policy_success_rate=None,
         carriers=carrier_evidence(),
         exposed_407=exposed_replay(),
     )

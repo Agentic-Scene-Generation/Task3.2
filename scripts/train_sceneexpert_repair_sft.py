@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import tempfile
 import os
 import random
 import sys
@@ -90,7 +92,26 @@ def encode_response(processor, row: dict) -> dict:
     return inputs
 
 
-def train(args, data, processor) -> None:
+def verify_training_base(model: Path, manifest: dict, payload: dict) -> None:
+    """Bind the reviewed inference-to-training base mapping and every weight shard."""
+    if (
+        payload["behavior_condition"] != "base"
+        or manifest["inference_base_sha256"] != payload["base_sha256"]
+        or manifest["processor_sha256"] != payload["processor_sha256"]
+    ):
+        raise ValueError("first-round SFT requires the approved base-to-base mapping")
+    files = manifest["files"]
+    actual = {p.name for p in model.glob("*.safetensors")}
+    indices = {p.name for p in model.glob("*.safetensors.index.json")}
+    if not actual or set(files) != actual | indices:
+        raise ValueError("training weight inventory differs from the reviewed mapping")
+    for name, expected in files.items():
+        with (model / name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"training shard fingerprint mismatch: {name}")
+
+
+def train(args, data, processor, destination: Path) -> None:
     """One shuffled visit per accepted assignment per epoch, one trajectory per step."""
     import torch
     from peft import LoraConfig, get_peft_model
@@ -140,8 +161,8 @@ def train(args, data, processor) -> None:
             # assignment supplies one gradient step irrespective of call count.
             (model(**batch).loss * count).backward()
         optimizer.step()
-    model.save_pretrained(args.output)
-    processor.save_pretrained(args.output)
+    model.save_pretrained(destination)
+    processor.save_pretrained(destination)
 
 
 def main() -> None:
@@ -152,6 +173,8 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--train", action="store_true")
+    parser.add_argument("--base-mapping", type=Path)
+    parser.add_argument("--base-mapping-sha256")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=1e-5)
     args = parser.parse_args()
@@ -181,8 +204,38 @@ def main() -> None:
     if args.train:
         if args.output is None:
             parser.error("--train requires a new --output directory")
-        args.output.mkdir(parents=True, exist_ok=False)
-        train(args, rows, processor)
+        if not args.base_mapping or not args.base_mapping_sha256:
+            parser.error(
+                "training requires the independently verified inference-to-HF weight mapping"
+            )
+        if not math.isfinite(args.lr) or args.lr <= 0:
+            parser.error("expected a positive finite learning rate")
+        verify_training_base(
+            args.model,
+            json.loads(verified_bytes(args.base_mapping, args.base_mapping_sha256)),
+            payload,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+            stage = Path(tmp) / "completed"
+            train(args, rows, processor, stage)
+            (stage / "training_receipt.json").write_text(
+                json.dumps(
+                    dict(
+                        export_sha256=args.export_sha256,
+                        base_mapping_sha256=args.base_mapping_sha256,
+                        processor_sha256=args.processor_sha256,
+                        seed=args.seed,
+                        learning_rate=args.lr,
+                        trajectory_count=len(counts),
+                        supervised_tokens=counts,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            stage.rename(args.output)
     print(
         json.dumps(
             {

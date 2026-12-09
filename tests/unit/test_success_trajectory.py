@@ -50,6 +50,8 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
         assignment = dict(
             case_id=case,
             assignment_id=case,
+            namespace="fixture",
+            task_id=case,
             attempt_id="run" + case,
             family="family",
             parent_sha256="d" * 64,
@@ -181,6 +183,8 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
 def test_cross_fold_and_duplicate_rejected():
     row = dict(
         assignment_id="a",
+        namespace="fixture",
+        task_id="1",
         split="train",
         family="f",
         parent_sha256="p",

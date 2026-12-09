@@ -29,6 +29,9 @@ def partition(assignments: list[dict]) -> None:
         if not aid or aid in ids or fold not in {"train", "validation", "test"}:
             raise ValueError("duplicate assignment or invalid fold")
         ids.add(aid)
+        task = (item["namespace"], item["task_id"])
+        if not all(task) or folds.setdefault(("task", task), fold) != fold:
+            raise ValueError("cross-fold or missing namespaced task")
         for key in ("family", "parent_sha256", "raw_row_sha256", "prompt_sha256"):
             value = item[key]
             if not value or folds.setdefault((key, value), fold) != fold:
@@ -176,11 +179,14 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         outcomes.append(
             dict(assignment_id=aid, delivery=state, reason=reason, calls=len(calls))
         )
+    behavior = original(root, plan["behavior_policy"])
     return dict(
         schema="sceneexpert.success_trajectories.v1",
+        base_sha256=behavior["base_sha256"],
+        behavior_condition=behavior["condition"],
         trajectories=examples,
         ledger=outcomes,
-        processor_sha256=original(root, plan["behavior_policy"])["processor_sha256"],
+        processor_sha256=behavior["processor_sha256"],
         behavior_policy_sha256=plan["behavior_policy"]["sha256"],
         counts=dict(Counter(row["delivery"] for row in outcomes)),
     )
