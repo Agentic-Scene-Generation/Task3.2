@@ -711,6 +711,19 @@ def test_calibration_counts_reviewed_geometry_once(tmp_path):
         validate([dict(slices[0], reviewer=""), *slices[1:]])
 
 
+def test_repair_calibration_rejects_distinct_checkpoints_from_one_family(tmp_path):
+    tasks = [dict(family=f"family-{i}", split="train") for i in range(7)]
+    slices = [
+        dict(task=task, checkpoint=dict(sha256=f"{i:064x}"),
+             pi_label="pass" if i < 4 else "fail")
+        for i, task in enumerate([*tasks, tasks[0]])
+    ]
+    with pytest.raises(ValueError, match="independent TRAIN family"):
+        trial.validate_calibration(
+            tmp_path, dict(tasks=tasks), dict(repair_target={}), dict(slices=slices)
+        )
+
+
 def test_missing_seating_policy_is_unknown():
     report, state, spec = group_fixture()
     spec.pop("max_horizontal_aabb_gap_m")

@@ -196,6 +196,10 @@ def check_assignment(root, plan):
 def validate_calibration(root, cohort, spec, calibration):
     """Require independent reviewed TRAIN geometry measured under the target policy."""
     slices = calibration["slices"]
+    if "repair_target" in spec:
+        families = [row["task"]["family"] for row in slices]
+        if len(set(families)) != len(families):
+            raise ValueError("repair calibration counts each independent TRAIN family once")
     verdicts, identities = [], set()
     from scenesmith.scene_expert.group_evidence import endpoint
 
