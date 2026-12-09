@@ -52,7 +52,15 @@ def validate_deployment(root, plan, arm):
     if not review["ready"]:
         raise ValueError("paired native decisions are incomplete")
     result = review["arms"][arm]["decision"]
-    selected = result["choice"]["index"]
+    delivery = result.get("delivery", {})
+    if result.get("repair_grade") is not None:
+        if not delivery.get("verified") or not delivery.get("returned_sha256"):
+            raise ValueError("scene requires a verified safety-returned delivery")
+        selected = delivery["slot"]
+    else:
+        selected = result["choice"]["index"]
+    if type(selected) is not int or selected < 0:
+        raise ValueError("scene has no dispatched delivery slot")
     output = output_dir(root, decision, arm)
     slot = output / f"slot_{selected:02}"
     return decision, slot, result

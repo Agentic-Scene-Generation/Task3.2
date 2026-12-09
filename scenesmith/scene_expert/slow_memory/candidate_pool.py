@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+POST_INITIAL = "post_initial_design_safety.v1"
+REPAIR_EVENT = "request_design_change"
+
 POOL_PROTOCOL = "sceneexpert.fixed_candidate_pool.v1"
 PAIR_LOCAL_PROTOCOL = "sceneexpert.fixed_candidate_pool.pair_local_v2"
 
@@ -61,8 +64,12 @@ def candidate_names(snapshot: dict[str, Any]) -> tuple[str, ...]:
         raise ValueError(
             "candidate pool differs from the frozen four-candidate protocol"
         )
-    if snapshot.get("decision_boundary") != "first_mutation":
-        raise ValueError("candidate pools require an exact first-mutation request")
+    boundary = snapshot.get("decision_boundary")
+    if boundary != "first_mutation" and not (
+        boundary == POST_INITIAL and snapshot.get("group_designer_event") == REPAIR_EVENT
+        and snapshot.get("prefix_model_turns") == 0
+    ):
+        raise ValueError("candidate pools require an exact supported decision boundary and event")
     return tuple(policy["candidates"])
 
 

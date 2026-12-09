@@ -71,15 +71,17 @@ def test_private_assets_and_rotation_are_the_only_equivalences(tmp_path):
         {"seeds": []},
         {"model_context_tokens": True},
         {"model_calls": 1},
+        {"model_calls": 11},
+        {"tokens": 12287},
     ],
 )
 def test_capture_and_decision_share_opportunities(change):
     budget = dict(
         resample_slots=4,
-        tokens=4096,
+        tokens=12288,
         model_context_tokens=1024,
         seeds=[1, 2, 3, 4],
-        model_calls=8,
+        model_calls=12,
         tool_calls=12,
         required_free_bytes=1,
         hint_chars=50,
@@ -286,3 +288,23 @@ def test_choice_training_reader_uses_the_exact_ordered_inline_images(tmp_path):
     parts[0]["image_url"]["url"] = "https://example.invalid/mutable.png"
     with pytest.raises(ValueError):
         list(embedded_images(messages))
+
+
+def test_candidate_pool_accepts_only_registered_post_initial_event():
+    from scenesmith.scene_expert.slow_memory.candidate_pool import POST_INITIAL, REPAIR_EVENT, candidate_names, pool_policy
+    snap = dict(candidate_pool=pool_policy(4), decision_boundary=POST_INITIAL,
+                group_designer_event=REPAIR_EVENT, prefix_model_turns=0)
+    assert len(candidate_names(snap)) == 4
+    for wrong in (dict(decision_boundary="v_next"), dict(group_designer_event="initial"), dict(prefix_model_turns=1)):
+        with pytest.raises(ValueError):
+            candidate_names(dict(snap, **wrong))
+
+
+def test_reviewed_train_choice_reserves_internal_and_outer_tools():
+    from scenesmith.scene_expert.group_trial import decision_budget
+    b = dict(tokens=1200, model_context_tokens=100, model_calls=12, tool_calls=36,
+             wall_seconds=60, resample_slots=4, seeds=list(range(4)), hint_chars=1, required_free_bytes=1)
+    plan = dict(kind="decision", purpose="reviewed_train_choice", budget=b, joint_action_policy=dict(tool_calls=7, seconds=30))
+    assert decision_budget(plan) == b
+    with pytest.raises(ValueError):
+        decision_budget(dict(plan, budget=dict(b, tool_calls=35)))

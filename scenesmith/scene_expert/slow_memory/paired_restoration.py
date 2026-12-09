@@ -152,14 +152,45 @@ def private_executable_state(state, snapshot, source_copy: Path, private: Path):
     return mapped, bindings
 
 
+def physics_witness(state, report, proof):
+    """Bind a detached native collision computation to its exact input and geometry."""
+    physics = report["case_pack"]["physics_evidence"]
+    raw = digest(state)
+    if (proof["raw_state_sha256"] != raw or proof["evaluation_state_sha256"] != raw
+            or physics["raw_state_sha256"] != raw or digest(report) != proof["report_sha256"]
+            or digest(physics) != proof["physics_sha256"] or physics["available"] is not True
+            or proof["scene_content_hash"] != physics["scene_hash"]):
+        raise ValueError("physics witness differs from its native state or report")
+    return dict(state=raw, content=proof["scene_content_hash"], report=proof["report_sha256"],
+                collisions=digest({k: v for k, v in physics.items() if k not in {"raw_state_sha256", "scene_hash"}}))
+
+
 def compare_executable_state(expected, actual, snapshot, source_copy: Path, private: Path):
     """Return a reproducible equivalence witness for one archived-to-private transition."""
     mapped, bindings = private_executable_state(expected, snapshot, source_copy, private)
+    field = "scenebenchmark_physics_evidence"
+    before = (mapped.get("metadata", {}).get(field) or {}).get("scene_hash")
+    after = (actual.get("metadata", {}).get(field) or {}).get("scene_hash")
+    cache = None
+    if before != after:
+        from .candidate_pool import POST_INITIAL
+        if snapshot.get("decision_boundary") != POST_INITIAL:
+            raise ValueError("unexpected native physics cache change")
+        src = snapshot.get("source_physics", {})
+        path = private.parent / "transaction_physics.json"
+        dst = read_json(path) if path.is_file() else {}
+        if (not before or not after or src.get("state") != digest(expected)
+                or dst.get("state") != digest(actual) or src.get("content") != before
+                or dst.get("content") != after or not src.get("collisions")
+                or src["collisions"] != dst.get("collisions")):
+            raise ValueError("physics cache refresh lacks matching source and transaction witnesses")
+        mapped["metadata"][field]["scene_hash"] = after
+        cache = dict(source=src, transaction=dst)
     rotations = equivalent_restored_state(mapped, actual)
     return dict(protocol="sceneexpert.executable_state.v1", expected_sha256=digest(expected),
                 actual_sha256=digest(actual), mapped_sha256=digest(mapped),
                 original_root=snapshot["source_scene_root"], private_root=str(private.resolve()),
-                inventory_sha256=digest(snapshot["files"]), assets=bindings, rotations=rotations)
+                inventory_sha256=digest(snapshot["files"]), assets=bindings, rotations=rotations, cache_refresh=cache)
 
 
 def relocate_raw_assets(

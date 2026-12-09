@@ -12,6 +12,7 @@ from time import monotonic
 from scenesmith.scene_expert.group_evidence import endpoint
 from scenesmith.scene_expert.group_memory import select_hints
 from scenesmith.scene_expert.group_meter import service_cost
+from scenesmith.scene_expert.slow_memory.candidate_pool import REPAIR_EVENT
 from scenesmith.scene_expert.replay_provenance import bound_file, bound_json
 from scenesmith.scene_expert.slow_memory.paired import (
     copy_scene_tree,
@@ -105,7 +106,7 @@ def context(root: Path, plan: dict) -> tuple:
         or (plan.get("checkpoint_protocol") and (
             boundary.get("protocol") != plan["checkpoint_protocol"]
             or boundary.get("decision_budget_sha256") != digest(plan["budget"])
-            or boundary.get("event") != "request_design_change"
+            or boundary.get("event") != REPAIR_EVENT
             or boundary.get("prefix_model_turns") != 0
         ))
         or not isinstance(snap["input"], list)
@@ -134,6 +135,14 @@ def context(root: Path, plan: dict) -> tuple:
         or proof["raw_state_sha256"] != digest(snap["state"])
     ):
         raise ValueError("checkpoint measurement is not bound to native state")
+    if plan.get("checkpoint_protocol"):
+        from .slow_memory.paired_restoration import physics_witness
+        repair_tools = [tool["function"]["name"] for tool in wire["tools"]]
+        initial_tools = [name for name in repair_tools if name not in {"inspect_joint_repair", "choose_joint_repair"}]
+        if (boundary.get("initial_phase") != "initial_design" or boundary.get("initial_tools") != initial_tools
+                or boundary.get("repair_tools") != repair_tools or not boundary.get("source_history_sha256")
+                or snap.get("source_physics") != physics_witness(snap["state"], observation, proof)):
+            raise ValueError("unverified initial tool phase or source physics witness")
     if tree_hashes(source / "input_scene") != snap["files"]:
         raise ValueError("restorable scene files changed")
     verify_pair_code_provenance(snap["code_provenance"], repo_root=root)
@@ -201,6 +210,7 @@ def decision_run(
     )
     chosen = None
     decision_index = None
+    first_finished = None
     for i in range(count):
         slot = output / f"slot_{i:02}"
         slot.mkdir()
@@ -312,6 +322,8 @@ def decision_run(
             actions, complete = furniture_mutations(
                 DesignerAudit(str(payload_path), facts["payload_sha256"], payload)
             )
+            if first_finished is None and complete and facts["tokens"] is not None and min(remaining.values()) >= 0:
+                first_finished = i
             if (
                 decision_index is None
                 and (
@@ -339,6 +351,9 @@ def decision_run(
         dict(
             index=chosen,
             decision_index=decision_index,
+            delivery_index=decision_index if decision_index is not None else (
+                chosen if chosen is not None else first_finished
+            ),
             slots=count,
             selector="first_completed_with_successful_mutation_within_budget.v1",
             remaining=remaining,
@@ -452,6 +467,8 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     remaining = {k: plan["budget"][k] for k in ("tokens", "model_calls", "tool_calls")}
     actual_choice = None
     decision_index = None
+    first_finished = None
+    silent_grade = None
     repair_grade = None
     repair_choices = {}
     repair = "repair_target" in plan["spec"]
@@ -465,7 +482,6 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         initial = measure(observation, original["state"], plan["spec"])
     accounted = True
     prefix = None
-    joint_delivery = False
     hint_evidence = []
     for i in range(n):
         folder = output / f"slot_{i:02}"
@@ -559,7 +575,6 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                     raise ValueError("joint slot accounting differs from original tool receipts")
                 hint_evidence.append(dict(slot=i, retrieved=unit.get("retrieved"),
                                           delivered=delivered, action=unit["action_selected"]))
-                joint_delivery |= delivered
                 measured["tool_calls"] += inner
             if any(receipt.get(k) != v for k, v in measured.items()):
                 raise ValueError("slot usage differs from native result")
@@ -584,6 +599,11 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
                 actual_choice = i
             validate_scoring_proof(dest, result)
             report = read_json(dest / "report.json")
+            if first_finished is None and accounted and complete and min(remaining.values()) >= 0:
+                first_finished = i
+                if repair:
+                    raw_grade = dict(transition(initial, measure(report, raw, plan["spec"])), action_selected=None)
+                    silent_grade = safety_returned_grade(dest, result, raw_grade, initial, plan["spec"], returned, safety)
             if (
                 "joint_action_policy" in plan
                 and (unit["action_selected"] or (repair and actions))
@@ -678,20 +698,27 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         and choice["elapsed_sec"] <= plan["budget"]["wall_seconds"]
     )
     if repair and repair_grade is None:
-        # When every dispatch is accounted and the selector retained the original,
-        # that same measured checkpoint is the delivered state.
-        if accounted and actual_choice is None:
-            repair_grade = dict(transition(initial, initial), action_selected=None)
+        if accounted and actual_choice is None and silent_grade is not None:
+            repair_grade = silent_grade
         else:
             repair_grade = dict(
                 before=initial,
                 triggered=eligible(initial),
+                reason="no_verified_dispatch" if not executed else "delivery_unaccounted",
                 result_state_verified=False,
                 rescued=None,
                 harm=None,
                 retained_quality=None,
                 action_selected=None,
             )
+    delivery_index = decision_index if decision_index is not None else (
+        actual_choice if actual_choice is not None else first_finished
+    )
+    if "delivery_index" in choice and choice["delivery_index"] != delivery_index:
+        raise ValueError("recorded delivery slot differs from the frozen selector")
+    delivery = dict(slot=delivery_index, endpoint="safety_returned.v1",
+                    returned_sha256=(repair_grade or {}).get("returned_sha256"),
+                    verified=bool(accounted and repair_grade and repair_grade["result_state_verified"]))
     if repair_grade and not accounted:
         repair_grade.update(
             result_state_verified=False, rescued=None, harm=None, retained_quality=None
@@ -699,6 +726,7 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
     if repair_grade is not None:
         repair_grade.update(endpoint="safety_returned.v1", returned_rescue=repair_grade["rescued"])
     return dict(
+        delivery=delivery,
         repair_grade=repair_grade,
         repair_choices=repair_choices if accounted else {},
         labels=labels,
@@ -709,7 +737,9 @@ def inspect_decision(root: Path, output: Path, plan: dict) -> dict:
         costs=costs,
         choice=choice,
         hint_evidence=hint_evidence,
-        hint_delivered=bool(prefix and (selection["text"] or joint_delivery)),
+        hint_delivered=bool(accounted and delivery_index is not None and
+                            (selection["text"] or any(h["slot"] == delivery_index and h["delivered"]
+                                                      for h in hint_evidence))),
         prefix_sha256=prefix,
         research_bounds=outcome_bounds(
             research_labels, actual_choice, confirmed_no_choice=actual_choice is None

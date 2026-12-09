@@ -9,6 +9,7 @@ import subprocess
 from time import monotonic
 from urllib.parse import urlsplit
 
+from scenesmith.scene_expert.slow_memory.candidate_pool import POST_INITIAL
 from scenesmith.scene_expert.group_census import SOURCE, census
 from scenesmith.scene_expert.group_evidence import read_experience
 from scenesmith.scene_expert.group_geometry import geometry_id, poses, use_policy
@@ -74,6 +75,7 @@ CODE.update(
 
 CODE.update(
     {
+        "scenesmith/scene_expert/slow_memory/candidate_pool.py",
         "scenesmith/scene_expert/slow_memory/paired_wire.py",
         "scenesmith/scene_expert/slow_memory/paired_restoration.py",
         "scenesmith/scene_expert/slow_memory/decision_pair.py",
@@ -323,10 +325,11 @@ def decision_budget(plan: dict) -> dict:
                 or type(policy.get("seconds")) is not int or not 0 < policy["seconds"] <= b["wall_seconds"]):
             raise ValueError("invalid joint decision reservation")
     if plan.get("purpose") == "reviewed_train_choice" and (
-        b["tokens"] // slots < b["model_context_tokens"]
-        or b["model_calls"] // slots < 2 or b["tool_calls"] // slots < 2
+        b["tokens"] // slots < 3 * b["model_context_tokens"]
+        or b["model_calls"] // slots < 3
+        or b["tool_calls"] // slots < 2 + plan.get("joint_action_policy", {}).get("tool_calls", 0)
     ):
-        raise ValueError("each TRAIN slot must afford a menu and choice")
+        raise ValueError("each TRAIN slot must afford inspection, choice, native moves and final response")
     return b
 
 
@@ -428,7 +431,7 @@ def preflight(root, plan, *, live=True):
     ):
         raise ValueError("choice forks require a signed TRAIN choice allocation")
     if plan.get("checkpoint_protocol") is not None and (
-        plan["checkpoint_protocol"] != "post_initial_design_safety.v1"
+        plan["checkpoint_protocol"] != POST_INITIAL
         or plan["kind"] not in {"checkpoint", "decision"} or not frozen_repair
     ):
         raise ValueError("unsupported post-initial decision protocol")
@@ -709,7 +712,7 @@ def model_load(root, plan, sha, arm, allocation):
 
 def run(root, path, args, plan, sha, entries):
     if ("repair_target" in plan["spec"] and plan["kind"] in {"checkpoint", "decision"}
-            and plan.get("checkpoint_protocol") != "post_initial_design_safety.v1"):
+            and plan.get("checkpoint_protocol") != POST_INITIAL):
         raise ValueError("new repair allocations require a signed post-initial observation point")
     if plan["kind"] == "source":
         from scenesmith.scene_expert.group_source import source_mode
@@ -1085,6 +1088,8 @@ def inspect(root, plan, sha, blind=None, *, verify_sources=False):
             if refs != terminal["checkpoint"]:
                 raise ValueError("captured decision originals changed")
             row["captured"] = len(refs) == 5
+            if not row["captured"]:
+                row["missing_checkpoint_reason"] = "native_failure" if terminal["exit_code"] else "no_complete_checkpoint"
         elif plan["kind"] == "scene":
             from scenesmith.scene_expert.group_scene import scene_artifacts
 

@@ -224,6 +224,8 @@ def preference(a: dict, b: dict, *, tokenizer=None) -> dict | None:
     common_fork = x.get("fork_sha256") and x["fork_sha256"] == y.get("fork_sha256")
     if (
         bool(x.get("fork_sha256") or y.get("fork_sha256")) and not common_fork
+        or (common_fork and any(q["grade"].get("endpoint") != "safety_returned.v1"
+                                or not q["grade"].get("returned_sha256") for q in (a, b)))
         or x["action_selected"] is None
         or y["action_selected"] is None
         or a["task"] != b["task"]
@@ -287,8 +289,14 @@ def main() -> None:
         a, b = (reviewed(root, e) for e in entries)
         tokenizer = None
         if args.tokenizer:
-            from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+            import yaml
+            from scripts.train_sceneexpert_dpo import _load_processor
+            cfg = yaml.safe_load((root / "configurations/slow_memory/qwen_dpo_qlora.yaml").read_text())
+            target = Path(cfg["model"]["name_or_path"]).resolve()
+            if args.tokenizer.resolve() != target:
+                raise ValueError("transport equivalence requires the configured training processor")
+            processor = _load_processor(cfg, str(target))
+            tokenizer = getattr(processor, "tokenizer", processor)
         row = preference(a, b, tokenizer=tokenizer)
         value = dict(
             schema_version="sceneexpert.reviewed_choice_preferences.v1",

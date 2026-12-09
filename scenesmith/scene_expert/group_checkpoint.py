@@ -1,10 +1,14 @@
 """Capture an applicable live decision after its SDK request and before native tools."""
 
 import os
+import sqlite3
+from contextlib import closing
+from copy import copy
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from uuid import uuid4
 
-POST_INITIAL = "post_initial_design_safety.v1"
+from scenesmith.scene_expert.slow_memory.candidate_pool import POST_INITIAL, REPAIR_EVENT
 REPAIR_PROMPT = ("Inspect this completed furniture layout against the original requirements. "
                  "Use the available repair options and preserve the existing valid layout.")
 
@@ -48,7 +52,12 @@ def capture(
         workflow_todos=json_value(workflow_owner(owner.designer.tools)._designer_todos),
     )
     snap["files"] = copy_scene_tree(scene_root, directory / "input_scene")
-    save_endpoint(root, directory, "pre", owner)
+    endpoints = save_endpoint(root, directory, "pre", owner)
+    if protocol == POST_INITIAL and endpoints:
+        from scenesmith.scene_expert.slow_memory.paired import read_json
+        from scenesmith.scene_expert.slow_memory.paired_restoration import physics_witness
+        snap["source_physics"] = physics_witness(snap["state"], read_json(directory / "pre_report.json"),
+                                                 read_json(directory / "pre_proof.json"))
     write_json(directory / "snapshot.json", snap)
     write_json(directory / "A/first_request.json", request)
     write_json(
@@ -67,7 +76,8 @@ def capture(
 
 async def capture_post_initial(owner) -> None:
     """Seal the first safety-returned layout and the SDK-prepared change request before dispatch."""
-    from agents import Runner
+    from agents import Runner, SQLiteSession
+    from scenesmith.scene_expert.joint_decision import designer_tools
     from scenesmith.scene_expert.group_capture import reference
     from scenesmith.scene_expert.group_scene import scene_transport
     from scenesmith.scene_expert.group_trial import decision_budget
@@ -86,7 +96,20 @@ async def capture_post_initial(owner) -> None:
         raise ValueError("post-initial checkpoint plan changed")
     budget = decision_budget(plan)
     temporary = out / ("checkpoint_preparing_" + uuid4().hex)
-    event = "request_design_change"
+    event = REPAIR_EVENT
+    # Clone the designer without rebuilding its other tool owners, TODOs or caches.
+    live = owner
+    owner = copy(live)
+    initial_tools = list(live.designer.tools)
+    if {"inspect_joint_repair", "choose_joint_repair"} & {t.name for t in initial_tools}:
+        raise ValueError("joint repair tools already present before the common checkpoint")
+    if "joint_action_policy" in plan:
+        extras = designer_tools(live.furniture_tools, repair_capture=True)
+        if len(extras) != 2:
+            raise ValueError("repair request has no assigned joint policy")
+        native = set(live.furniture_tools.tools)
+        insert = max(i for i, tool in enumerate(initial_tools) if tool.name in native) + 1
+        owner.designer = live.designer.clone(tools=initial_tools[:insert] + list(extras.values()) + initial_tools[insert:])
     instruction = owner._prepare_design_change_instruction(REPAIR_PROMPT)
     turns = owner.cfg.agents.designer_agent.max_turns
 
@@ -114,13 +137,52 @@ async def capture_post_initial(owner) -> None:
             raise ValueError("streamed capture-only repair unsupported")
 
     hook = Boundary()
-    try:
-        with scene_transport(hook), capture_wire(temporary, observer=hook):
-            async with owner._reasoning_persistence_context_for_session(owner.designer_session):
-                await Runner.run(starting_agent=owner.designer, input=instruction,
-                                 session=owner.designer_session, max_turns=turns,
-                                 run_config=owner._create_run_config(role="designer", event=event))
-    except Captured:
-        temporary.rename(dest)
-        return
+    session = live.designer_session
+    inner = getattr(session, "wrapped_session", session)
+    history = await inner.get_items() if inner is not None else []
+    with TemporaryDirectory(prefix="rsi_repair_session_") as work:
+        private = None
+        if inner is not None:
+            db = Path(work) / "designer.db"
+            path = inner.db_path
+            if path and str(path) != ":memory:":
+                _backup_database(Path(path), db)
+            cloned = SQLiteSession(inner.session_id, db_path=db)
+            if not path or str(path) == ":memory:":
+                await cloned.add_items(history)
+            private = cloned
+            if inner is not session:
+                from scenesmith.agent_utils.turn_trimming_session import TurnTrimmingSession
+                cache = Path(path).parent / f"{inner.session_id}_summaries.db"
+                if cache.is_file():
+                    _backup_database(cache, db.parent / cache.name)
+                private = TurnTrimmingSession(cloned, live.cfg)
+        owner.designer_session = private
+        try:
+            with scene_transport(hook), capture_wire(temporary, observer=hook):
+                async with owner._reasoning_persistence_context_for_session(private):
+                    await Runner.run(starting_agent=owner.designer, input=instruction,
+                                     session=private, max_turns=turns,
+                                     run_config=owner._create_run_config(role="designer", event=event))
+        except Captured:
+            after = await inner.get_items() if inner is not None else []
+            if digest(history) != digest(after):
+                raise ValueError("source designer session changed during checkpoint capture")
+            from scenesmith.scene_expert.slow_memory.paired import read_json
+            record = read_json(temporary / "decision_boundary.json")
+            record.update(initial_phase="initial_design", initial_tools=[t.name for t in initial_tools],
+                          repair_tools=[t.name for t in owner.designer.tools], source_history_sha256=digest(after))
+            write_json(temporary / "decision_boundary.json", record)
+            temporary.rename(dest)
+            return
+        finally:
+            if inner is not None:
+                cloned.close()
     raise ValueError("SDK did not prepare a repair request")
+
+
+def _backup_database(source: Path, dest: Path) -> None:
+    """Include committed WAL entries without ever writing to the live database."""
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+        with closing(sqlite3.connect(dest)) as writer:
+            reader.backup(writer)

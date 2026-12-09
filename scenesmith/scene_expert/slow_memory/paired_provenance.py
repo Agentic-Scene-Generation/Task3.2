@@ -20,6 +20,7 @@ _REQUIRED_SOURCES = (
     "scenesmith/scene_expert/slow_memory/paired_scoring.py",
     "scenesmith/scene_expert/slow_memory/paired_contract.py",
     "scenesmith/scene_expert/slow_memory/paired_restoration.py",
+    "scenesmith/scene_expert/slow_memory/candidate_pool.py",
     "scenesmith/scene_expert/slow_memory/paired_provenance.py",
     "scenesmith/scene_expert/slow_memory/paired_wire.py",
     "scripts/collect_sceneexpert_initial_pairs.py",

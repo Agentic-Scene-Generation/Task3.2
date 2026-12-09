@@ -274,10 +274,10 @@ def decision_environment(root, output, plan_sha, policy, tasks):
     )
 
 
-def designer_tools(owner):
+def designer_tools(owner, *, repair_capture=False):
     """Add an inspect/choose protocol to the regular furniture SDK tool registry."""
     configuration = os.environ.get("SCENEEXPERT_JOINT_DECISION")
-    if not configuration:
+    if not configuration or (os.getenv("SCENEEXPERT_POST_INITIAL_CAPTURE") and not repair_capture):
         return {}
     from agents import function_tool
     from agents.tool_context import ToolContext

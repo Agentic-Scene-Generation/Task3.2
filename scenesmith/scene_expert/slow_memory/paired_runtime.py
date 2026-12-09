@@ -863,6 +863,12 @@ async def run_shadow(group: Path, candidate: str = "B") -> None:
             restore_post_initial_safety(agent, mapped["safety_controller"])
         transaction = agent._begin_furniture_design_transaction(call_kind=(
             "change" if snapshot.get("group_designer_event") == "request_design_change" else "initial"))
+        if post_initial:
+            from .paired_restoration import physics_witness
+            from .paired_scoring import score_raw_candidate
+            before_choice = json_value(scene.to_state_dict())
+            report, proof = score_raw_candidate(scene, agent.cfg)
+            write_json(destination / "transaction_physics.json", physics_witness(before_choice, report, proof))
         restored_controller = rebase(
             json_value(vars(agent.furniture_safety_controller)),
             str(private_root),
