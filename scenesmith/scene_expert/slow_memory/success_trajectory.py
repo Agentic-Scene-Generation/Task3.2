@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter
@@ -56,13 +57,13 @@ def reviewed_calls(
         or server.get("source") != "natural_worker"
         or server.get("fast_snapshot_before") != policy["fast_sha256"]
         or server.get("fast_snapshot_after") != policy["fast_sha256"]
-        or server.get("retrieved_splits") not in ([], ["train"])
         or server.get("processor_sha256") != policy["processor_sha256"]
         or list(cases.values()).count(case) != 1
         or launch["repair_policy"] != policy
         or not launch.get("job_uid")
         or not launch.get("worker_uid")
         or server.get("complete") is not True
+        or server.get("assignment_id") != allocation["assignment_id"]
         or server.get("case_id") != case
         or any(
             server.get(k) != launch[k] for k in ("job_uid", "worker_uid", "plan_sha256")
@@ -79,8 +80,7 @@ def reviewed_calls(
         p.name.removesuffix(".dispatch.json") for p in directory.glob("*.dispatch.json")
     }
     if (
-        not ids
-        or any(not re.fullmatch("[a-f0-9]{32}", i) for i in ids)
+        any(not re.fullmatch("[a-f0-9]{32}", i) for i in ids)
         or len(set(ids)) != len(ids)
         or disk != set(ids)
     ):
@@ -121,52 +121,192 @@ def reviewed_calls(
         ):
             raise ValueError("effective Worker weights do not match the role")
         if target(*identity):
+            if r.get("response_sha256") != response["response_body"]["sha256"]:
+                raise ValueError("application and serving response bytes differ")
             rows.append(read_call(run, dispatch, response))
     return rows
 
 
+def role_reach(run: Path, launch: dict, case: str) -> tuple[str, bool]:
+    """Positive entry is observable even on interruption. Absence needs a closed chain."""
+    directory = run / "application_dispatch" / case
+    starts, ends = {}, {}
+    positive = False
+    for suffix, events in (
+        ("decision_start", starts),
+        ("decision_end", ends),
+        ("dispatch", None),
+    ):
+        for path in directory.glob(f"*.{suffix}.json"):
+            row = json.loads(path.read_bytes())
+            if row["case_id"] != case or any(
+                row[k] != launch[k]
+                for k in ("job_uid", "worker_uid", "plan_sha256", "arm")
+            ):
+                raise ValueError("foreign application role event")
+            role = tuple(row[k] for k in ("stage", "role", "event"))
+            positive |= target(*role)
+            if events is not None:
+                if path.name != f"{row['decision_id']}.{suffix}.json":
+                    raise ValueError("decision identity changed")
+                events[row["decision_id"]] = role
+    terminal = run / "policy_exit.json"
+    closed = False
+    if starts and starts == ends and terminal.is_file():
+        end = json.loads(terminal.read_bytes())
+        if any(
+            end.get(k) != launch[k] for k in ("job_uid", "worker_uid", "plan_sha256")
+        ):
+            raise ValueError("foreign native terminal")
+        files = end["application_artifact_sha256"][case]
+        owned = {
+            p.relative_to(run).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in directory.glob("*.json")
+        }
+        closed = (
+            end.get("startup_error") is None
+            and end.get("process_exit_code") == 0
+            and all(files.get(k) == v for k, v in owned.items())
+            and (
+                {k for k in files if k.startswith(f"application_dispatch/{case}/")}
+                == set(owned)
+            )
+        )
+    return ("yes" if positive else "no" if closed else "unknown"), closed
+
+
+def movement_counts(calls: list[dict], run: Path, launch: dict, case: str) -> dict:
+    results = {}
+    terminal = run / "policy_exit.json"
+    if terminal.is_file():
+        seals = json.loads(terminal.read_bytes())["application_artifact_sha256"][case]
+        known = {r["decision_id"] for r in calls}
+        for name, sha in seals.items():
+            if "/llm_payloads/" not in name or not any(
+                d in Path(name).name for d in known
+            ):
+                continue
+            payload = original(run, dict(path=name, sha256=sha))
+            decision = payload.get("decision_id")
+            if decision not in known or not target(
+                payload.get("stage"), payload.get("agent_role"), payload.get("event")
+            ):
+                continue
+            for item in (payload.get("agent_trace") or {}).get("tool_results", []):
+                key = (decision, item.get("tool_call_id"))
+                if key in results and results[key] != item.get("output"):
+                    raise ValueError("conflicting SDK tool returns")
+                results[key] = item.get("output")
+    for r in calls:
+        for message in r["prompt"]:
+            if message.get("role") == "tool" and message.get("tool_call_id"):
+                key = (r["decision_id"], message["tool_call_id"])
+                content = message.get("content")
+                if key in results and results[key] != content:
+                    raise ValueError("conflicting native tool returns")
+                results[key] = content
+    counts = dict(accepted=0, rejected=0, unknown=0)
+    for r in calls:
+        for a in r["actions"]:
+            if not a["model_selected_coordinates"]:
+                continue
+            value = results.get((r["decision_id"], a["id"]))
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    value = None
+            status = value.get("success") if isinstance(value, dict) else None
+            label = (
+                "accepted"
+                if status is True
+                else "rejected" if status is False else "unknown"
+            )
+            counts[label] += 1
+    return counts
+
+
 def export(root: Path, plan: dict, review: dict) -> dict:
-    """Produce one nested example per eligible visit, including its complete response sequence."""
+    """Count assigned first visits before deriving success-conditioned training examples."""
+    from scenesmith.scene_expert.slow_memory.repair_census import (
+        cross_table,
+        reach_interval,
+    )
+    from scenesmith.scene_expert.slow_memory.visit_receipts import expected_states
+
     partition(plan["assignments"])
     cases = {a["assignment_id"]: a for a in plan["assignments"]}
     if set(review["attempts"]) - cases.keys():
         raise ValueError("unallocated review rows")
-    examples, outcomes, used = [], [], set()
+    behavior = original(root, plan["behavior_policy"])
+    examples, outcomes = [], []
     for aid, item in cases.items():
         if item["split"] != "train":
-            continue  # No validation/test outcome access.
-        decision = review["attempts"].get(aid)
-        state, reason, calls = "unknown", "missing review", []
-        if decision:
-            if decision["attempt_id"] != item["attempt_id"]:
-                raise ValueError("a retry cannot replace the allocated visit")
-            measured = (
-                original(root, decision["measurement"])
-                if decision.get("measurement")
-                else None
-            )
-            state, reasons = protected_delivery(root, item, measured)
-            reason = ", ".join(reasons)
-            if state == "success":
+            continue
+        decision = review["attempts"].get(aid) or {}
+        state = reach = "unknown"
+        reason, calls, errors = "missing visit evidence", [], []
+        moves = dict(accepted=0, rejected=0, unknown=0)
+        eligible = False
+        try:
+            if decision and decision["attempt_id"] != item["attempt_id"]:
+                raise ValueError("wrong first visit attempt")
+            if decision.get("launch"):
+                ref = decision["launch"]
+                run = (root / ref["path"]).resolve().parent
+                if run / "policy_run_receipt.json" != (root / ref["path"]).resolve():
+                    raise ValueError("expected canonical launch receipt")
+                launch = original(root, ref)
                 if (
-                    item["provenance"] != "natural"
-                    or item["policy_sha256"] != plan["behavior_policy"]["sha256"]
+                    launch.get("source") != "natural"
+                    or launch["assignment_id"] != aid
+                    or launch["attempt_id"] != item["attempt_id"]
+                    or launch["plan_sha256"] != item["launch_plan_sha256"]
+                    or launch["dispatch_capture"]["cases_by_scene"].get(
+                        Path(launch["native_scene"]).name
+                    )
+                    != item["case_id"]
+                    or launch["repair_policy"] != behavior
                 ):
-                    reason = "different behavior policy or non-natural source"
-                elif (
-                    decision.get("launch") is None
-                    or decision.get("worker_inventory") is None
-                ):
-                    reason = "no authenticated complete service inventory"
-                else:
-                    policy = original(root, plan["behavior_policy"])
-                    calls = reviewed_calls(root, item, decision, policy)
-                    reason = "eligible" if calls else "no target response"
-        if calls:
-            ids = {(r["request_sha256"], r["response_sha256"]) for r in calls}
-            if len(ids) != len(calls) or ids & used:
-                raise ValueError("an original response occurs more than once")
-            used.update(ids)
+                    raise ValueError("execution belongs to another allocation")
+                reach, closed = role_reach(run, launch, item["case_id"])
+                if decision.get("worker_inventory"):
+                    try:
+                        calls = reviewed_calls(root, item, decision, behavior)
+                        moves = movement_counts(calls, run, launch, item["case_id"])
+                    except (ValueError, OSError, KeyError, TypeError) as exc:
+                        errors.append(str(exc))
+                if reach == "no" and (errors or not decision.get("worker_inventory")):
+                    reach = "unknown"
+                measured = (
+                    original(root, decision["measurement"])
+                    if decision.get("measurement")
+                    else None
+                )
+                state, reasons = protected_delivery(
+                    root, item, measured, expected=expected_states(root, run, launch)
+                )
+                reason = ", ".join(reasons)
+                memory_verified = bool(
+                    decision.get("worker_inventory")
+                    and original(root, decision["worker_inventory"]).get(
+                        "retrieved_splits"
+                    )
+                    in ([], ["train"])
+                )
+                eligible = bool(
+                    memory_verified
+                    and state == "success"
+                    and reach == "yes"
+                    and closed
+                    and calls
+                    and not errors
+                    and item["provenance"] == "natural"
+                    and item["policy_sha256"] == plan["behavior_policy"]["sha256"]
+                )
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            errors.append(str(exc))
+        if eligible:
             examples.append(
                 dict(
                     assignment_id=aid,
@@ -177,15 +317,52 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 )
             )
         outcomes.append(
-            dict(assignment_id=aid, delivery=state, reason=reason, calls=len(calls))
+            dict(
+                assignment_id=aid,
+                attempt_id=item["attempt_id"],
+                family=item["family"],
+                reach=reach,
+                delivery=state,
+                reason=reason,
+                integrity_errors=errors,
+                complete_responses=len(calls),
+                coordinate_moves=sum(moves.values()),
+                tool_returns=moves,
+                sft_eligible=eligible,
+                calls=len(calls) if eligible else 0,
+                retries=decision.get("retries", []),
+            )
         )
-    behavior = original(root, plan["behavior_policy"])
+    pairs = Counter(
+        (c["request_sha256"], c["response_sha256"])
+        for ex in examples
+        for c in ex["calls"]
+    )
+    repeated = {
+        ex["assignment_id"]
+        for ex in examples
+        if any(
+            pairs[(c["request_sha256"], c["response_sha256"])] > 1 for c in ex["calls"]
+        )
+    }
+    examples = [ex for ex in examples if ex["assignment_id"] not in repeated]
+    for row in outcomes:
+        if row["assignment_id"] in repeated:
+            row["integrity_errors"].append("duplicated original response")
+            row.update(sft_eligible=False, calls=0)
     return dict(
         schema="sceneexpert.success_trajectories.v1",
         base_sha256=behavior["base_sha256"],
         behavior_condition=behavior["condition"],
         trajectories=examples,
         ledger=outcomes,
+        cross_table=cross_table(outcomes),
+        recoverable_fraction=reach_interval(outcomes),
+        eligible_families=len({x["family"] for x in examples}),
+        eligible_parents=len(
+            {cases[x["assignment_id"]]["parent_sha256"] for x in examples}
+        ),
+        eligible_originals=len({x["raw_row_sha256"] for x in examples}),
         processor_sha256=behavior["processor_sha256"],
         behavior_policy_sha256=plan["behavior_policy"]["sha256"],
         counts=dict(Counter(row["delivery"] for row in outcomes)),

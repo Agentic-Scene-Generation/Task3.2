@@ -90,6 +90,8 @@ def _policy(path: Path, relative: Path) -> tuple[int | None, str]:
         pair_parts = parts[parts.index("paired_initial") + 1 :]
         if any(part in {"input_scene", "raw_scene", "scene"} for part in pair_parts):
             return None, "replay_assets_retained_on_server"
+    if "repair_wire" in parts:
+        return None, "original_wire_bytes_retained_on_worker"
     if path.name == "candidate_payload.json":
         return None, "redundant_raw_payload_use_trajectory_and_first_request"
     if any(part in SKIP_DIRS for part in parts):
@@ -364,6 +366,14 @@ def _assigned_visual(
                 or result_root != root / "outputs/slow_memory" / run_id):
             raise ValueError("group delivery differs from the assigned arm")
         return None
+    if plan.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+        from scenesmith.scene_expert.natural_visit import selected_target
+        target, case = selected_target(root, plan)
+        if run_id != plan["pair_id"] + "_base" or result_root != root / "outputs/critic_probe" / run_id:
+            raise ValueError("different natural TRAIN assignment")
+        scene = case.artifacts(result_root)["status"].parent.relative_to(root)
+        return dict(plan_sha256=hashlib.sha256(data).hexdigest(), arm="base",
+                    case_id=target["case_id"], scene=scene.as_posix(), run_id=run_id)
     group_scene = plan.get("schema_version") == "sceneexpert.group_trial.v1" and plan.get("kind") == "scene"
     if not group_scene:
         _pair_arms(plan)

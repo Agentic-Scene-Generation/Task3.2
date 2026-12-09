@@ -139,14 +139,41 @@ def test_read_exact_response(tmp_path, monkeypatch, policy, name, args, coordina
         read_call(tmp_path, req, rsp)
 
 
-def test_normal_sdk_uses_scoped_served_alias(tmp_path, monkeypatch, policy):
+@pytest.mark.parametrize("first_visit", [False, True])
+def test_normal_sdk_uses_scoped_served_alias(
+    tmp_path, monkeypatch, policy, first_visit
+):
     pytest.importorskip("pydrake")
     from agents import Agent, RunConfig
     from agents.models.openai_provider import OpenAIProvider
     from openai import AsyncOpenAI
     from scenesmith.agent_utils.base_stateful_agent import _run_routed_agent
 
-    launch(tmp_path, policy, monkeypatch)
+    if first_visit:
+        from scenesmith.scene_expert.natural_visit import launch_receipt
+        from scenesmith.scene_expert.group_census import row_sha256
+        from scenesmith.scene_expert.policy_pair import AssignedCase
+
+        policy = {k: v for k, v in policy.items() if not k.startswith("adapter_")}
+        policy["condition"] = "base"
+        receipt = launch_receipt(
+            dict(
+                policy_content_sha256=row_sha256(policy),
+                assignment_id="first",
+                attempt_id="visit",
+            ),
+            "1" * 64,
+            {"case_id": "T105"},
+            AssignedCase(0, "CPU"),
+            tmp_path,
+            policy,
+            dict(job_uid="sdk", worker_uid="cpu"),
+            {"records": {}},
+        )
+        (tmp_path / "policy_run_receipt.json").write_text(json.dumps(receipt))
+        monkeypatch.setenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT", str(tmp_path))
+    else:
+        launch(tmp_path, policy, monkeypatch)
     owner = SimpleNamespace(
         agent_type=SimpleNamespace(value="furniture"),
         logger=SimpleNamespace(output_dir=tmp_path / "scene_000"),
@@ -202,7 +229,8 @@ def test_normal_sdk_uses_scoped_served_alias(tmp_path, monkeypatch, policy):
             assert config.model is None
 
     asyncio.run(exercise())
-    assert wire == ["base", "repair", "base", "base"]
+    assert wire == ["base", "base" if first_visit else "repair", "base", "base"]
+    assert len(list((tmp_path / "repair_wire").rglob("*.request.json"))) == 1
     assert len(list((tmp_path / "repair_wire").rglob("*.response.json"))) == 1
 
 

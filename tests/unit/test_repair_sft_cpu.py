@@ -43,7 +43,7 @@ def test_frozen_processor_and_vision(record_property):
     digest = processor_digest(path)
     record_property("processor_sha256", digest)
     x = json.loads(fixture.read_text().splitlines()[0])
-    for side, n in (("chosen", 104), ("rejected", 98)):
+    for side, n in (("chosen", 103), ("rejected", 97)):
         data = encode_response(
             processor,
             dict(
@@ -54,7 +54,12 @@ def test_frozen_processor_and_vision(record_property):
             ),
         )
         assert int((data["labels"] != -100).sum()) == n
-        assert int((data["labels"] == -100).sum()) == 20219
+        assert (data["labels"][0, :20219] == -100).all()
+        assert data["labels"][0, 20219] != -100
+        assert data["labels"][0, -2:].tolist() == [
+            processor.tokenizer.eos_token_id,
+            -100,
+        ]
     buf = io.BytesIO()
     Image.new("RGB", (64, 64)).save(buf, "PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -75,7 +80,7 @@ def test_frozen_processor_and_vision(record_property):
             chat_template_kwargs={"enable_thinking": False},
         ),
     )
-    assert "pixel_values" in data and int((data["labels"] != -100).sum()) == 4
+    assert "pixel_values" in data and int((data["labels"] != -100).sum()) == 3
 
 
 def test_cpu_adapter_round_trip(tmp_path, record_property):

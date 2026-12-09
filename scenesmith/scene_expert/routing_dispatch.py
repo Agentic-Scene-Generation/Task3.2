@@ -35,6 +35,9 @@ def _capture() -> tuple[Path, dict] | None:
     launch = json.loads((root / "policy_run_receipt.json").read_bytes())
     if (launch.get("dispatch_capture") or {}).get("schema_version") != CAPTURE_SCHEMA:
         raise ValueError("experimental request capture lacks a frozen launch")
+    if launch.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+        from scenesmith.scene_expert.slow_memory.repair_policy import model_for
+        model_for(launch["repair_policy"], "furniture", "designer", "request_design_change")
     return root, launch
 
 

@@ -7,8 +7,13 @@ import json
 import httpx
 import pytest
 
+from scenesmith.scene_expert.natural_visit import launch_receipt
+from scenesmith.scene_expert.group_census import row_sha256
+from scenesmith.scene_expert.policy_pair import AssignedCase
+from scenesmith.scene_expert.slow_memory.visit_receipts import SUFFIX, seal_native_state
+
 from scenesmith.scene_expert.routing_dispatch import (
-    CAPTURE_SCHEMA,
+    capture_files,
     async_dispatch_hooks,
     routed_invocation,
 )
@@ -31,6 +36,7 @@ def save(root, name, value):
         (["unknown"] * 4, 0),
         (["pass", "fail"], 1),
         (["pass", "pass"], 2),
+        (["pass", "fail", "unknown"], 1),
     ],
 )
 def test_all_assignments(tmp_path, monkeypatch, states, accepted):
@@ -67,23 +73,26 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
         plan["assignments"].append(assignment)
         run = tmp_path / case
         run.mkdir()
-        launch = dict(
-            repair_policy=policy,
-            arm="base",
-            job_uid="job" + case,
-            worker_uid="worker" + case,
-            plan_sha256=assignment["launch_plan_sha256"],
-            dispatch_capture=dict(
-                schema_version=CAPTURE_SCHEMA, cases_by_scene={"scene_000": case}
-            ),
+        native_case = AssignedCase(i, "fixture")
+        launch = launch_receipt(
+            dict(assignment, policy_content_sha256=row_sha256(policy)),
+            assignment["launch_plan_sha256"],
+            {"case_id": case},
+            native_case,
+            run,
+            policy,
+            dict(job_uid="job" + case, worker_uid="worker" + case),
+            {"records": {}},
         )
+        scene = run / launch["native_scene"]
+        monkeypatch.setenv("SCENEEXPERT_NATURAL_VISIT_ROOT", str(run))
         launchref = save(tmp_path, case + "/policy_run_receipt.json", launch)
         monkeypatch.setenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT", str(run))
         hooks = async_dispatch_hooks()
 
         async def capture():
             with routed_invocation(
-                run / "scene_000",
+                scene,
                 stage="furniture",
                 role="designer",
                 event="request_design_change",
@@ -119,6 +128,7 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
         rsp = next(directory.glob("*.response.json"))
         dispatch = json.loads(req.read_bytes())
         server = dict(
+            assignment_id=case,
             complete=True,
             source="natural_worker",
             case_id=case,
@@ -135,6 +145,9 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
                 dict(
                     request_id=dispatch["request_id"],
                     request_sha256=dispatch["request_sha256"],
+                    response_sha256=json.loads(rsp.read_bytes())["response_body"][
+                        "sha256"
+                    ],
                     http_status=200,
                     served_model="q",
                     base_sha256=policy["base_sha256"],
@@ -155,17 +168,40 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
             )
         }
         for stage, key in (("returned", "guard"), ("final", "payload")):
-            artifact = save(tmp_path, case + "/" + stage + ".json", {"native": stage})
+            path = scene / SUFFIX[stage]
+            artifact = save(
+                tmp_path,
+                path.relative_to(tmp_path).as_posix(),
+                {"native": stage, "room": case},
+            )
+            seal_native_state(stage, path)
             measurement[stage] = dict(
                 artifact=artifact,
                 checks={
                     key: dict(
                         state_sha256=artifact["sha256"],
                         outcome=state if stage == "final" else "pass",
-                        evidence=artifact,
+                        evidence=save(
+                            tmp_path,
+                            f"{case}/{stage}-raw.json",
+                            dict(
+                                artifact=artifact,
+                                stage=stage,
+                                checks={key: state if stage == "final" else "pass"},
+                            ),
+                        ),
                     )
                 },
             )
+        save(
+            run,
+            "policy_exit.json",
+            dict(
+                launch,
+                process_exit_code=0,
+                application_artifact_sha256={case: capture_files(run, case, scene)},
+            ),
+        )
         review["attempts"][case] = dict(
             attempt_id=assignment["attempt_id"],
             launch=launchref,
@@ -175,7 +211,46 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
     result = export(tmp_path, plan, review)
     assert len(result["ledger"]) == len(states)
     assert len(result["trajectories"]) == accepted
-    if accepted:
+    assert all(
+        r["reach"] == "yes" and r["complete_responses"] == 1 for r in result["ledger"]
+    )
+    assert sum(sum(v.values()) for v in result["cross_table"].values()) == len(states)
+    assert result["eligible_families"] == int(accepted > 0)
+    if states == ["pass", "fail", "unknown"]:
+        row = review["attempts"]["0"]
+        saved = dict(row)
+        row["attempt_id"] += "-retry"
+        retry = export(tmp_path, plan, review)["ledger"][0]
+        assert retry["integrity_errors"] and not retry["sft_eligible"]
+        row.update(saved)
+        row.pop("launch")
+        unstarted = export(tmp_path, plan, review)["ledger"][0]
+        assert (unstarted["reach"], unstarted["delivery"]) == ("unknown", "unknown")
+        row.update(saved)
+        run = tmp_path / "0"
+        (run / "worker_states/final.json").unlink()
+        missing = export(tmp_path, plan, review)["ledger"][0]
+        assert (missing["reach"], missing["delivery"]) == ("yes", "unknown")
+        row.pop("worker_inventory")
+        interrupted = export(tmp_path, plan, review)["ledger"][0]
+        assert interrupted["reach"] == "yes" and not interrupted["sft_eligible"]
+        row.update(saved)
+    if len(states) == 2:
+        one, two = list(review["attempts"].values())
+        before = json.loads((tmp_path / two["measurement"]["path"]).read_bytes())
+        foreign = json.loads((tmp_path / one["measurement"]["path"]).read_bytes())
+        for stage in ("returned", "final"):
+            two["measurement"] = save(
+                tmp_path, "mixed.json", dict(before, **{stage: foreign[stage]})
+            )
+            swapped = export(tmp_path, plan, review)
+            assert (
+                swapped["ledger"][1]["integrity_errors"]
+                and swapped["ledger"][1]["delivery"] == "unknown"
+            )
+            assert all(t["assignment_id"] != "1" for t in swapped["trajectories"])
+        two["measurement"] = save(tmp_path, "restored.json", before)
+    if accepted and len(states) != 3:
         plan["assignments"][0]["provenance"] = "fixed_response_replay"
         assert len(export(tmp_path, plan, review)["trajectories"]) == accepted - 1
 

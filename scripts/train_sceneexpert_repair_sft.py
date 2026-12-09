@@ -88,6 +88,18 @@ def encode_response(processor, row: dict) -> dict:
         raise ValueError("processor token boundary differs at the response")
     labels = inputs["input_ids"].clone()
     labels[:, :n] = -100
+    tokenizer = processor.tokenizer
+    stop = tokenizer.eos_token_id
+    if stop is None or tokenizer.eos_token != "<|im_end|>":
+        raise ValueError("unrecognized Qwen turn termination protocol")
+    stops = (labels[0, n:] == stop).nonzero().flatten()
+    if stops.numel() != 1:
+        raise ValueError("assistant turn requires one unambiguous stop token")
+    end = n + stops.item() + 1
+    suffix = tokenizer.decode(inputs["input_ids"][0, end:], skip_special_tokens=False)
+    if suffix.strip():
+        raise ValueError("unexpected content after assistant stop")
+    labels[:, end:] = -100
     inputs["labels"] = labels
     return inputs
 

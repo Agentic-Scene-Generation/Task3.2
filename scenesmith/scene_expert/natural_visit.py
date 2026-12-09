@@ -1,0 +1,356 @@
+"""Single frozen base-policy visit drawn family-first from official TRAIN metadata."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+
+from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
+from scenesmith.scene_expert.policy_pair import (
+    AssignedCase,
+    _command,
+    _safe_id,
+    _write_terminal,
+)
+from scenesmith.scene_expert.replay_provenance import bound_json, inside
+from scenesmith.scene_expert.routing_dispatch import frozen_dispatch_capture
+from scenesmith.scene_expert.slow_memory.repair_policy import model_for
+
+SCHEMA = "sceneexpert.natural_train_visit.v1"
+METADATA_SHA = "a42e4d87b68a044c285681296a7f54aea105ce1d8c4f195a96e127ae9b363227"
+
+
+def campaign_membership(root: Path, official: dict) -> tuple[dict, dict]:
+    """Resolve all published assignment registries without opening outcome artifacts."""
+    folds = defaultdict(set)
+    from scenesmith.scene_expert.slow_memory.repair_census import METADATA
+
+    index = bound_json(
+        root,
+        dict(path=METADATA.as_posix(), sha256=METADATA_SHA),
+        "frozen campaign inventory",
+    )
+    campaigns = {
+        p: h
+        for p, h in index["metadata_files"].items()
+        if Path(p).name == "campaign.json"
+    }
+    for path, sha in campaigns.items():
+        ref = dict(path=path, sha256=sha)
+        if Path(ref["path"]).name != "campaign.json":
+            raise ValueError("sampling frame requires registered campaign metadata")
+        for r in bound_json(root, ref, "frozen source assignment")["tasks"]:
+            if r.get("dataset_namespace", "sceneeval500") != "sceneeval500":
+                continue
+            key = str(r["sceneeval_id"])
+            if r["prompt"] != official[key]["Description"] or r["split"] not in {
+                "train",
+                "test",
+                "validation",
+            }:
+                raise ValueError("campaign differs from the original task or fold")
+            folds[key].add(r["split"])
+    return folds, campaigns
+
+
+def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
+    """Reconstruct the draw from frozen registries and the all-fold lineage roster."""
+    if (
+        plan["schema_version"] != SCHEMA
+        or plan["arm_order"] != ["base"]
+        or plan["dataset_namespace"] != "sceneeval500"
+        or not _safe_id(plan["pair_id"])
+    ):
+        raise ValueError("expected one natural SceneEval TRAIN base visit")
+    rows = official_rows(root / SOURCE)
+    official = {r["ID"]: r for r in rows}
+    cohort = bound_json(root, plan["cohort_manifest"], "pre-outcome assignment frame")
+    folds, campaigns = campaign_membership(root, official)
+    if {ref["path"]: ref["sha256"] for ref in cohort["campaigns"]} != campaigns:
+        raise ValueError("campaign inventory differs from frozen frame")
+    lineage = cohort["lineage"]
+    if not folds or set(folds) - set(lineage) or "411" not in lineage:
+        raise ValueError("incomplete all-fold family and parent inventory")
+    families, parents = set(), set()
+    for key, entry in lineage.items():
+        if not entry["family"] or not _sha(entry["parent_sha256"]):
+            raise ValueError("missing lineage")
+        if key == "411" or folds.get(key) != {"train"} or entry.get("reserved", False):
+            families.add(entry["family"])
+            parents.add(entry["parent_sha256"])
+    frame = defaultdict(list)
+    for key in sorted(folds, key=int):
+        row, line = official[key], lineage[key]
+        if (
+            int(key) > 100
+            and key != "411"
+            and folds[key] == {"train"}
+            and row["SceneScope"] == "single_room"
+            and row["Difficulty"].lower() == "hard"
+            and (row["OORel"].strip() or row["OARel"].strip())
+            and line["family"] not in families
+            and line["parent_sha256"] not in parents
+        ):
+            frame[line["family"]].append(key)
+    if (
+        not frame
+        or dict(frame) != cohort["eligible_by_family"]
+        or type(cohort["seed"]) is not int
+    ):
+        raise ValueError(
+            "frozen family-first frame differs from reconstructed candidates"
+        )
+    rng = random.Random(cohort["seed"])
+    family = rng.choice(sorted(frame))
+    key = rng.choice(frame[family])
+    row = official[key]
+    target = dict(
+        case_id=key,
+        namespace="sceneeval500",
+        family=family,
+        parent_sha256=lineage[key]["parent_sha256"],
+        raw_row_sha256=row_sha256(row),
+        prompt_sha256=hashlib.sha256(row["Description"].encode()).hexdigest(),
+    )
+    if target != plan["target"] or plan["inclusion_probability"] != [
+        1,
+        len(frame) * len(frame[family]),
+    ]:
+        raise ValueError("plan differs from the preregistered draw")
+    return target, AssignedCase(rows.index(row), row["Description"])
+
+
+def _sha(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, admission):
+    """Construct the same immutable policy handoff in production and SDK controls."""
+    if (
+        policy["condition"] != "base"
+        or policy.get("adapter_model")
+        or policy.get("adapter_sha256")
+        or policy.get("adapter_scale", 0) != 0
+    ):
+        raise ValueError("natural first visit requires the unadapted base")
+    model_for(policy, "furniture", "designer", "request_design_change")
+    if row_sha256(policy) != plan["policy_content_sha256"]:
+        raise ValueError("policy content changed")
+    return dict(
+        schema_version=SCHEMA,
+        source="natural",
+        plan_sha256=plan_sha,
+        assignment_id=plan["assignment_id"],
+        attempt_id=plan["attempt_id"],
+        job_uid=allocation["job_uid"],
+        worker_uid=allocation["worker_uid"],
+        native_scene=case.artifacts(output)["status"]
+        .parent.relative_to(output)
+        .as_posix(),
+        native_trace=case.artifacts(output)["trace"].relative_to(output).as_posix(),
+        arm="base",
+        repair_policy=policy,
+        dispatch_capture=frozen_dispatch_capture({target["case_id"]: case}),
+    )
+
+
+def dispatch(root, args, plan, sha):
+    from scenesmith.scene_expert.bank_admission import (
+        certified_plan_bytes,
+        verify_bank_bytes,
+    )
+    from scenesmith.scene_expert.base_worker_observer import (
+        exclusive,
+        observed_service,
+        reconcile,
+    )
+    from scenesmith.scene_expert.joint_release import file_hash
+    from scenesmith.scene_expert.slow_memory.paired import digest
+
+    from scenesmith.scene_expert.policy_pair import _REQUIRED_SOURCES, _verified_file
+
+    required = set(_REQUIRED_SOURCES) | {
+        "scenesmith/experiments/indoor_scene_generation.py",
+        "scenesmith/scene_expert/natural_visit.py",
+        "scenesmith/scene_expert/base_worker_observer.py",
+        "scenesmith/scene_expert/slow_memory/visit_receipts.py",
+        "scenesmith/scene_expert/slow_memory/repair_policy.py",
+        "configurations/experiment/scene_rsi_community.yaml",
+    }
+    if not required.issubset(ref["path"] for ref in plan["source_files"]):
+        raise ValueError("incomplete source-content inventory")
+    for ref in plan["source_files"]:
+        _verified_file(root, ref)
+    target, case = selected_target(root, plan)
+    if any(not _safe_id(plan[k]) for k in ("assignment_id", "attempt_id")):
+        raise ValueError("invalid visit identity")
+    policy = bound_json(root, plan["behavior_policy"], "frozen base behavior policy")
+    bank = inside(root, plan["memory_dir"])
+    assigned = {target["case_id"]: case}
+    admission = certified_plan_bytes(root, plan, assigned)
+    if policy["fast_sha256"] != digest(plan["memory_sha256"]):
+        raise ValueError("base policy and frozen fast bank differ")
+    port = plan["service"]["port"]
+    if type(port) is not int or not 0 < port < 65536:
+        raise ValueError("invalid backend port")
+    runtime = dict(
+        base_endpoint=f"http://127.0.0.1:{port}/v1",
+        base_model_alias=policy["base_model"],
+    )
+    frozen = dict(
+        pair_id=plan["pair_id"],
+        runtime=runtime,
+        case_ids=list(assigned),
+        memory=bank / "manifest.json",
+        registry=root / SOURCE,
+        scene_rsi_release=True,
+        arm_order=["base"],
+        start_mode="text",
+        dimension="natural_repair_visit",
+        base=None,
+        bank_admission=admission,
+    )
+    cmd, env, output = _command(root, frozen, "base", sha)
+    env["SCENEEXPERT_NATURAL_VISIT_ROOT"] = str(output)
+    if (
+        type(plan["minimum_free_bytes"]) is not int
+        or plan["minimum_free_bytes"] <= 0
+        or type(plan["hard_limit_sec"]) is not int
+        or not 0 < plan["hard_limit_sec"] <= 14400
+    ):
+        raise ValueError("invalid output reservation or resource bound")
+    if (
+        set(plan["checks"]) != {"returned", "final"}
+        or not all(plan["checks"].values())
+        or not _sha(plan["assessor_sha256"])
+    ):
+        raise ValueError("visit lacks frozen delivery contract")
+    assignment = dict(
+        target,
+        namespace="sceneeval500",
+        task_id=target["case_id"],
+        split="train",
+        attempt_id=plan["attempt_id"],
+        assignment_id=plan["assignment_id"],
+        launch_plan_sha256=sha,
+        provenance="natural",
+        policy_sha256=plan["behavior_policy"]["sha256"],
+        assessor_sha256=plan["assessor_sha256"],
+        checks=plan["checks"],
+    )
+    if args.inspect:
+        from scenesmith.scene_expert.slow_memory.success_trajectory import export
+
+        attempt = dict(attempt_id=plan["attempt_id"])
+        sources = {
+            "launch": output / "policy_run_receipt.json",
+            "worker_inventory": output / "worker_inventory.json",
+        }
+        if args.blinded_review:
+            sources["measurement"] = args.blinded_review
+        for name, path in sources.items():
+            if path.is_file():
+                attempt[name] = dict(
+                    path=path.resolve().relative_to(root).as_posix(),
+                    sha256=file_hash(path),
+                )
+        result = export(
+            root,
+            dict(assignments=[assignment], behavior_policy=plan["behavior_policy"]),
+            dict(attempts={assignment["assignment_id"]: attempt}),
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 3 if result["ledger"][0]["integrity_errors"] else 0
+    if not args.run:
+        if not args.dry_run:
+            raise ValueError("use dry-run or run for a natural visit")
+        preview = launch_receipt(
+            plan,
+            sha,
+            target,
+            case,
+            output,
+            policy,
+            dict(job_uid="dry-run", worker_uid="dry-run"),
+            json.loads(admission),
+        )
+        print(
+            json.dumps(
+                dict(
+                    scope="dry_run",
+                    launch_preview=dict(preview, source="engineering_dry_run"),
+                    plan_sha256=sha,
+                    target=target,
+                    command=cmd,
+                    controls=env,
+                )
+            )
+        )
+        return 0
+    if args.arm != "base" or not args.approval or not args.allocation_receipt:
+        raise ValueError("one approved and allocated base arm required")
+    approval, allocation = (
+        json.loads(p.read_bytes()) for p in (args.approval, args.allocation_receipt)
+    )
+    if (
+        approval.get("approved") is not True
+        or approval.get("authorized_arms") != ["base"]
+        or approval.get("scope") != "one_natural_train_first_visit"
+        or approval.get("plan_sha256") != sha
+        or allocation.get("plan_sha256") != sha
+        or allocation.get("arm") != "base"
+        or not all(_safe_id(allocation.get(k)) for k in ("worker_uid", "job_uid"))
+        or any(
+            type(allocation.get(k)) is not int or allocation[k] != v
+            for k, v in dict(
+                replicas=1,
+                restarts=0,
+                gpu_count=1,
+                hard_limit_sec=plan["hard_limit_sec"],
+            ).items()
+        )
+    ):
+        raise ValueError("approval or actual allocation differs from first visit")
+    launch = launch_receipt(
+        plan, sha, target, case, output, policy, allocation, json.loads(admission)
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(output.parent).free < plan["minimum_free_bytes"]:
+        raise ValueError("insufficient free space on actual output volume")
+    output.mkdir(exist_ok=False)
+    launch.update(
+        approval_sha256=file_hash(args.approval),
+        allocation_receipt_sha256=file_hash(args.allocation_receipt),
+    )
+    exclusive(output / "policy_run_receipt.json", launch)
+    (output / "bank_admission.json").write_bytes(admission)
+    exclusive(output / "allocation.json", allocation)
+    exclusive(output / "assigned_first_visit.json", assignment)
+    (output / "visit_plan.json").write_bytes(args.plan.read_bytes())
+    code, error = None, None
+    try:
+        with observed_service(root, output, plan, launch) as endpoint:
+            env["OPENAI_BASE_URL"] = endpoint
+            code = subprocess.run(
+                cmd, cwd=root, env={**os.environ, **env}, check=False
+            ).returncode
+        verify_bank_bytes(bank, plan["memory_sha256"])
+        reconcile(
+            output, launch, plan["behavior_policy"]["sha256"], policy["fast_sha256"]
+        )
+    except Exception as exc:
+        error = str(exc)
+        raise
+    finally:
+        _write_terminal(output, launch, code, assigned=assigned, startup_error=error)
+    return code

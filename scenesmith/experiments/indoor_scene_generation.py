@@ -2089,6 +2089,9 @@ def _generate_room(
             room_dir=room_dir,
             allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
         )
+        from scenesmith.scene_expert.slow_memory.visit_receipts import seal_native_state
+
+        seal_native_state("returned", room_dir / "scene_states/scene_after_furniture/scene_state.json")
     elif start_idx == 1:
         # Starting from wall_objects - load scene from saved furniture state.
         console_logger.info("Loading scene from saved furniture state for wall_objects")
@@ -3632,6 +3635,11 @@ class IndoorSceneGenerationExperiment(BaseExperiment):
                         house_scene.assemble(
                             cfg=cfg_dict, output_name=name, include_object_types=types
                         )
+
+                    if snapshot_count == len(snapshots):
+                        from scenesmith.scene_expert.slow_memory.visit_receipts import seal_native_state
+
+                        seal_native_state("final", scene_dir / "combined_house/house_state.json")
 
                     if os.getenv("SCENEEXPERT_GROUP_DEPLOY") == "1" and snapshot_count == len(snapshots):
                         from scenesmith.scene_expert.group_scene import measure_final_group

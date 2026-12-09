@@ -146,7 +146,11 @@ def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
     """Resolve every active record and its approved executions against independent originals."""
     cohort = bound_json(root, plan["cohort_manifest"], "cohort manifest")
     contract = checked_contract(plan, cohort)
-    targets = _held_out_targets(root, plan, cohort)
+    if plan.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+        from scenesmith.scene_expert.natural_visit import selected_target
+        targets = [selected_target(root, plan)[0]]
+    else:
+        targets = _held_out_targets(root, plan, cohort)
     roster = bound_json(root, plan["source_roster"], "source roster")
     authorization = bound_json(
         root, plan["source_authorization"], "source authorization"
