@@ -2217,14 +2217,18 @@ class BaseStatefulAgent(ABC):
                 f"{memory_cfg.keep_last_n_turns}, summarization="
                 f"{memory_cfg.enable_summarization})"
             )
+            summary_context = dict(
+                stage=self.agent_type.value, scene_path=self.logger.output_dir,
+                client_factory=self._summary_client,
+            )
             designer_session: Session = TurnTrimmingSession(
-                wrapped_session=designer_sqlite, cfg=self.cfg
+                wrapped_session=designer_sqlite, cfg=self.cfg, **summary_context
             )
             critic_session: Session = TurnTrimmingSession(
-                wrapped_session=critic_sqlite, cfg=self.cfg
+                wrapped_session=critic_sqlite, cfg=self.cfg, **summary_context
             )
             planner_session: Session = TurnTrimmingSession(
-                wrapped_session=planner_sqlite, cfg=self.cfg
+                wrapped_session=planner_sqlite, cfg=self.cfg, **summary_context
             )
         else:
             designer_session = designer_sqlite
@@ -2483,6 +2487,20 @@ class BaseStatefulAgent(ABC):
             db_path=self._session_db_path_for(session),
         )
 
+    def _summary_client(self):
+        """Reuse the same instrumented summary client across this agent's sessions."""
+        if getattr(self, "_session_summary_client", None) is None:
+            self._session_summary_client = self._new_provider_client()
+        return self._session_summary_client
+
+    def _new_provider_client(self):
+        return ReasoningPersistenceAsyncOpenAIClient(
+            base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
+            api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
+            max_retries=self._provider_max_retries(),
+            **client_options(dispatch_hooks=async_dispatch_hooks()),
+        )
+
     def _create_run_config(self, *, role: str = "", event: str = "") -> RunConfig:
         """Create RunConfig with intra-turn image filter if enabled.
 
@@ -2498,12 +2516,7 @@ class BaseStatefulAgent(ABC):
         # instead of being routed through MultiProvider's prefix registry.
         # use_responses=False forces /chat/completions instead of /responses,
         # because vLLM's --tool-call-parser hermes only works on /chat/completions.
-        openai_client = ReasoningPersistenceAsyncOpenAIClient(
-            base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
-            api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
-            max_retries=self._provider_max_retries(),
-            **client_options(dispatch_hooks=async_dispatch_hooks()),
-        )
+        openai_client = self._new_provider_client()
         provider = OpenAIProvider(
             openai_client=openai_client,
             use_responses=False,

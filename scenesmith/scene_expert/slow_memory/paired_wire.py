@@ -112,4 +112,9 @@ def client_options(*, dispatch_hooks: dict | None = None) -> dict[str, Any]:
             write_json(path,records)
         hooks["response"] = [*hooks.get("response",[]),archive_response]
     options = {"transport":playback()} if playback is not None else {}
-    return {"http_client": DefaultAsyncHttpxClient(event_hooks=hooks,**options)}
+    if os.getenv("SCENEEXPERT_NATURAL_VISIT_ROOT"):
+        from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT
+
+        timeout = FIRST_VISIT_TRANSPORT["read_timeout_sec"]
+        return {"timeout": timeout, "http_client": DefaultAsyncHttpxClient(event_hooks=hooks, timeout=timeout, **options)}
+    return {"http_client": DefaultAsyncHttpxClient(event_hooks=hooks, **options)}

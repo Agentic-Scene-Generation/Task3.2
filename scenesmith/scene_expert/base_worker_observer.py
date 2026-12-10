@@ -14,7 +14,33 @@ from uuid import uuid4
 import httpx
 
 from scenesmith.scene_expert.joint_release import _worker_maps_checkpoint, file_hash
-from scenesmith.scene_expert.replay_provenance import inside
+from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT
+
+SHARED_MODEL_ROOT = Path("/mnt/afs/task3_2/share_model")
+
+
+def model_path(project: Path, name: str, *, shared_root: Path = SHARED_MODEL_ROOT) -> Path:
+    """Resolve deployment inputs in the checkout or the operator-owned model mount."""
+    path = (project / name).resolve(strict=True)
+    if not any(path.is_relative_to(base.resolve()) for base in (project, shared_root)):
+        raise ValueError("model asset outside deployed model roots")
+    return path
+
+
+def projection_identity(projection: Path, pid: int, started: float) -> tuple:
+    """Bind the projector to the listener even when its loader releases the mmap."""
+    import psutil
+
+    stat = projection.stat()
+    proc = psutil.Process(pid)
+    args = proc.cmdline()
+    paths = [p for flag, p in zip(args, args[1:]) if flag == "--mmproj"]
+    if proc.create_time() != started or stat.st_ctime >= started or not (
+        _worker_maps_checkpoint(projection, pid)
+        or len(paths) == 1 and (Path(proc.cwd()) / paths[0]).resolve() == projection
+    ):
+        raise ValueError("listener does not own the frozen visual projection")
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns
 
 
 def observe_process(port: int, checkpoint: Path) -> tuple:
@@ -44,24 +70,31 @@ def exclusive(path: Path, data: dict) -> None:
 
 
 @contextmanager
-def observed_service(root, output, plan, launch):
+def observed_service(root, output, plan, launch, *, shared_root=SHARED_MODEL_ROOT):
     """A loopback-only forwarding Worker binds each application request to the loaded base."""
     port = plan["service"]["port"]
     if type(port) is not int or not 0 < port < 65536:
         raise ValueError("invalid local base service port")
-    checkpoint = inside(root, plan["service"]["base_path"])
+    checkpoint = model_path(root, plan["service"]["base_path"], shared_root=shared_root)
     policy = launch["repair_policy"]
     process = observe_process(port, checkpoint)
     if file_hash(checkpoint) != policy["base_sha256"]:
         raise ValueError("mapped model differs from frozen base")
+    projection = model_path(root, plan["service"]["mmproj_path"], shared_root=shared_root)
+    projection_key = projection_identity(projection, process[0], process[1])
+    projection_sha = file_hash(projection)
+    if projection_sha != policy["mmproj_sha256"]:
+        raise ValueError("visual projection differs from frozen policy")
     route = f"http://127.0.0.1:{port}"
     journal = output / "worker_requests"
     journal.mkdir()
-    with httpx.Client(base_url=route, trust_env=False, timeout=600) as client:
+    with httpx.Client(base_url=route, trust_env=False, timeout=FIRST_VISIT_TRANSPORT["worker_timeout_sec"]) as client:
 
         def verify():
             adapters = client.get("/lora-adapters").raise_for_status().json()
-            if adapters != [] or observe_process(port, checkpoint) != process:
+            if adapters != [] or observe_process(port, checkpoint) != process or (
+                projection_identity(projection, process[0], process[1]) != projection_key
+            ):
                 raise ValueError("live base service or adapter inventory changed")
 
         verify()
@@ -90,6 +123,8 @@ def observed_service(root, output, plan, launch):
                 request_id=rid,
                 response_id=probe["id"],
                 process=process,
+                mmproj_sha256=projection_sha,
+                projection_identity=projection_key,
                 base_sha256=policy["base_sha256"],
                 adapter_scale=0,
                 plan_sha256=launch["plan_sha256"],

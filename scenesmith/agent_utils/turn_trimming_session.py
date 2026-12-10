@@ -14,7 +14,7 @@ import threading
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agents import SQLiteSession
 from agents.items import TResponseInputItem
@@ -261,13 +261,8 @@ def _count_images_in_turn(turn: Turn) -> int:
 
 def _compute_turn_hash(turn: Turn) -> str:
     """Compute a stable hash for a turn to use as cache key."""
-    # Use the first item's content as the hash basis (stable within session).
-    if not turn.items:
-        return f"empty_{turn.start_index}"
-
-    first_item = turn.items[0]
-    content_str = json.dumps(first_item, sort_keys=True, default=str)
-    return hashlib.md5(content_str.encode()).hexdigest()[:16]
+    payload = json.dumps(turn.items, sort_keys=True, default=str).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 class SummaryCache:
@@ -345,7 +340,9 @@ class TurnTrimmingSession:
     drop-in replacement for SQLiteSession.
     """
 
-    def __init__(self, wrapped_session: SQLiteSession, cfg: DictConfig):
+    def __init__(self, wrapped_session: SQLiteSession, cfg: DictConfig, *,
+                 client_factory: Callable | None = None, stage: str = "scene",
+                 scene_path: Path | None = None):
         """Initialize the turn-trimming session.
 
         Args:
@@ -355,6 +352,9 @@ class TurnTrimmingSession:
         self.wrapped_session = wrapped_session
         self.session_id = wrapped_session.session_id
         self._cfg = cfg
+        self._client_factory = client_factory
+        self._stage = stage
+        self._scene_path = scene_path
 
         # Extract config values.
         memory_cfg = cfg.session_memory
@@ -382,10 +382,10 @@ class TurnTrimmingSession:
     def _get_openai_client(self) -> AsyncOpenAI:
         """Get or create the OpenAI client for summarization."""
         if self._openai_client is None:
-            self._openai_client = AsyncOpenAI()
+            self._openai_client = self._client_factory() if self._client_factory else AsyncOpenAI()
         return self._openai_client
 
-    async def _summarize_turn(self, turn: Turn, turn_number: int) -> str:
+    async def _summarize_turn(self, turn: Turn, turn_number: int) -> str | None:
         """Summarize turn text content via LLM.
 
         Args:
@@ -396,7 +396,11 @@ class TurnTrimmingSession:
             Summary text for the turn.
         """
         # Check cache first.
-        turn_hash = _compute_turn_hash(turn)
+        from scenesmith.scene_expert.routing_dispatch import repair_model_for, routed_invocation
+
+        event = "summarize_turn"
+        model = repair_model_for(self._stage, "session_summary", event) or self._summarization_model
+        turn_hash = f"v2:{model}:{self._summarization_thinking}:{_compute_turn_hash(turn)}"
         cached = self._summary_cache.get(turn_hash)
         if cached is not None:
             console_logger.debug(f"Using cached summary for turn {turn_number}")
@@ -405,9 +409,7 @@ class TurnTrimmingSession:
         # Extract text and summarize.
         text = _extract_text_from_turn(turn)
         if not text.strip():
-            summary = "[Empty turn]"
-            self._summary_cache.set(turn_hash, summary)
-            return summary
+            return None
 
         console_logger.info(
             f"Summarizing turn {turn_number} with {self._summarization_model}"
@@ -424,20 +426,16 @@ class TurnTrimmingSession:
         )
 
         try:
-            response = await self._get_openai_client().responses.create(
-                model=self._summarization_model,
-                instructions=summarization_prompt,
-                input=text,
-                reasoning=reasoning,
-            )
-            summary = response.output_text or "[Summary generation failed]"
-        except Exception as e:
-            console_logger.error(f"Summarization failed: {e}")
-            # Fallback: just strip images without summarizing.
-            summary = (
-                f"[Turn {turn_number}: summarization failed, original text "
-                f"truncated]\n{text[:500]}"
-            )
+            with routed_invocation(self._scene_path, stage=self._stage, role="session_summary", event=event):
+                response = await self._get_openai_client().responses.create(
+                    model=model, instructions=summarization_prompt, input=text, reasoning=reasoning,
+                )
+                summary = response.output_text
+                if not summary or not summary.strip():
+                    raise ValueError("summary service returned empty text")
+        except Exception as exc:
+            console_logger.warning("Keeping original turn %s after summary error: %s", turn_number, type(exc).__name__)
+            return None
 
         # Log context reduction achieved.
         n_images = _count_images_in_turn(turn)
@@ -519,6 +517,9 @@ class TurnTrimmingSession:
                 # Using assistant role since the summary describes what happened
                 # (including the assistant's actions and responses).
                 summary = await self._summarize_turn(turn=turn, turn_number=turn_number)
+                if summary is None:
+                    processed_old.extend(turn.items)
+                    continue
                 processed_old.append(
                     {
                         "role": "assistant",

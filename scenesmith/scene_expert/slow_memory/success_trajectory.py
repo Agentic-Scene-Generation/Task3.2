@@ -9,6 +9,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from scenesmith.scene_expert.geometry_lineage import geometry_digest, geometry_keys
 from scenesmith.scene_expert.prospective_sources import verified_bytes
 from scenesmith.scene_expert.slow_memory.protected_delivery import protected_delivery
 from scenesmith.scene_expert.slow_memory.repair_policy import model_for, target
@@ -33,10 +34,19 @@ def partition(assignments: list[dict]) -> None:
         task = (item["namespace"], item["task_id"])
         if not all(task) or folds.setdefault(("task", task), fold) != fold:
             raise ValueError("cross-fold or missing namespaced task")
-        for key in ("family", "parent_sha256", "raw_row_sha256", "prompt_sha256"):
+        for key in ("family", "raw_row_sha256", "prompt_sha256"):
             value = item[key]
             if not value or folds.setdefault((key, value), fold) != fold:
                 raise ValueError(f"missing binding or cross-fold leakage: {key}")
+
+
+        if item.get("geometry_source") or item.get("parent_sha256"):
+            keys = geometry_keys(item) if "geometry_source" in item else {item["parent_sha256"]}
+        else:
+            raise ValueError("missing geometry provenance")
+        for value in keys:
+            if folds.setdefault(("geometry", value), fold) != fold:
+                raise ValueError("cross-fold geometry leakage")
 
 
 def reviewed_calls(
@@ -246,6 +256,11 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         raise ValueError("unallocated review rows")
     behavior = original(root, plan["behavior_policy"])
     examples, outcomes = [], []
+    generated = {}
+    geometry_owners = {}
+    for owner, allocation in cases.items():
+        for key in geometry_keys(allocation):
+            geometry_owners.setdefault(key, set()).add(owner)
     for aid, item in cases.items():
         if item["split"] != "train":
             continue
@@ -298,6 +313,15 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     root, item, measured, expected=expected_states(root, run, launch)
                 )
                 reason = ", ".join(reasons)
+                if item.get("geometry_source") == "fresh_text":
+                    final = expected_states(root, run, launch).get("final")
+                    if final:
+                        fingerprint = geometry_digest(original(root, final))
+                        seal = json.loads((run / "worker_states/final.json").read_bytes())
+                        if seal.get("generated_geometry_sha256") != fingerprint:
+                            raise ValueError("generated geometry disagrees with native seal")
+                        generated[aid] = fingerprint
+                        geometry_owners.setdefault(fingerprint, set()).add(aid)
                 memory_verified = bool(
                     decision.get("worker_inventory")
                     and original(root, decision["worker_inventory"]).get(
@@ -307,6 +331,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 )
                 eligible = bool(
                     memory_verified
+                    and item.get("geometry_source") != "unknown"
+                    and (item.get("geometry_source") != "fresh_text" or aid in generated)
                     and inventory_complete
                     and state == "success"
                     and reach == "yes"
@@ -358,8 +384,16 @@ def export(root: Path, plan: dict, review: dict) -> dict:
             pairs[(c["request_sha256"], c["response_sha256"])] > 1 for c in ex["calls"]
         )
     }
-    examples = [ex for ex in examples if ex["assignment_id"] not in repeated]
+    overlaps = {aid for aid, key in generated.items()
+                if len(geometry_owners[key]) > 1 or key in cases[aid].get("protected_geometry_sha256", [])}
+    examples = [ex for ex in examples if ex["assignment_id"] not in repeated | overlaps]
     for row in outcomes:
+        aid = row["assignment_id"]
+        if aid in generated:
+            row["generated_geometry_sha256"] = generated[aid]
+        if aid in overlaps:
+            row["integrity_errors"].append("generated geometry overlaps another allocation or protected source")
+            row.update(sft_eligible=False, calls=0)
         if row["assignment_id"] in repeated:
             row["integrity_errors"].append("duplicated original response")
             row.update(sft_eligible=False, calls=0)
@@ -373,7 +407,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         recoverable_fraction=reach_interval(outcomes),
         eligible_families=len({x["family"] for x in examples}),
         eligible_parents=len(
-            {cases[x["assignment_id"]]["parent_sha256"] for x in examples}
+            {cases[x["assignment_id"]]["parent_sha256"] for x in examples
+             if cases[x["assignment_id"]]["parent_sha256"] is not None}
         ),
         eligible_originals=len({x["raw_row_sha256"] for x in examples}),
         processor_sha256=behavior["processor_sha256"],

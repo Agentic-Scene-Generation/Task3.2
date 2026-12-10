@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,38 @@ _VOLATILE_CONFIG_KEYS = frozenset(
 MEMORY_RETRIEVAL_EVALUATION_DIMENSION = "fast_memory_retrieval"
 MEMORY_SELECTION_EVALUATION_DIMENSION = "fast_memory_selection"
 FURNITURE_INITIAL_ADAPTER_DIMENSION = "furniture_initial_adapter"
+NATURAL_VISIT = "natural_repair_visit"
+FIRST_VISIT_TRANSPORT = {"stream": False, "worker_timeout_sec": 600, "read_timeout_sec": 630}
+
+
+def natural_controls(cfg: dict) -> dict:
+    """Validate the single-arm contract against the effective generation configuration."""
+    from scenesmith.scene_expert.config_utils import resolve_component_flags, resolve_scene_expert_config
+
+    se = resolve_scene_expert_config(cfg)
+    flags = resolve_component_flags(cfg)
+    evaluation = se["evaluation"]
+    memory = se["memory"]
+    pipeline = cfg["experiment"]["pipeline"]
+    truth = lambda x: str(x).lower() == "true"
+    if not (
+        se["mode"] == "full" and flags["fast_memory_retrieval"] and not flags["memory_writer"]
+        and evaluation["controlled_dimension"] == NATURAL_VISIT and evaluation["arm"] == "base"
+        and evaluation["start_mode"] == "text" and truth(evaluation["require_frozen_memory"])
+        and truth(memory["read_only"]) and memory["injection_budget"]["selection_mode"] == "coverage_exact"
+        and pipeline["start_stage"] == "floor_plan" and pipeline["stop_stage"] == "manipuland"
+        and not pipeline.get("resume_from_path") and not pipeline.get("resume_furniture_from_render")
+        and not truth(pipeline.get("resume_furniture_from_initial_render"))
+        and os.getenv("SCENEEXPERT_EVAL_ARM_ORDER") == "base"
+        and os.getenv("SCENEEXPERT_CHAT_COMPLETIONS_STREAM") == "false"
+        and os.getenv("BRANCH_FROM_SHARED_BASE") == "false" and os.getenv("GENERATE_SHARED_BASE") == "false"
+        and not os.getenv("SHARED_BASE_ROOT") and not os.getenv("REPLAY_FROM_PATH")
+    ):
+        raise ValueError("natural visit requires frozen single-base text controls")
+    return {"protocol": NATURAL_VISIT, "transport": FIRST_VISIT_TRANSPORT,
+            "bank_admission_sha256": os.environ["SCENEEXPERT_BANK_ADMISSION_SHA256"]}
+
+
 SELECTION_ARMS = {
     "priority": "priority",
     "greedy": "coverage_greedy",
@@ -152,6 +185,8 @@ def stable_control_signature(
     non-treatment semantics match.
     """
     dimension = str(controlled_dimension or "").strip().casefold()
+    if dimension == NATURAL_VISIT:
+        return stable_experiment_signature(dict(cfg_dict, natural_visit=natural_controls(cfg_dict)))
     if dimension not in _SUPPORTED_CONTROLLED_DIMENSIONS:
         raise ValueError(f"Unsupported controlled dimension: {controlled_dimension!r}")
     controlled = copy.deepcopy(cfg_dict)

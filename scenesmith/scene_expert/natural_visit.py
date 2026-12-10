@@ -11,6 +11,8 @@ import random
 import shutil
 import subprocess
 
+from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT, NATURAL_VISIT
+from scenesmith.scene_expert.geometry_lineage import geometry_keys
 from scenesmith.scene_expert.group_census import EXPOSED, SOURCE, official_rows, row_sha256
 from scenesmith.scene_expert.policy_pair import (
     AssignedCase,
@@ -76,27 +78,60 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         raise ValueError("campaign inventory differs from frozen frame")
     lineage = cohort["lineage"]
     reserved = EXPOSED | {"407", "411", "477"}
+    formal = plan["purpose"] == "natural_first_visit"
+    donors = []
+    quarantine = set()
+    if formal:
+        reserved.add("419")
+        signed = bound_json(root, plan["family_review"], "PI family and geometry rulings")
+        authorization = bound_json(root, plan["source_authorization"], "frozen fast donors")
+        seed = bound_json(root, plan["draw_seed"], "registered draw seed")
+        if (not signed.get("reviewer") or signed.get("approved") is not True
+                or signed["lineage"] != lineage or signed["campaigns"] != cohort["campaigns"]
+                or signed["source_authorization"] != plan["source_authorization"]
+                or seed["family_review"] != plan["family_review"] or seed["seed"] != cohort["seed"]):
+            raise ValueError("natural draw lacks a bound family, donor and seed review")
+        donors = signed["fast_donors"]
+        donor_ids = [(x["namespace"], str(x["case_id"]), x["run_id"]) for x in donors]
+        required_ids = {(x["namespace"], str(x["case_id"]), x["run_id"]) for x in authorization["sources"]}
+        if len(donors) != len(required_ids) or set(donor_ids) != required_ids:
+            raise ValueError("incomplete fast donor geometry review")
+        expected_family = {(x["namespace"], str(x["case_id"]), x["run_id"]): x["family"] for x in authorization["sources"]}
+        if any(d["family"] != expected_family[i] for d, i in zip(donors, donor_ids)):
+            raise ValueError("reviewed donor family disagrees with fast authorization")
+        quarantine.update(k for k, v in lineage.items() if v["potential_overlaps"])
+        for entry in [*lineage.values(), *donors]:
+            if not entry.get("family_rationale") or not entry.get("geometry_source"):
+                raise ValueError("missing reviewed family or geometry evidence")
+            quarantine.update(map(str, entry["potential_overlaps"]))
     if not folds or (set(folds) | reserved) - set(lineage):
         raise ValueError("incomplete all-fold family and parent inventory")
     families, parents = set(), set()
+    for donor in donors:
+        families.add(donor["family"])
+        parents.update(geometry_keys(donor))
     for key, entry in lineage.items():
-        if not entry["family"] or not _sha(entry["parent_sha256"]):
+        keys = geometry_keys(entry)
+        if not entry["family"]:
             raise ValueError("missing lineage")
         if key in reserved or folds.get(key) != {"train"} or entry.get("reserved", False):
             families.add(entry["family"])
-            parents.add(entry["parent_sha256"])
+            parents.update(keys)
     frame = defaultdict(list)
     for key in sorted(folds, key=int):
         row, line = official[key], lineage[key]
         if (
             int(key) > 100
-            and key != "411"
+            and key not in reserved and key not in quarantine and "*" not in quarantine
+            and not line.get("reserved", False)
+            and line.get("geometry_source") != "unknown"
+            and (not formal or line["geometry_source"] == "fresh_text")
             and folds[key] == {"train"}
             and row["SceneScope"] == "single_room"
             and row["Difficulty"].lower() == "hard"
             and (row["OORel"].strip() or row["OARel"].strip())
             and line["family"] not in families
-            and line["parent_sha256"] not in parents
+            and not geometry_keys(line).intersection(parents)
         ):
             frame[line["family"]].append(key)
     if (
@@ -119,6 +154,12 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         raw_row_sha256=row_sha256(row),
         prompt_sha256=hashlib.sha256(row["Description"].encode()).hexdigest(),
     )
+    if "geometry_source" in lineage[key]:
+        for field in ("geometry_source", "source_ref", "ancestors", "generated_geometry_sha256"):
+            if field in lineage[key]:
+                target[field] = lineage[key][field]
+    if formal:
+        target["protected_geometry_sha256"] = sorted(parents)
     if target != plan["target"] or plan["inclusion_probability"] != [
         1,
         len(frame) * len(frame[family]),
@@ -161,6 +202,9 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
         native_trace=case.artifacts(output)["trace"].relative_to(output).as_posix(),
         arm="base",
         repair_policy=policy,
+        protocol=NATURAL_VISIT,
+        transport=FIRST_VISIT_TRANSPORT,
+        target=target,
         dispatch_capture=frozen_dispatch_capture({target["case_id"]: case}),
     )
 
@@ -172,6 +216,7 @@ def dispatch(root, args, plan, sha):
     )
     from scenesmith.scene_expert.base_worker_observer import (
         exclusive,
+        model_path,
         observed_service,
         reconcile,
     )
@@ -188,6 +233,12 @@ def dispatch(root, args, plan, sha):
         "scenesmith/scene_expert/slow_memory/repair_policy.py",
         "configurations/experiment/scene_rsi_community.yaml",
     }
+    if plan.get("purpose") == "natural_first_visit":
+        required.update({
+            "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
+            "scenesmith/scene_expert/geometry_lineage.py", "scenesmith/scene_expert/slow_memory/success_trajectory.py",
+            "scripts/train_sceneexpert_repair_sft.py",
+        })
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
     for ref in plan["source_files"]:
@@ -221,11 +272,15 @@ def dispatch(root, args, plan, sha):
         scene_rsi_release=True,
         arm_order=["base"],
         start_mode="text",
-        dimension="natural_repair_visit",
+        dimension=NATURAL_VISIT,
         base=None,
         bank_admission=admission,
     )
     cmd, env, output = _command(root, frozen, "base", sha)
+    # scene_rsi_community appends ablation_4c to the configured memory root.
+    env["SCENEEXPERT_MEMORY_DIR"] = str(bank.parent)
+    env["SCENEEXPERT_MODEL_ID"] = policy["base_model"]
+    env["SCENEEXPERT_CHAT_COMPLETIONS_STREAM"] = "false"
     env["SCENEEXPERT_NATURAL_VISIT_ROOT"] = str(output)
     if (
         type(plan["minimum_free_bytes"]) is not int
@@ -328,7 +383,7 @@ def dispatch(root, args, plan, sha):
         raise ValueError("approval or actual allocation differs from first visit")
     from scripts.train_sceneexpert_repair_sft import processor_digest
 
-    if processor_digest(Path(plan["processor_path"])) != policy["processor_sha256"]:
+    if processor_digest(model_path(root, plan["processor_path"])) != policy["processor_sha256"]:
         raise ValueError("installed processor differs from the frozen policy")
     if any(
         os.getenv(k)
