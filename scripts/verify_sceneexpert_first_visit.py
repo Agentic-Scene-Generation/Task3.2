@@ -151,7 +151,7 @@ def control(template: Path, evidence: Path, shared: Path):
         preview = json.loads(subprocess.check_output([*cmd, "--dry-run"]))
         output = Path(preview["controls"]["OUTPUT_ROOT"])
         output.mkdir(parents=True, exist_ok=False)
-        launch = preview["launch_preview"]
+        launch = dict(preview["launch_preview"], source="engineering_control")
         (output / "policy_run_receipt.json").write_text(json.dumps(launch))
         target, case = natural_visit.selected_target(root, plan)
         (output / "bank_admission.json").write_bytes(certified_plan_bytes(root, plan, {target["case_id"]: case}))
@@ -217,10 +217,18 @@ def control(template: Path, evidence: Path, shared: Path):
             seal_native_state(stage, state)
         seals = expected_states(root, output, launch)
         assert set(seals) == set(SUFFIX)
+        from scenesmith.scene_expert.base_worker_observer import reconcile
+        from scenesmith.scene_expert.policy_pair import _write_terminal
+
+        reconcile(output, launch, plan["behavior_policy"]["sha256"], policy["fast_sha256"])
+        _write_terminal(output, launch, 0, assigned={target["case_id"]: case})
         inspect = subprocess.run([*cmd, "--inspect"], capture_output=True)
-        assert inspect.returncode == 3, inspect.stderr
+        assert inspect.returncode == 0, (inspect.stderr, inspect.stdout)
         ledger = json.loads(inspect.stdout)
         assert not ledger["trajectories"] and len(ledger["ledger"]) == 1
+        row, = ledger["ledger"]
+        assert row["reach"] == "yes" and row["delivery"] == "unknown" and not row["integrity_errors"]
+        assert row["tool_returns"] == dict(accepted=1, rejected=0, unknown=0) and row["verified_responses"] == 2
         dispatch_dir = output / "application_dispatch" / target["case_id"]
         rows = [json.loads(p.read_bytes()) for p in dispatch_dir.glob("*.dispatch.json")]
         worker = output / "worker_requests"

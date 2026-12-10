@@ -39,7 +39,6 @@ def partition(assignments: list[dict]) -> None:
             if not value or folds.setdefault((key, value), fold) != fold:
                 raise ValueError(f"missing binding or cross-fold leakage: {key}")
 
-
         if item.get("geometry_source") or item.get("parent_sha256"):
             keys = geometry_keys(item) if "geometry_source" in item else {item["parent_sha256"]}
         else:
@@ -69,7 +68,7 @@ def reviewed_calls(
     if (
         not re.fullmatch(r"[A-Za-z0-9_-]+", case)
         or launch["plan_sha256"] != allocation["launch_plan_sha256"]
-        or server.get("source") != "natural_worker"
+        or server.get("source") != ("engineering_worker" if launch.get("source") == "engineering_control" else "natural_worker")
         or server.get("fast_snapshot_before") != policy["fast_sha256"]
         or server.get("fast_snapshot_after") != policy["fast_sha256"]
         or server.get("processor_sha256") != policy["processor_sha256"]
@@ -280,7 +279,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     raise ValueError("expected canonical launch receipt")
                 launch = original(root, ref)
                 if (
-                    launch.get("source") != "natural"
+                    (launch.get("source") != "natural" and not (
+                        launch.get("source") == "engineering_control" and item["provenance"] == "engineering_control"
+                    ))
                     or launch["assignment_id"] != aid
                     or launch["attempt_id"] != item["attempt_id"]
                     or launch["plan_sha256"] != item["launch_plan_sha256"]

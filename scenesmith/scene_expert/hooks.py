@@ -3372,6 +3372,12 @@ def build_hook_runner(
         else experiment_signature
     )
 
+    if evaluation_dimension == NATURAL_VISIT:
+        run = Path(os.environ["SCENEEXPERT_NATURAL_VISIT_ROOT"])
+        launch = json.loads((run / "policy_run_receipt.json").read_bytes())
+        if se_cfg.get("stage_budget") != launch["stage_budget"]:
+            raise ValueError("resolved stage budget differs from the frozen visit baseline")
+
     stage_policies = resolve_stage_policies(cfg_dict)
     console_logger.info(f"[SceneExpert] Building hook runner (mode={mode})")
 

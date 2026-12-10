@@ -99,6 +99,12 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         expected_family = {(x["namespace"], str(x["case_id"]), x["run_id"]): x["family"] for x in authorization["sources"]}
         if any(d["family"] != expected_family[i] for d, i in zip(donors, donor_ids)):
             raise ValueError("reviewed donor family disagrees with fast authorization")
+        for key in folds:
+            original = official[key]
+            expected_prompt = hashlib.sha256(original["Description"].encode()).hexdigest()
+            if (lineage[key]["raw_row_sha256"] != row_sha256(original)
+                    or lineage[key]["prompt_sha256"] != expected_prompt):
+                raise ValueError("reviewed family bound to a different official row")
         quarantine.update(k for k, v in lineage.items() if v["potential_overlaps"])
         for entry in [*lineage.values(), *donors]:
             if not entry.get("family_rationale") or not entry.get("geometry_source"):
@@ -106,10 +112,12 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
             quarantine.update(map(str, entry["potential_overlaps"]))
     if not folds or (set(folds) | reserved) - set(lineage):
         raise ValueError("incomplete all-fold family and parent inventory")
-    families, parents = set(), set()
+    families, parents, protected_aliases = set(), set(), set()
     for donor in donors:
         families.add(donor["family"])
         parents.update(geometry_keys(donor))
+        protected_aliases.update(donor["aliases"])
+        protected_aliases.add(donor["prompt_sha256"])
     for key, entry in lineage.items():
         keys = geometry_keys(entry)
         if not entry["family"]:
@@ -117,6 +125,8 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         if key in reserved or folds.get(key) != {"train"} or entry.get("reserved", False):
             families.add(entry["family"])
             parents.update(keys)
+            protected_aliases.update(entry.get("aliases", []))
+            protected_aliases.add(entry.get("prompt_sha256"))
     frame = defaultdict(list)
     for key in sorted(folds, key=int):
         row, line = official[key], lineage[key]
@@ -130,6 +140,7 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
             and row["SceneScope"] == "single_room"
             and row["Difficulty"].lower() == "hard"
             and (row["OORel"].strip() or row["OARel"].strip())
+            and (not formal or not ({line["prompt_sha256"], *line["aliases"]} & protected_aliases))
             and line["family"] not in families
             and not geometry_keys(line).intersection(parents)
         ):
@@ -176,6 +187,13 @@ def _sha(value) -> bool:
     )
 
 
+def baseline_stage_budget() -> dict:
+    """Use the frozen 4c budget that the natural experiment inherits."""
+    import yaml
+    config = Path(__file__).resolve().parents[2] / "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml"
+    return yaml.safe_load(config.read_bytes())["scene_expert"]["stage_budget"]
+
+
 def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, admission):
     """Construct the same immutable policy handoff in production and SDK controls."""
     if (
@@ -203,6 +221,7 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
         arm="base",
         repair_policy=policy,
         protocol=NATURAL_VISIT,
+        stage_budget=baseline_stage_budget(),
         transport=FIRST_VISIT_TRANSPORT,
         target=target,
         dispatch_capture=frozen_dispatch_capture({target["case_id"]: case}),
@@ -237,7 +256,7 @@ def dispatch(root, args, plan, sha):
         required.update({
             "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
             "scenesmith/scene_expert/geometry_lineage.py", "scenesmith/scene_expert/slow_memory/success_trajectory.py",
-            "scripts/train_sceneexpert_repair_sft.py",
+            "scripts/train_sceneexpert_repair_sft.py", "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml",
         })
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")

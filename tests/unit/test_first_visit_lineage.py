@@ -42,3 +42,49 @@ def test_geometry_fingerprint_uses_native_walls_and_openings():
     assert geometry_digest(house) == geometry_digest(alternate)
     door["openings"][0]["width"] = 1.5
     assert geometry_digest(house) != geometry_digest(alternate)
+
+def test_signed_family_draw_excludes_reserved_and_donor_before_sampling(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from pathlib import Path
+    from scenesmith.scene_expert import natural_visit as visit
+    from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
+    from scenesmith.scene_expert.slow_memory.repair_census import METADATA
+
+    def save(path, obj):
+        f = tmp_path / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(obj).encode()
+        f.write_bytes(raw)
+        return dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest())
+
+    rows = {r["ID"]: r for r in official_rows(Path(__file__).resolve().parents[2] / SOURCE)}
+    (tmp_path / SOURCE).parent.mkdir(parents=True)
+    (tmp_path / SOURCE).write_bytes((Path(__file__).resolve().parents[2] / SOURCE).read_bytes())
+    ids = ["381", "419", "428"]
+    campaign = save("c/campaign.json", {"tasks": [
+        dict(sceneeval_id=k, prompt=rows[k]["Description"], split="train") for k in ids]})
+    metadata = save(METADATA, dict(metadata_files={campaign["path"]: campaign["sha256"]}))
+    monkeypatch.setattr(visit, "METADATA_SHA", metadata["sha256"])
+    lineage = {k: dict(family="family-"+k, geometry_source="fresh_text", parent_sha256=None,
+                       family_rationale="CPU fixture ruling", potential_overlaps=[], aliases=[],
+                       raw_row_sha256=row_sha256(rows[k]), prompt_sha256=hashlib.sha256(rows[k]["Description"].encode()).hexdigest())
+               for k in set(ids) | visit.EXPOSED | {"407", "411", "477"}}
+    donor = dict(lineage["428"], case_id="999", namespace="fixture", run_id="one",
+                 geometry_source="reused", parent_sha256="1"*64, ancestors=["2"*64], source_ref="archived")
+    auth = save("fast.json", dict(sources=[donor]))
+    rulings = dict(approved=True, reviewer="cpu-fixture", campaigns=[campaign], lineage=lineage,
+                   source_authorization=auth, fast_donors=[donor])
+    cohort = dict(lineage=lineage, campaigns=[campaign], seed=24, eligible_by_family={"family-381": ["381"]})
+    target = dict(case_id="381", namespace="sceneeval500", protected_geometry_sha256=["1"*64,"2"*64],
+                  **{k:lineage["381"][k] for k in ("family","geometry_source","parent_sha256","raw_row_sha256","prompt_sha256")})
+    def plan():
+        signed = save("rulings.json", rulings)
+        return dict(schema_version=visit.SCHEMA, purpose="natural_first_visit", arm_order=["base"],
+                    dataset_namespace="sceneeval500", pair_id="cpu", target=target, inclusion_probability=[1,1],
+                    cohort_manifest=save("cohort.json",cohort), family_review=signed, source_authorization=auth,
+                    draw_seed=save("seed.json",dict(family_review=signed,seed=24)))
+    assert visit.selected_target(tmp_path, plan())[0] == target
+    lineage["411"].update(geometry_source="unknown", unknown_reason="fixture ambiguity", potential_overlaps=["381"])
+    with pytest.raises(ValueError, match="frame"):
+        visit.selected_target(tmp_path, plan())

@@ -255,7 +255,7 @@ def reconcile(output: Path, launch: dict, policy_sha: str, snapshot: str) -> Non
     exclusive(
         output / "worker_inventory.json",
         dict(
-            source="natural_worker",
+            source="engineering_worker" if launch.get("source") == "engineering_control" else "natural_worker",
             case_id=case,
             complete=complete,
             requests=requests,

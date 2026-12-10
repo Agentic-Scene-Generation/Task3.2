@@ -186,7 +186,8 @@ def stable_control_signature(
     """
     dimension = str(controlled_dimension or "").strip().casefold()
     if dimension == NATURAL_VISIT:
-        return stable_experiment_signature(dict(cfg_dict, natural_visit=natural_controls(cfg_dict)))
+        payload = _sanitize_experiment_config(dict(cfg_dict, natural_visit=natural_controls(cfg_dict)))
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
     if dimension not in _SUPPORTED_CONTROLLED_DIMENSIONS:
         raise ValueError(f"Unsupported controlled dimension: {controlled_dimension!r}")
     controlled = copy.deepcopy(cfg_dict)
