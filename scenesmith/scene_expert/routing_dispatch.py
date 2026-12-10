@@ -97,6 +97,13 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
         "request_id": request_id,
         "request_sha256": hashlib.sha256(request.content).hexdigest(),
     }
+    if launch.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+        from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT
+        # SDK per-role options have already resolved at this HTTP boundary.
+        timeout = dict(request.extensions.get("timeout", {}))
+        timeout["read"] = FIRST_VISIT_TRANSPORT["read_timeout_sec"]
+        request.extensions["timeout"] = timeout
+        row["http_read_timeout_sec"] = timeout["read"]
     if "repair_policy" in launch:
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)

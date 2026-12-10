@@ -49,7 +49,8 @@ def seal_native_state(stage: str, path: Path) -> None:
         sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
     )
     if stage == "final" and launch.get("target", {}).get("geometry_source") == "fresh_text":
-        from scenesmith.scene_expert.geometry_lineage import geometry_digest
+        from scenesmith.scene_expert.geometry_lineage import SHELL_VERSION, geometry_digest
+        seal["geometry_version"] = SHELL_VERSION
         try:
             seal["generated_geometry_sha256"] = geometry_digest(json.loads(artifact.read_bytes()))
         except (ValueError, KeyError, TypeError):

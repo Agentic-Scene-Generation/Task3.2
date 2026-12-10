@@ -23,7 +23,7 @@ from scenesmith.scene_expert.group_census import row_sha256
 from scenesmith.scene_expert.joint_release import file_hash
 
 
-def backend(files, pipe, adapter):
+def backend(files, pipe, adapter, visual_selection=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -51,6 +51,8 @@ def backend(files, pipe, adapter):
                     status="completed", content=[dict(type="output_text", text="summary fixture", annotations=[])])]))
                 return
             messages = body["messages"]
+            if messages[-1].get("content") == "delayed upstream fixture":
+                time.sleep(4)
             tool = any(x["function"]["name"] == "move_furniture_tool" for x in body.get("tools", []))
             message = {"role": "assistant", "content": "Done"}
             finish = "stop"
@@ -58,6 +60,9 @@ def backend(files, pipe, adapter):
                 finish = "tool_calls"
                 message.update(content=None, tool_calls=[dict(id="call_move", type="function",
                     function=dict(name="move_furniture_tool", arguments=json.dumps(dict(object_id="chair", x=1., y=2.))))])
+            elif visual_selection and body.get("response_format"):
+                message["content"] = json.dumps({"furniture_selections": [
+                    {"furniture_id": visual_selection, "suggested_items": "fixture only"}]})
             elif body.get("response_format") or self.headers.get("X-SceneExpert-role") == "task_compiler":
                 message["content"] = json.dumps(dict(room_type="office", style="modern"))
             self.send_json(dict(id="completion_fixture", object="chat.completion", created=1,

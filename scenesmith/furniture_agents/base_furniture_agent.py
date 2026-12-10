@@ -108,7 +108,8 @@ class BaseFurnitureAgent(ABC):
             raise
 
         service_tier = getattr(self.cfg.openai, "service_tier", None)
-        self.vlm_service = VLMService(service_tier=service_tier)
+        self.vlm_service = VLMService(service_tier=service_tier, scene_path=self.logger.output_dir,
+                                      stage="furniture")
 
         self.asset_manager = AssetManager(
             logger=logger,

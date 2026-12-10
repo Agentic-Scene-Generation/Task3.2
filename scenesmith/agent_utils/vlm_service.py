@@ -1,5 +1,6 @@
 import logging
 
+from pathlib import Path
 from typing import Any
 
 from openai import OpenAI
@@ -11,6 +12,7 @@ from scenesmith.agent_utils.thinking import (
     responses_api_reasoning_effort,
     thinking_directive_from_effort,
 )
+from scenesmith.scene_expert.routing_dispatch import routed_invocation, sync_dispatch_options
 from scenesmith.utils.openai import ReasoningPersistenceOpenAIClient
 
 console_logger = logging.getLogger(__name__)
@@ -25,7 +27,8 @@ class VLMService:
     Chat API for standard models) based on model capabilities.
     """
 
-    def __init__(self, service_tier: str | None = None) -> None:
+    def __init__(self, service_tier: str | None = None, *, scene_path: Path | None = None,
+                 stage: str = "scene") -> None:
         """Initialize OpenAI client.
 
         Args:
@@ -33,8 +36,10 @@ class VLMService:
                 Valid values: "default", "flex", "priority", or None to use
                 project default.
         """
+        self.scene_path = scene_path
+        self.stage = stage
         self.client = ReasoningPersistenceOpenAIClient(
-            client=OpenAI(),
+            client=OpenAI(**sync_dispatch_options()),
             session_id_override="vlm",
             # Keep online tool/VLM artifacts out of the main Agent dataset.
             # Qwen VLM thinking is still captured when an Agent context is active.
@@ -54,6 +59,7 @@ class VLMService:
         vision_detail: str = "auto",
         timeout_seconds: float | None = None,
         max_retries: int | None = None,
+        event: str = "visual_analysis",
     ) -> str:
         """Create completion using appropriate API based on model type.
 
@@ -103,7 +109,8 @@ class VLMService:
             }
             if self.service_tier:
                 kwargs["service_tier"] = self.service_tier
-            response = client.responses.create(**kwargs)
+            with routed_invocation(self.scene_path, stage=self.stage, role="scene_analyzer", event=event):
+                response = client.responses.create(**kwargs)
 
             # Raise with diagnostic details if output_text is empty.
             if not response.output_text:
@@ -153,7 +160,8 @@ class VLMService:
             if self.service_tier:
                 kwargs["service_tier"] = self.service_tier
 
-            response = client.chat.completions.create(**kwargs)
+            with routed_invocation(self.scene_path, stage=self.stage, role="scene_analyzer", event=event):
+                response = client.chat.completions.create(**kwargs)
             content = response.choices[0].message.content
 
             # Validate response content.

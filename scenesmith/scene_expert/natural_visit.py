@@ -12,7 +12,7 @@ import shutil
 import subprocess
 
 from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT, NATURAL_VISIT
-from scenesmith.scene_expert.geometry_lineage import geometry_keys
+from scenesmith.scene_expert.geometry_lineage import geometry_keys, verify_historical_inputs
 from scenesmith.scene_expert.group_census import EXPOSED, SOURCE, official_rows, row_sha256
 from scenesmith.scene_expert.policy_pair import (
     AssignedCase,
@@ -109,6 +109,10 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         for entry in [*lineage.values(), *donors]:
             if not entry.get("family_rationale") or not entry.get("geometry_source"):
                 raise ValueError("missing reviewed family or geometry evidence")
+            verify_historical_inputs(root, entry)
+            for history in entry["historical_inputs"]:
+                if history["status"] != "verified":
+                    quarantine.update(map(str, history["potential_overlaps"]))
             quarantine.update(map(str, entry["potential_overlaps"]))
     if not folds or (set(folds) | reserved) - set(lineage):
         raise ValueError("incomplete all-fold family and parent inventory")
@@ -166,7 +170,7 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         prompt_sha256=hashlib.sha256(row["Description"].encode()).hexdigest(),
     )
     if "geometry_source" in lineage[key]:
-        for field in ("geometry_source", "source_ref", "ancestors", "generated_geometry_sha256"):
+        for field in ("geometry_source", "source_ref", "ancestors", "generated_geometry_sha256", "historical_inputs"):
             if field in lineage[key]:
                 target[field] = lineage[key][field]
     if formal:
@@ -206,7 +210,15 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
     model_for(policy, "furniture", "designer", "request_design_change")
     if row_sha256(policy) != plan["policy_content_sha256"]:
         raise ValueError("policy content changed")
+    condition = plan.get("fast_condition")
+    if plan.get("purpose") == "natural_first_visit":
+        active = admission["records"]
+        has_experience = bool(active.get("success") or active.get("failure"))
+        if not ((condition == "cold_empty" and not any(active.values()))
+                or (condition == "certified_history" and has_experience)):
+            raise ValueError("declared fast condition disagrees with certified memory records")
     return dict(
+        fast_condition=condition,
         schema_version=SCHEMA,
         source="natural",
         plan_sha256=plan_sha,
@@ -256,6 +268,9 @@ def dispatch(root, args, plan, sha):
         required.update({
             "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
             "scenesmith/scene_expert/geometry_lineage.py", "scenesmith/scene_expert/slow_memory/success_trajectory.py",
+            "scenesmith/agent_utils/vlm_service.py", "scenesmith/agent_utils/scene_analyzer.py",
+            "scenesmith/scene_expert/routing_dispatch.py",
+            *(f"scenesmith/{stage}_agents/base_{stage}_agent.py" for stage in ("furniture", "wall", "ceiling", "manipuland")),
             "scripts/train_sceneexpert_repair_sft.py", "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml",
         })
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
@@ -318,6 +333,7 @@ def dispatch(root, args, plan, sha):
         target,
         namespace="sceneeval500",
         task_id=target["case_id"],
+        fast_condition=plan.get("fast_condition"),
         split="train",
         attempt_id=plan["attempt_id"],
         assignment_id=plan["assignment_id"],

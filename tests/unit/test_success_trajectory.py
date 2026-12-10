@@ -29,17 +29,7 @@ def save(root, name, value):
     return {"path": name, "sha256": hashlib.sha256(content).hexdigest()}
 
 
-@pytest.mark.parametrize(
-    "states,accepted",
-    [
-        (["fail"] * 4, 0),
-        (["unknown"] * 4, 0),
-        (["pass", "fail"], 1),
-        (["pass", "pass"], 2),
-        (["pass", "fail", "unknown"], 1),
-    ],
-)
-def test_all_assignments(tmp_path, monkeypatch, states, accepted):
+def prepare_visits(tmp_path, monkeypatch, states, final_layout=None):
     policy = dict(
         schema=SCHEMA,
         condition="base",
@@ -70,6 +60,8 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
             checks={"returned": ["guard"], "final": ["payload"]},
             assessor_sha256="2" * 64,
         )
+        if final_layout is not None:
+            assignment.update(geometry_source="fresh_text", parent_sha256=None)
         plan["assignments"].append(assignment)
         run = tmp_path / case
         run.mkdir()
@@ -77,7 +69,7 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
         launch = launch_receipt(
             dict(assignment, policy_content_sha256=row_sha256(policy)),
             assignment["launch_plan_sha256"],
-            {"case_id": case},
+            assignment,
             native_case,
             run,
             policy,
@@ -172,7 +164,7 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
             artifact = save(
                 tmp_path,
                 path.relative_to(tmp_path).as_posix(),
-                {"native": stage, "room": case},
+                {"layout": final_layout} if stage == "final" and final_layout else {"native": stage, "room": case},
             )
             seal_native_state(stage, path)
             measurement[stage] = dict(
@@ -208,6 +200,21 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
             measurement=save(tmp_path, case + "/measurement.json", measurement),
             worker_inventory=save(tmp_path, case + "/worker.json", server),
         )
+    return plan, review
+
+
+@pytest.mark.parametrize(
+    "states,accepted",
+    [
+        (["fail"] * 4, 0),
+        (["unknown"] * 4, 0),
+        (["pass", "fail"], 1),
+        (["pass", "pass"], 2),
+        (["pass", "fail", "unknown"], 1),
+    ],
+)
+def test_all_assignments(tmp_path, monkeypatch, states, accepted):
+    plan, review = prepare_visits(tmp_path, monkeypatch, states)
     result = export(tmp_path, plan, review)
     assert len(result["ledger"]) == len(states)
     assert len(result["trajectories"]) == accepted
@@ -270,3 +277,23 @@ def test_cross_fold_and_duplicate_rejected():
         partition([row, dict(row, assignment_id="b", split="validation")])
     with pytest.raises(ValueError, match="duplicate"):
         partition([row, row])
+
+def check_protected_original(tmp_path, monkeypatch, layout, protected):
+    """A matching delivered shell quarantines training while preserving measured H and S."""
+    plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], final_layout=layout)
+    assignment, = plan["assignments"]
+    before = export(tmp_path, plan, review)
+    assert len(before["trajectories"]) == 1
+    assignment["protected_geometry_sha256"] = sorted(protected)
+    after = export(tmp_path, plan, review)
+    row, = after["ledger"]
+    assert (row["reach"], row["delivery"]) == ("yes", "success")
+    assert row["integrity_errors"] and not row["sft_eligible"] and not after["trajectories"]
+
+
+def test_protected_shell_keeps_delivery_and_reach(tmp_path, monkeypatch):
+    from scenesmith.scene_expert.geometry_lineage import geometry_digest
+    walls = [dict(start_point=a, end_point=b, openings=[]) for a, b in
+             [((0, 0), (0, 3)), ((0, 3), (2, 3)), ((2, 3), (0, 0))]]
+    layout = dict(placed_rooms=[dict(walls=walls)], wall_height=3)
+    check_protected_original(tmp_path, monkeypatch, layout, {geometry_digest({"layout": layout})})

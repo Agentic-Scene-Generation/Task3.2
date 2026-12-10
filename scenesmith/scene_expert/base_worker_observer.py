@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
 from uuid import uuid4
 
 import httpx
@@ -137,22 +138,27 @@ def observed_service(root, output, plan, launch, *, shared_root=SHARED_MODEL_ROO
                 pass
 
             def do_POST(self):
+                admitted = False
+                reason = "invalid_request_identity"
+                rid = self.headers.get("X-SceneExpert-request-id", "")
                 try:
-                    rid = self.headers.get("X-SceneExpert-request-id", "")
                     if self.path not in {
                         "/v1/chat/completions",
                         "/v1/responses",
                     } or not re.fullmatch("[a-f0-9]{32}", rid):
                         raise ValueError("missing natural request identity")
+                    reason = "invalid_request_body"
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     body = json.loads(raw)
                     if (
-                        body.get("model") != policy["base_model"]
+                        not isinstance(body, dict) or body.get("model") != policy["base_model"]
                         or body.get("stream")
                         or body.get("lora")
                     ):
                         raise ValueError("request conflicts with base-only protocol")
+                    reason = "backend_identity_check_failed"
                     verify()
+                    reason = "request_id_already_used"
                     exclusive(
                         journal / (rid + ".start.json"),
                         dict(
@@ -160,6 +166,8 @@ def observed_service(root, output, plan, launch, *, shared_root=SHARED_MODEL_ROO
                             request_sha256=hashlib.sha256(raw).hexdigest(),
                         ),
                     )
+                    admitted = True
+                    reason = "backend_request_failed"
                     result = client.post(
                         self.path,
                         content=raw,
@@ -174,6 +182,19 @@ def observed_service(root, output, plan, launch, *, shared_root=SHARED_MODEL_ROO
                     alias = result.json().get("model") if status == 200 else None
                     if status == 200 and alias != policy["base_model"]:
                         raise ValueError("unexpected backend model")
+                    reason = "backend_response"
+                except (KeyError, TypeError, ValueError, OSError, httpx.HTTPError) as exc:
+                    status = 504 if isinstance(exc, httpx.TimeoutException) and admitted else 502
+                    if status == 504:
+                        reason = "upstream_timeout"
+                    data = json.dumps({"error": reason}).encode()
+                    alias = None
+                    if not admitted:
+                        exclusive(journal / (uuid4().hex + ".rejected.json"), dict(
+                            request_id=rid if re.fullmatch("[a-f0-9]{32}", rid) else None,
+                            http_status=status, reason=reason, received_ns=time.time_ns(),
+                        ))
+                if admitted:
                     exclusive(
                         journal / (rid + ".end.json"),
                         dict(
@@ -183,13 +204,11 @@ def observed_service(root, output, plan, launch, *, shared_root=SHARED_MODEL_ROO
                             base_sha256=policy["base_sha256"],
                             adapter_sha256=None,
                             adapter_scale=0,
+                            terminal_reason=reason,
                             response_sha256=hashlib.sha256(data).hexdigest(),
                             service_pid=process[0],
                         ),
                     )
-                except (KeyError, ValueError, OSError, httpx.HTTPError) as exc:
-                    self.send_error(502, type(exc).__name__)
-                    return
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -230,10 +249,12 @@ def reconcile(output: Path, launch: dict, policy_sha: str, snapshot: str) -> Non
         )
         requests.append(item)
     ids = {r["request_id"] for r in requests}
-    complete = len(ids) == len(starts) and ids == {
+    rejected = [json.loads(p.read_bytes()) for p in sorted(workers.glob("*.rejected.json"))]
+    complete = not rejected and len(ids) == len(starts) and ids == {
         p.name.split(".")[0] for p in app.glob("*.dispatch.json")
     }
     trace = output / launch["native_trace"]
+    stage_counts = None
     retrieved = None
     if trace.is_file():
         document = json.loads(trace.read_bytes())
@@ -243,7 +264,9 @@ def reconcile(output: Path, launch: dict, policy_sha: str, snapshot: str) -> Non
                 "records"
             ]
             selected = []
+            stage_counts = []
             for stage in stages:
+                stage_counts.append(dict(stage=stage["stage"], selected=len(stage["memory_pack"]["selections"])))
                 for choice in stage["memory_pack"]["selections"]:
                     info = admitted.get(choice["memory_type"], {}).get(
                         choice["memory_id"]
@@ -258,6 +281,10 @@ def reconcile(output: Path, launch: dict, policy_sha: str, snapshot: str) -> Non
             source="engineering_worker" if launch.get("source") == "engineering_control" else "natural_worker",
             case_id=case,
             complete=complete,
+            rejected_count=len(rejected),
+            rejected_requests=rejected,
+            stage_retrieval_counts=stage_counts,
+            fast_condition=launch.get("fast_condition"),
             requests=requests,
             **{
                 k: launch[k]

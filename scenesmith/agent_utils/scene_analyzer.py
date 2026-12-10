@@ -275,6 +275,7 @@ class SceneAnalyzer:
         verbosity = getattr(openai_config.verbosity, settings_key)
 
         response = self.vlm_service.create_completion(
+            event="select_furniture" if settings_key == "furniture_analysis" else settings_key,
             model=openai_config.model,
             messages=messages,
             reasoning_effort=reasoning_effort,
@@ -616,6 +617,7 @@ class SceneAnalyzer:
         verbosity = openai_config.verbosity.context_selection
 
         response = self.vlm_service.create_completion(
+            event="select_context_furniture",
             model=openai_config.model,
             messages=messages,
             reasoning_effort=reasoning_effort,

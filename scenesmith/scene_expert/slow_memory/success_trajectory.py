@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from scenesmith.scene_expert.geometry_lineage import geometry_digest, geometry_keys
+from scenesmith.scene_expert.geometry_lineage import SHELL_VERSION, geometry_digest, geometry_keys
 from scenesmith.scene_expert.prospective_sources import verified_bytes
 from scenesmith.scene_expert.slow_memory.protected_delivery import protected_delivery
 from scenesmith.scene_expert.slow_memory.repair_policy import model_for, target
@@ -250,6 +250,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
     from scenesmith.scene_expert.slow_memory.visit_receipts import expected_states
 
     partition(plan["assignments"])
+    conditions = {a.get("fast_condition") for a in plan["assignments"] if a["split"] == "train"}
+    if len(conditions) > 1:
+        raise ValueError("export each fast condition with its own assignment denominator")
     cases = {a["assignment_id"]: a for a in plan["assignments"]}
     if set(review["attempts"]) - cases.keys():
         raise ValueError("unallocated review rows")
@@ -268,6 +271,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         reason, calls, errors = "missing visit evidence", [], []
         moves = dict(accepted=0, rejected=0, unknown=0)
         eligible = False
+        stage_counts = None
         inventory_complete = False
         try:
             if decision and decision["attempt_id"] != item["attempt_id"]:
@@ -282,6 +286,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     (launch.get("source") != "natural" and not (
                         launch.get("source") == "engineering_control" and item["provenance"] == "engineering_control"
                     ))
+                    or launch.get("fast_condition") != item.get("fast_condition")
                     or launch["assignment_id"] != aid
                     or launch["attempt_id"] != item["attempt_id"]
                     or launch["plan_sha256"] != item["launch_plan_sha256"]
@@ -299,6 +304,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                         calls = reviewed_calls(
                             root, item, decision, behavior, allow_partial=True
                         )
+                        if inventory.get("fast_condition") != item.get("fast_condition"):
+                            raise ValueError("Worker fast condition differs from allocation")
+                        stage_counts = inventory.get("stage_retrieval_counts")
                         inventory_complete = inventory.get("complete") is True
                         moves = movement_counts(calls, run, launch, item["case_id"])
                     except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -319,7 +327,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     if final:
                         fingerprint = geometry_digest(original(root, final))
                         seal = json.loads((run / "worker_states/final.json").read_bytes())
-                        if seal.get("generated_geometry_sha256") != fingerprint:
+                        if seal.get("geometry_version") != SHELL_VERSION or seal.get("generated_geometry_sha256") != fingerprint:
                             raise ValueError("generated geometry disagrees with native seal")
                         generated[aid] = fingerprint
                         geometry_owners.setdefault(fingerprint, set()).add(aid)
@@ -363,6 +371,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 reach=reach,
                 delivery=state,
                 reason=reason,
+                fast_condition=item.get("fast_condition"),
+                stage_retrieval_counts=stage_counts,
                 integrity_errors=errors,
                 complete_responses=len(calls) if inventory_complete else None,
                 verified_responses=len(calls),

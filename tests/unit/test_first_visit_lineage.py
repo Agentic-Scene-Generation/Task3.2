@@ -67,7 +67,7 @@ def test_signed_family_draw_excludes_reserved_and_donor_before_sampling(tmp_path
     metadata = save(METADATA, dict(metadata_files={campaign["path"]: campaign["sha256"]}))
     monkeypatch.setattr(visit, "METADATA_SHA", metadata["sha256"])
     lineage = {k: dict(family="family-"+k, geometry_source="fresh_text", parent_sha256=None,
-                       family_rationale="CPU fixture ruling", potential_overlaps=[], aliases=[],
+                       historical_inputs=[], family_rationale="CPU fixture ruling", potential_overlaps=[], aliases=[],
                        raw_row_sha256=row_sha256(rows[k]), prompt_sha256=hashlib.sha256(rows[k]["Description"].encode()).hexdigest())
                for k in set(ids) | visit.EXPOSED | {"407", "411", "477"}}
     donor = dict(lineage["428"], case_id="999", namespace="fixture", run_id="one",
@@ -76,7 +76,7 @@ def test_signed_family_draw_excludes_reserved_and_donor_before_sampling(tmp_path
     rulings = dict(approved=True, reviewer="cpu-fixture", campaigns=[campaign], lineage=lineage,
                    source_authorization=auth, fast_donors=[donor])
     cohort = dict(lineage=lineage, campaigns=[campaign], seed=24, eligible_by_family={"family-381": ["381"]})
-    target = dict(case_id="381", namespace="sceneeval500", protected_geometry_sha256=["1"*64,"2"*64],
+    target = dict(case_id="381", namespace="sceneeval500", protected_geometry_sha256=["1"*64,"2"*64], historical_inputs=[],
                   **{k:lineage["381"][k] for k in ("family","geometry_source","parent_sha256","raw_row_sha256","prompt_sha256")})
     def plan():
         signed = save("rulings.json", rulings)
