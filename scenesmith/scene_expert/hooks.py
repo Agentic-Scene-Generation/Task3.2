@@ -389,6 +389,8 @@ def _compile_intent_contract_if_enabled(
         and cached_key == cache_key
     ):
         return cached_contract, cached_trace
+    from scenesmith.scene_expert.routing_dispatch import routed_invocation
+
     compiler = IntentCompiler(
         model=_intent_compiler_model(cfg_dict),
         api_base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
@@ -397,7 +399,9 @@ def _compile_intent_contract_if_enabled(
         temperature=0.0,
     )
     try:
-        contract = compiler.compile(prompt, task_spec=task_spec)
+        with routed_invocation(output_dir / f"scene_{scene_id:03d}", stage="scene",
+                               role="intent_compiler", event="compile"):
+            contract = compiler.compile(prompt, task_spec=task_spec)
     except Exception:
         trace = getattr(compiler, "last_trace", {})
         trace_path = (

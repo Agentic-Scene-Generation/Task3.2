@@ -23,20 +23,49 @@ def historical_keys(entry: dict) -> set[str]:
             keys.add(row["shell_sha256"])
         elif not isinstance(row.get("potential_overlaps"), list):
             raise ValueError("unresolved input requires a reviewed list of affected candidates")
+        if row["status"] == "mismatch":
+            # Alternatives are bound to individual files; neither is certified as consumed.
+            for item in row["possible_shells"]:
+                if item["shell_version"] != SHELL_VERSION or not sha(item["shell_sha256"]):
+                    raise ValueError("invalid possible historical shell")
+                keys.add(item["shell_sha256"])
     return keys
 
 
-def verify_historical_inputs(root, entry: dict) -> None:
+def possible_shells(root, row: dict) -> list[dict]:
+    """Derive each possible shell from a checksum-bound side of a disputed input."""
+    from scenesmith.scene_expert.replay_provenance import inside
+
+    alternatives = []
+    for side, ref, checksum in (("parent", "path", "raw_sha256"), ("copy", "copy_path", "copy_sha256")):
+        raw = inside(root, row[ref]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row[checksum]:
+            raise ValueError("disputed historical file no longer matches its bound checksum")
+        alternatives.append(dict(side=side, path=row[ref], raw_sha256=row[checksum], shell_version=SHELL_VERSION,
+                                 shell_sha256=geometry_digest({"layout": json.loads(raw)})))
+    return alternatives
+
+
+def verify_historical_inputs(root, entry: dict) -> dict:
     """Re-derive signed history from the input and the actual consumed copy."""
     from scenesmith.scene_expert.replay_provenance import inside
-    historical_keys(entry)
+    history = []
     for row in entry["historical_inputs"]:
+        if row["status"] == "mismatch":
+            possible = possible_shells(root, row)
+            if "possible_shells" in row and row["possible_shells"] != possible:
+                raise ValueError("possible shell differs from its bound original")
+            row = dict(row, possible_shells=possible)
+        history.append(row)
         if row["status"] == "verified":
             raw = inside(root, row["path"]).read_bytes()
             if (hashlib.sha256(raw).hexdigest() != row["raw_sha256"]
                     or inside(root, row["copy_path"]).read_bytes() != raw
                     or geometry_digest({"layout": json.loads(raw)}) != row["shell_sha256"]):
                 raise ValueError("historical input, consumed copy or shell digest changed")
+    reviewed = dict(entry, historical_inputs=history)
+    historical_keys(reviewed)
+    return reviewed
 
 
 def sha(value):

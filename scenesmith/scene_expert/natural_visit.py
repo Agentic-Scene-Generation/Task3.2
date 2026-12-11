@@ -106,10 +106,12 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
                     or lineage[key]["prompt_sha256"] != expected_prompt):
                 raise ValueError("reviewed family bound to a different official row")
         quarantine.update(k for k, v in lineage.items() if v["potential_overlaps"])
+        # Reconstruct derived geometry from frozen bytes without modifying the signed roster.
+        lineage = {k: verify_historical_inputs(root, entry) for k, entry in lineage.items()}
+        donors = [verify_historical_inputs(root, entry) for entry in donors]
         for entry in [*lineage.values(), *donors]:
             if not entry.get("family_rationale") or not entry.get("geometry_source"):
                 raise ValueError("missing reviewed family or geometry evidence")
-            verify_historical_inputs(root, entry)
             for history in entry["historical_inputs"]:
                 if history["status"] != "verified":
                     quarantine.update(map(str, history["potential_overlaps"]))
@@ -269,7 +271,8 @@ def dispatch(root, args, plan, sha):
             "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
             "scenesmith/scene_expert/geometry_lineage.py", "scenesmith/scene_expert/slow_memory/success_trajectory.py",
             "scenesmith/agent_utils/vlm_service.py", "scenesmith/agent_utils/scene_analyzer.py",
-            "scenesmith/scene_expert/routing_dispatch.py",
+            "scenesmith/scene_expert/routing_dispatch.py", "scenesmith/scenebenchmark_critic/intent_compiler.py",
+            "scenesmith/scene_expert/slow_memory/repair_edits.py", "scenesmith/scene_expert/group_accounting.py",
             *(f"scenesmith/{stage}_agents/base_{stage}_agent.py" for stage in ("furniture", "wall", "ceiling", "manipuland")),
             "scripts/train_sceneexpert_repair_sft.py", "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml",
         })

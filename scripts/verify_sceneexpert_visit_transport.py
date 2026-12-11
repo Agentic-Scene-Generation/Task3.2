@@ -85,7 +85,8 @@ def run(args):
     time.sleep(1.2)
     ctx = multiprocessing.get_context("fork")
     recv, send = ctx.Pipe(False)
-    child = ctx.Process(target=backend, args=(weights, send, ctx.Event(), fixture_id))
+    invalid_ir = ctx.Event()
+    child = ctx.Process(target=backend, args=(weights, send, ctx.Event(), fixture_id, invalid_ir))
     child.start()
     try:
         assert recv.poll(10)
@@ -143,7 +144,55 @@ def run(args):
             assert not negative["complete"] and negative["rejected_count"] == 1
             assert negative["rejected_requests"][0]["request_id"] is None
             assert len(negative["requests"]) == 1 and negative["requests"][0]["request_id"] == rid
-        report = dict(visual_request=reference_sha, selected=fixture_id, normal_http_200=len(receipts),
+        from omegaconf import OmegaConf
+        from scenesmith.scene_expert.hooks import build_hook_runner
+        from scenesmith.scene_expert.natural_visit import selected_target
+        from scenesmith.scenebenchmark_critic.config import critic_config_from_any
+        from scenesmith.scenebenchmark_critic.intent_compiler import IntentCompilationError
+
+        plan = json.loads(plan_path.read_bytes())
+        target, case = selected_target(root, plan)
+        assert plan["purpose"] == "engineering_control" and target["case_id"] == "419"
+        cold = {}
+        for name, valid in (("cold_valid", True), ("cold_invalid", False)):
+            if not valid:
+                invalid_ir.set()
+            with observer(name) as (output, scene, _):
+                resolved = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=False)
+                critic = critic_config_from_any(resolved)
+                assert critic.enabled and critic.intent_compiler["enabled"]
+                bank = root / wiring["output"] / "bank_admission.json"
+                (output / "bank_admission.json").write_bytes(bank.read_bytes())
+                cache = output / "compiled"
+                assert not cache.exists()
+                with patch.dict(os.environ, SCENEEXPERT_EVAL_COMPILED_INPUTS_DIR=str(cache)):
+                    try:
+                        hook = build_hook_runner(prompt=case.prompt, scene_id=case.scene_index,
+                                                 output_dir=scene.parent, cfg_dict=resolved)
+                    except IntentCompilationError:
+                        assert not valid
+                    else:
+                        assert valid and type(hook).__name__ == "SceneExpertHookRunner"
+                trace = json.loads(next(scene.rglob("intent_compiler.json")).read_bytes())
+            assert trace["status"] == ("ok" if valid else "error")
+            if not valid:
+                assert "schema_version" in trace["failure_reason"] and trace["retry_count"] == 1
+            inventory = json.loads((output / "worker_inventory.json").read_bytes())
+            rows = [json.loads(p.read_bytes()) for p in output.glob("application_dispatch/*/*.dispatch.json")]
+            intent = [r for r in rows if r["role"] == "intent_compiler"]
+            assert len(intent) == (1 if valid else 2) and len(rows) == len(intent) + 1
+            assert len({r["decision_id"] for r in intent}) == 1
+            assert sum(r["role"] == "task_compiler" for r in rows) == 1
+            joined = {r["request_id"]: r for r in inventory["requests"]}
+            assert len(joined) == len(rows) and inventory["complete"] and not inventory["rejected_count"]
+            for r in rows:
+                worker = joined[r["request_id"]]
+                assert (worker["http_status"], r["http_read_timeout_sec"]) == (200, 630)
+                assert worker["request_sha256"] == r["request_sha256"]
+            assert not list((output / "repair_wire").rglob("*.json"))
+            cold[name] = dict(intent_trace=trace["status"], reason=trace["failure_reason"], requests=len(rows),
+                              intent_bodies=[r["request_sha256"] for r in intent], complete=True)
+        report = dict(cold_hooks=cold, visual_request=reference_sha, selected=fixture_id, normal_http_200=len(receipts),
                       timeout_seconds={r["stage"] + "/" + r["role"]: r["http_read_timeout_sec"] for r in receipts},
                       upstream_status=terminal["http_status"], rejected=negative["rejected_count"],
                       incomplete_inventory=not negative["complete"], target_bodies=0)

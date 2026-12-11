@@ -1819,6 +1819,7 @@ class IntentCompiler:
         temperature: float = 0.0,
     ) -> None:
         from openai import OpenAI
+        from scenesmith.scene_expert.routing_dispatch import sync_dispatch_options
 
         self._model = model
         self._max_tokens = max_tokens
@@ -1827,6 +1828,7 @@ class IntentCompiler:
             base_url=api_base_url
             or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
             api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),
+            **sync_dispatch_options(),
         )
         self.last_trace: dict[str, Any] = {}
 

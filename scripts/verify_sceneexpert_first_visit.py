@@ -23,7 +23,7 @@ from scenesmith.scene_expert.group_census import row_sha256
 from scenesmith.scene_expert.joint_release import file_hash
 
 
-def backend(files, pipe, adapter, visual_selection=None):
+def backend(files, pipe, adapter, visual_selection=None, invalid_ir=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -60,7 +60,16 @@ def backend(files, pipe, adapter, visual_selection=None):
                 finish = "tool_calls"
                 message.update(content=None, tool_calls=[dict(id="call_move", type="function",
                     function=dict(name="move_furniture_tool", arguments=json.dumps(dict(object_id="chair", x=1., y=2.))))])
-            elif visual_selection and body.get("response_format"):
+            elif (body.get("response_format", {}).get("json_schema") or {}).get("name") == "compiler_semantic_ir":
+                from scenesmith.scenebenchmark_critic.intent_schema import INTENT_COMPILER_SEMANTIC_IR_VERSION
+                semantic_ir = dict(schema_version=INTENT_COMPILER_SEMANTIC_IR_VERSION, requirements=[
+                    dict(requirement_id=f"fixture{i}", kind="unresolved", grounding=f"prompt:{i}",
+                         reason="offline wiring fixture only", target_ref=None) for i in range(4)])
+                message["content"] = json.dumps({} if invalid_ir is not None and invalid_ir.is_set() else semantic_ir)
+            elif visual_selection and body.get("response_format") and any(
+                isinstance(m.get("content"), list) and any(b.get("type") == "image_url" for b in m["content"])
+                for m in messages
+            ):
                 message["content"] = json.dumps({"furniture_selections": [
                     {"furniture_id": visual_selection, "suggested_items": "fixture only"}]})
             elif body.get("response_format") or self.headers.get("X-SceneExpert-role") == "task_compiler":

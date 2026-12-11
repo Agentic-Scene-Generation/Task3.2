@@ -190,7 +190,7 @@ def role_reach(run: Path, launch: dict, case: str) -> tuple[str, bool]:
     return ("yes" if positive else "no" if closed else "unknown"), closed
 
 
-def movement_counts(calls: list[dict], run: Path, launch: dict, case: str) -> dict:
+def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
     results = {}
     terminal = run / "policy_exit.json"
     if terminal.is_file():
@@ -220,6 +220,12 @@ def movement_counts(calls: list[dict], run: Path, launch: dict, case: str) -> di
                 if key in results and results[key] != content:
                     raise ValueError("conflicting native tool returns")
                 results[key] = content
+    return results
+
+
+def movement_counts(calls: list[dict], run: Path, launch: dict, case: str, *, results=None) -> dict:
+    if results is None:
+        results = native_tool_results(calls, run, case)
     counts = dict(accepted=0, rejected=0, unknown=0)
     for r in calls:
         for a in r["actions"]:
@@ -270,6 +276,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         state = reach = "unknown"
         reason, calls, errors = "missing visit evidence", [], []
         moves = dict(accepted=0, rejected=0, unknown=0)
+        edit_outcome = "unknown"
         eligible = False
         stage_counts = None
         inventory_complete = False
@@ -308,7 +315,13 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                             raise ValueError("Worker fast condition differs from allocation")
                         stage_counts = inventory.get("stage_retrieval_counts")
                         inventory_complete = inventory.get("complete") is True
-                        moves = movement_counts(calls, run, launch, item["case_id"])
+                        case = item["case_id"]
+                        results = native_tool_results(calls, run, case)
+                        moves = movement_counts(calls, run, launch, case, results=results)
+                        if inventory_complete and closed:
+                            from scenesmith.scene_expert.slow_memory.repair_edits import trajectory_edits
+                            seals = json.loads((run / "policy_exit.json").read_bytes())["application_artifact_sha256"][case]
+                            edit_outcome = trajectory_edits(calls, results, run, case, seals)
                     except (ValueError, OSError, KeyError, TypeError) as exc:
                         errors.append(str(exc))
                 if reach == "no" and (errors or not inventory_complete):
@@ -361,6 +374,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     family=item["family"],
                     raw_row_sha256=item["raw_row_sha256"],
                     calls=calls,
+                    edit_outcome=edit_outcome,
                 )
             )
         outcomes.append(
@@ -378,6 +392,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 verified_responses=len(calls),
                 coordinate_moves=sum(moves.values()),
                 tool_returns=moves,
+                edit_outcome=edit_outcome,
                 sft_eligible=eligible,
                 calls=len(calls) if eligible else 0,
                 retries=decision.get("retries", []),
@@ -417,6 +432,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         cross_table=cross_table(outcomes),
         recoverable_fraction=reach_interval(outcomes),
         eligible_families=len({x["family"] for x in examples}),
+        verified_edit_families=len({x["family"] for x in examples if x["edit_outcome"] == "verified_edit"}),
+        eligible_edit_counts={label: sum(x["edit_outcome"] == label for x in examples)
+                              for label in ("verified_edit", "no_edit", "unknown")},
         eligible_parents=len(
             {cases[x["assignment_id"]]["parent_sha256"] for x in examples
              if cases[x["assignment_id"]]["parent_sha256"] is not None}

@@ -75,20 +75,25 @@ def audit(args):
                 continue
             row.update(status="verified", shell_sha256=geometry_digest({"layout": json.loads(raw)}),
                        shell_version=SHELL_VERSION)
-    for history in groups.values():
-        verify_historical_inputs(root, {"historical_inputs": history})
+    for case, history in groups.items():
+        groups[case] = verify_historical_inputs(root, {"historical_inputs": history})["historical_inputs"]
     history = groups["477"]
     protected = historical_keys({"historical_inputs": history})
-    assert len(protected) == 3
+    assert len(protected) == 5
     check = runpy.run_path("tests/unit/test_success_trajectory.py")["check_protected_original"]
     matched = set()
     for row in history:
-        key = row.get("shell_sha256")
-        if key and key not in matched:
-            with tempfile.TemporaryDirectory() as d, pytest.MonkeyPatch.context() as env:
-                check(Path(d), env, json.loads(Path(row["path"]).read_bytes()), protected)
-            matched.add(key)
+        for source in ([row] if row["status"] == "verified" else row.get("possible_shells", [])):
+            key = source["shell_sha256"]
+            if key not in matched:
+                with tempfile.TemporaryDirectory() as d, pytest.MonkeyPatch.context() as env:
+                    check(Path(d), env, json.loads(Path(source["path"]).read_bytes()), protected)
+                matched.add(key)
     assert matched == protected
+    unrelated = next(row for row in groups["371"] if row["status"] == "verified"
+                     and row["shell_sha256"] not in protected)
+    with tempfile.TemporaryDirectory() as d, pytest.MonkeyPatch.context() as env:
+        check(Path(d), env, json.loads(Path(unrelated["path"]).read_bytes()), protected, overlap=False)
     result = dict(version=SHELL_VERSION, historical_inputs=groups, protected_477_matches=len(matched),
                   **check_geometry(json.loads(args.geometry.read_bytes())))
     with args.output.open("x") as f:

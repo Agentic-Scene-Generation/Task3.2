@@ -29,7 +29,7 @@ def save(root, name, value):
     return {"path": name, "sha256": hashlib.sha256(content).hexdigest()}
 
 
-def prepare_visits(tmp_path, monkeypatch, states, final_layout=None):
+def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixture=None):
     policy = dict(
         schema=SCHEMA,
         condition="base",
@@ -88,7 +88,14 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None):
                 stage="furniture",
                 role="designer",
                 event="request_design_change",
-            ):
+            ) as decision:
+                message = {"role": "assistant", "content": "Done"}
+                if edit_fixture:
+                    action, output = await edit_fixture(run, case, decision)
+                    message.update(content=None, tool_calls=[action])
+                    save(scene, f"scene_expert/audit/llm_payloads/{decision}.json", dict(
+                        decision_id=decision, stage="furniture", agent_role="designer", event="request_design_change",
+                        agent_trace=dict(tool_results=[dict(tool_call_id=action["id"], output=output)])))
                 request = httpx.Request(
                     "POST",
                     "https://fixture.invalid/v1/chat/completions",
@@ -106,8 +113,8 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None):
                         "id": "response" + case,
                         "choices": [
                             {
-                                "message": {"role": "assistant", "content": "Done"},
-                                "finish_reason": "stop",
+                                "message": message,
+                                "finish_reason": "tool_calls" if edit_fixture else "stop",
                             }
                         ],
                     },
@@ -218,6 +225,8 @@ def test_all_assignments(tmp_path, monkeypatch, states, accepted):
     result = export(tmp_path, plan, review)
     assert len(result["ledger"]) == len(states)
     assert len(result["trajectories"]) == accepted
+    assert result["eligible_edit_counts"] == dict(no_edit=accepted, verified_edit=0, unknown=0)
+    assert result["verified_edit_families"] == 0
     assert all(
         r["reach"] == "yes" and r["complete_responses"] == 1 for r in result["ledger"]
     )
@@ -278,7 +287,7 @@ def test_cross_fold_and_duplicate_rejected():
     with pytest.raises(ValueError, match="duplicate"):
         partition([row, row])
 
-def check_protected_original(tmp_path, monkeypatch, layout, protected):
+def check_protected_original(tmp_path, monkeypatch, layout, protected, *, overlap=True):
     """A matching delivered shell quarantines training while preserving measured H and S."""
     plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], final_layout=layout)
     assignment, = plan["assignments"]
@@ -288,7 +297,9 @@ def check_protected_original(tmp_path, monkeypatch, layout, protected):
     after = export(tmp_path, plan, review)
     row, = after["ledger"]
     assert (row["reach"], row["delivery"]) == ("yes", "success")
-    assert row["integrity_errors"] and not row["sft_eligible"] and not after["trajectories"]
+    assert bool(row["integrity_errors"]) == overlap
+    assert row["sft_eligible"] == (not overlap)
+    assert len(after["trajectories"]) == int(not overlap)
 
 
 def test_protected_shell_keeps_delivery_and_reach(tmp_path, monkeypatch):
@@ -297,3 +308,45 @@ def test_protected_shell_keeps_delivery_and_reach(tmp_path, monkeypatch):
              [((0, 0), (0, 3)), ((0, 3), (2, 3)), ((2, 3), (0, 0))]]
     layout = dict(placed_rooms=[dict(walls=walls)], wall_height=3)
     check_protected_original(tmp_path, monkeypatch, layout, {geometry_digest({"layout": layout})})
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("rejected", "no_edit"), ("accepted_noop", "no_edit"), ("rescaled", "verified_edit"),
+    ("missing_witness", "unknown"), ("unrelated_change", "unknown"),
+])
+def test_edits_require_bound_tool_return_and_object_change(tmp_path, monkeypatch, mode, expected):
+    from types import SimpleNamespace
+
+    from agents import Agent, function_tool
+    from pydrake.math import RigidTransform
+    from scenesmith.scene_expert.slow_memory.repair_edits import journal_edits
+
+    async def fixture(run, case, decision):
+        chair = SimpleNamespace(object_id="chair", transform=RigidTransform(), scale_factor=1.0)
+        table = SimpleNamespace(object_id="table", transform=RigidTransform(), scale_factor=1.0)
+
+        @function_tool
+        def rescale_furniture_tool(object_id: str, scale_factor: float) -> str:
+            """CPU fixture for an observed edit with no translation."""
+            if mode == "rescaled":
+                chair.scale_factor *= scale_factor
+            if mode == "unrelated_change":
+                table.scale_factor *= scale_factor
+            return json.dumps(dict(object_id=object_id, success=mode != "rejected"))
+
+        args = json.dumps(dict(object_id="chair", scale_factor=2.0))
+        action = dict(id="call1", type="function", function=dict(name=rescale_furniture_tool.name, arguments=args))
+        agent = Agent(name="designer", tools=[rescale_furniture_tool])
+        scene = SimpleNamespace(objects={"chair": chair, "table": table})
+        if mode != "missing_witness":
+            agent = journal_edits(agent, scene, run / "application_dispatch" / case, decision)
+        output = await agent.tools[0].on_invoke_tool(SimpleNamespace(tool_call_id="call1"), args)
+        return action, output
+
+    plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], edit_fixture=fixture)
+    result = export(tmp_path, plan, review)
+    row, = result["ledger"]
+    assert (row["reach"], row["delivery"], row["sft_eligible"]) == ("yes", "success", True)
+    assert row["edit_outcome"] == expected and result["eligible_edit_counts"][expected] == 1
+    assert result["verified_edit_families"] == int(expected == "verified_edit")
+    assert result["eligible_families"] == 1 and row["coordinate_moves"] == 0
