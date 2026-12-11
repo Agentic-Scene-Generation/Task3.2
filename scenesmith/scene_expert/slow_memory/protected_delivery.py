@@ -3,16 +3,32 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
+from scenesmith.scene_expert.native_completion import inspect_final_views
 from scenesmith.scene_expert.prospective_sources import verified_bytes
+from scenesmith.scene_expert.slow_memory.visit_receipts import SUFFIX
 
 
-def _bound(root: Path, item: dict) -> None:
+def _bound(root: Path, item: dict) -> bytes:
     path = (root / item["path"]).resolve()
     if not path.is_relative_to(root.resolve()):
         raise ValueError("measurement original outside this assignment")
-    verified_bytes(path, item["sha256"])
+    return verified_bytes(path, item["sha256"])
+
+
+def _render_digest(root: Path, stage: str, artifact: dict) -> str:
+    """Reopen both fixed views beside the specific Worker-sealed state."""
+    state = (root / artifact["path"]).resolve()
+    if not state.is_relative_to(root.resolve()) or not state.match(SUFFIX[stage].as_posix()):
+        raise ValueError("unexpected native state path")
+    blend = state.with_name("scene.blend" if stage == "returned" else "house.blend")
+    views = inspect_final_views(
+        blend, output=state.parent.parent, project_root=root.resolve(),
+        resolution=1536, samples=4, engine="eevee", side="production_default_corner",
+    )
+    return views["manifest_sha256"]
 
 
 def protected_delivery(
@@ -38,6 +54,8 @@ def protected_delivery(
         )
     if measurement is None:
         return "unknown", ["missing independent delivery measurement"]
+    if not isinstance(measurement, dict):
+        raise ValueError("invalid independent delivery measurement")
     for field in ("assignment_id", "attempt_id", "raw_row_sha256", "assessor_sha256"):
         if not contract.get(field) or measurement.get(field) != contract[field]:
             raise ValueError(f"wrong delivery binding: {field}")
@@ -51,9 +69,18 @@ def protected_delivery(
             raise ValueError(f"assessor measured another Worker state: {stage}")
         _bound(root, state["artifact"])
         checks = state["checks"]
+        if not isinstance(checks, dict) or any(item is not None and not isinstance(item, dict)
+                                                for item in checks.values()):
+            raise ValueError(f"invalid {stage} check records")
         foreign = set(checks) - set(required[stage])
         if foreign:
             raise ValueError(f"unexpected {stage} checks: {sorted(foreign)}")
+        render_sha = None
+        if any(item and item.get("outcome") == "pass" for item in checks.values()):
+            try:
+                render_sha = _render_digest(root, stage, expected[stage])
+            except (OSError, ValueError, KeyError, TypeError, struct.error) as exc:
+                missing.append(f"{stage}/views: {exc}")
         for key in required[stage]:
             item = checks.get(key)
             name = f"{stage}/{key}"
@@ -62,20 +89,23 @@ def protected_delivery(
                 continue
             if item.get("state_sha256") != state["artifact"]["sha256"]:
                 raise ValueError(f"check measured another state: {name}")
-            _bound(root, item["evidence"])
             if item["evidence"] == state["artifact"]:
                 raise ValueError(f"missing independent measurement: {name}")
-            raw = json.loads((root / item["evidence"]["path"]).read_bytes())
+            raw = json.loads(_bound(root, item["evidence"]))
             if (
-                raw.get("artifact") != expected[stage]
+                not isinstance(raw, dict)
+                or raw.get("artifact") != expected[stage]
                 or raw.get("stage") != stage
-                or raw.get("checks", {}).get(key) != item["outcome"]
+                or not isinstance(raw.get("checks"), dict)
+                or raw["checks"].get(key) != item["outcome"]
             ):
                 raise ValueError(f"unbound original measurement: {name}")
             if item["outcome"] == "fail":
                 failed.append(name)
             elif item["outcome"] != "pass":
                 raise ValueError(f"invalid check outcome: {name}")
+            elif render_sha and raw.get("render_manifest_sha256") != render_sha:
+                missing.append(f"{name}: assessor did not bind the verified render manifest")
     if failed:
         return "failure", failed + missing
     return ("unknown", missing) if missing else ("success", [])

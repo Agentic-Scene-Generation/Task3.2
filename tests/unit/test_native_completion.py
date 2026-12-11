@@ -41,11 +41,13 @@ def _png(size: int = 2) -> bytes:
     )
 
 
-def _final_view_fixture(scene: Path, resolution: int = 2) -> tuple[Path, ...]:
-    blend = scene / "combined_house/house.blend"
-    blend.parent.mkdir(parents=True)
+def _final_view_fixture(
+    scene: Path, resolution: int = 2, checkpoint: str = "combined_house/house.blend"
+) -> tuple[Path, ...]:
+    blend = scene / checkpoint
+    blend.parent.mkdir(parents=True, exist_ok=True)
     blend.write_bytes(b"synthetic checkpoint")
-    views = scene / "critic_final_views"
+    views = blend.parent.parent / "critic_final_views"
     views.mkdir()
     top, side = (views / name for name in ("00_top.png", "01_side.png"))
     for path in (top, side):

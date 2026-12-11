@@ -9,6 +9,7 @@ mkdir "$evidence/native" "$evidence/audit"
 time .venv/bin/python -m scenesmith.scene_expert.slow_memory.repair_census --output "$evidence/native/census.json"
 .venv/bin/python -m pytest -q tests/unit/test_sceneexpert_repair_policy.py \
   tests/unit/test_natural_visit.py tests/unit/test_protected_delivery.py tests/unit/test_success_trajectory.py \
+  tests/unit/test_visit_review_evidence.py \
   tests/unit/test_scenersi_prospective_sources.py tests/unit/test_sceneexpert_review_revision.py \
   --junitxml="$evidence/audit/native.xml" | tee "$evidence/audit/native.log"
 .venv_dpo/bin/python -m pytest --noconftest -q tests/unit/test_repair_sft_cpu.py \

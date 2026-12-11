@@ -7,6 +7,8 @@ import json
 import httpx
 import pytest
 
+from tests.unit.test_native_completion import _final_view_fixture
+
 from scenesmith.scene_expert.natural_visit import launch_receipt
 from scenesmith.scene_expert.group_census import row_sha256
 from scenesmith.scene_expert.policy_pair import AssignedCase
@@ -29,7 +31,7 @@ def save(root, name, value):
     return {"path": name, "sha256": hashlib.sha256(content).hexdigest()}
 
 
-def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixture=None):
+def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixture=None, with_views=True):
     policy = dict(
         schema=SCHEMA,
         condition="base",
@@ -91,11 +93,15 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
             ) as decision:
                 message = {"role": "assistant", "content": "Done"}
                 if edit_fixture:
-                    action, output = await edit_fixture(run, case, decision)
-                    message.update(content=None, tool_calls=[action])
+                    pairs = await edit_fixture(run, case, decision)
+                    if isinstance(pairs, tuple):
+                        pairs = [pairs]
+                    message.update(content=None, tool_calls=[action for action, _ in pairs])
+                    results = [dict(tool_call_id=action["id"], output=output)
+                               for action, output in pairs if output is not None]
                     save(scene, f"scene_expert/audit/llm_payloads/{decision}.json", dict(
                         decision_id=decision, stage="furniture", agent_role="designer", event="request_design_change",
-                        agent_trace=dict(tool_results=[dict(tool_call_id=action["id"], output=output)])))
+                        agent_trace=dict(tool_results=results)))
                 request = httpx.Request(
                     "POST",
                     "https://fixture.invalid/v1/chat/completions",
@@ -174,6 +180,11 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
                 {"layout": final_layout} if stage == "final" and final_layout else {"native": stage, "room": case},
             )
             seal_native_state(stage, path)
+            view_binding = {}
+            if with_views:
+                blend = path.with_name("house.blend" if stage == "final" else "scene.blend")
+                _, manifest, _, _ = _final_view_fixture(scene, 1536, blend.relative_to(scene).as_posix())
+                view_binding["render_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
             measurement[stage] = dict(
                 artifact=artifact,
                 checks={
@@ -186,6 +197,7 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
                             dict(
                                 artifact=artifact,
                                 stage=stage,
+                                **view_binding,
                                 checks={key: state if stage == "final" else "pass"},
                             ),
                         ),

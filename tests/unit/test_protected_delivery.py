@@ -6,6 +6,8 @@ import json
 import pytest
 
 from scenesmith.scene_expert.slow_memory.protected_delivery import protected_delivery
+from scenesmith.scene_expert.slow_memory.visit_receipts import SUFFIX
+from tests.unit.test_native_completion import _final_view_fixture
 
 
 def test_complete_failed_rolled_back_or_partial(tmp_path):
@@ -19,14 +21,20 @@ def test_complete_failed_rolled_back_or_partial(tmp_path):
     measurement = {k: v for k, v in contract.items() if k != "checks"}
     for stage, names in contract["checks"].items():
         data = stage.encode()
-        (tmp_path / stage).write_bytes(data)
-        ref = {"path": stage, "sha256": hashlib.sha256(data).hexdigest()}
+        path = tmp_path / SUFFIX[stage]
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        ref = {"path": SUFFIX[stage].as_posix(), "sha256": hashlib.sha256(data).hexdigest()}
+        blend = path.with_name("scene.blend" if stage == "returned" else "house.blend")
+        _, manifest, _, _ = _final_view_fixture(tmp_path, 1536, blend.relative_to(tmp_path).as_posix())
+        render_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
 
         def evidence(outcome):
             path = tmp_path / (stage + outcome + ".json")
             path.write_text(
                 json.dumps(
-                    dict(stage=stage, artifact=ref, checks={k: outcome for k in names})
+                    dict(stage=stage, artifact=ref, render_manifest_sha256=render_sha,
+                         checks={k: outcome for k in names})
                 )
             )
             return dict(
