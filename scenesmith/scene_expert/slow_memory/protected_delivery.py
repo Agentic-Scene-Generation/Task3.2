@@ -24,6 +24,8 @@ def _render_digest(root: Path, stage: str, artifact: dict) -> str:
     if not state.is_relative_to(root.resolve()) or not state.match(SUFFIX[stage].as_posix()):
         raise ValueError("unexpected native state path")
     blend = state.with_name("scene.blend" if stage == "returned" else "house.blend")
+    if blend.resolve() != blend:
+        raise ValueError("render input does not belong to this checkpoint")
     views = inspect_final_views(
         blend, output=state.parent.parent, project_root=root.resolve(),
         resolution=1536, samples=4, engine="eevee", side="production_default_corner",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -29,8 +30,45 @@ def _room_observation(reply) -> dict | None:
         key = row.get("object_id") if isinstance(row, dict) else None
         if not isinstance(key, str) or not key or key in objects:
             return None
+        for field in ("position_x", "position_y", "rotation_degrees"):
+            value = row.get(field)
+            if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+                return None
         objects[key] = row
     return objects
+
+
+def _paired_returns(calls: list[dict], run: Path, case: str) -> dict:
+    """Join a reply to the current SDK decision or to the wire turn that issued it."""
+    # A later request can carry tool messages from earlier decisions with reused IDs.
+    # Read sealed SDK results first, then use only observed continuations of this turn.
+    results = native_tool_results([dict(decision_id=c["decision_id"], prompt=[]) for c in calls], run, case)
+    for call in calls:
+        decision = call["decision_id"]
+        needed = {a["id"] for a in call["actions"] if (decision, a["id"]) not in results}
+        if not needed:
+            continue
+        prefix = call["prompt"]
+        for followup in calls:
+            messages = followup["prompt"]
+            n = len(prefix)
+            if followup["decision_id"] != decision or len(messages) < n + 2 or messages[:n] != prefix:
+                continue
+            assistant = messages[n]
+            if (assistant.get("role") != "assistant"
+                    or assistant.get("tool_calls") != call["assistant"].get("tool_calls")
+                    or (assistant.get("content") or "") != (call["assistant"].get("content") or "")):
+                continue
+            for message in messages[n + 1:]:
+                if message.get("role") != "tool":
+                    break
+                cid = message.get("tool_call_id")
+                if cid in needed:
+                    key, value = (decision, cid), message.get("content")
+                    if key in results and results[key] != value:
+                        raise ValueError("conflicting tool replies for one issued turn")
+                    results[key] = value
+    return results
 
 
 def audit_outcome(calls: list[dict], results: dict, run: Path, case: str, seals: dict, primary: str) -> str:
@@ -79,7 +117,7 @@ def audit(root: Path, plan: dict, review: dict) -> dict:
             case = assignments[aid]["case_id"]
             calls = trajectory["calls"]
             seals = json.loads((run / "policy_exit.json").read_bytes())["application_artifact_sha256"][case]
-            outcome = audit_outcome(calls, native_tool_results(calls, run, case), run, case, seals, primary)
+            outcome = audit_outcome(calls, _paired_returns(calls, run, case), run, case, seals, primary)
         rows.append(dict(assignment_id=aid, family=trajectory["family"], primary=primary, audited=outcome))
     counts = Counter(row["audited"] for row in rows)
     return dict(scope="secondary_edit_coverage_in_eligible_successful_TRAIN_trajectories",
