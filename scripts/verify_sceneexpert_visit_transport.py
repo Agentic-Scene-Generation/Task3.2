@@ -158,14 +158,17 @@ def run(args):
             if not valid:
                 invalid_ir.set()
             with observer(name) as (output, scene, _):
-                resolved = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=False)
-                critic = critic_config_from_any(resolved)
-                assert critic.enabled and critic.intent_compiler["enabled"]
                 bank = root / wiring["output"] / "bank_admission.json"
                 (output / "bank_admission.json").write_bytes(bank.read_bytes())
                 cache = output / "compiled"
                 assert not cache.exists()
                 with patch.dict(os.environ, SCENEEXPERT_EVAL_COMPILED_INPUTS_DIR=str(cache)):
+                    with initialize_config_dir(version_base=None, config_dir=str(root / "configurations")):
+                        cold_cfg = compose(config_name="config", overrides=native["hydra_argv"][2:])
+                        resolved = OmegaConf.to_container(cold_cfg, resolve=True, throw_on_missing=False)
+                    critic = critic_config_from_any(resolved)
+                    assert critic.enabled and critic.intent_compiler["enabled"]
+                    assert Path(resolved["scene_expert"]["evaluation"]["compiled_inputs_dir"]) == cache
                     try:
                         hook = build_hook_runner(prompt=case.prompt, scene_id=case.scene_index,
                                                  output_dir=scene.parent, cfg_dict=resolved)
@@ -173,7 +176,7 @@ def run(args):
                         assert not valid
                     else:
                         assert valid and type(hook).__name__ == "SceneExpertHookRunner"
-                trace = json.loads(next(scene.rglob("intent_compiler.json")).read_bytes())
+                trace = json.loads((scene / "scene_expert/trace/intent_compiler.json").read_bytes())
             assert trace["status"] == ("ok" if valid else "error")
             if not valid:
                 assert "schema_version" in trace["failure_reason"] and trace["retry_count"] == 1
@@ -192,6 +195,7 @@ def run(args):
             assert not list((output / "repair_wire").rglob("*.json"))
             cold[name] = dict(intent_trace=trace["status"], reason=trace["failure_reason"], requests=len(rows),
                               intent_bodies=[r["request_sha256"] for r in intent], complete=True)
+        assert cold["cold_valid"]["intent_bodies"][0] == cold["cold_invalid"]["intent_bodies"][0]
         report = dict(cold_hooks=cold, visual_request=reference_sha, selected=fixture_id, normal_http_200=len(receipts),
                       timeout_seconds={r["stage"] + "/" + r["role"]: r["http_read_timeout_sec"] for r in receipts},
                       upstream_status=terminal["http_status"], rejected=negative["rejected_count"],
