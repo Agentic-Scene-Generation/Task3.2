@@ -195,7 +195,9 @@ def run(args):
             assert not list((output / "repair_wire").rglob("*.json"))
             cold[name] = dict(intent_trace=trace["status"], reason=trace["failure_reason"], requests=len(rows),
                               intent_bodies=[r["request_sha256"] for r in intent], complete=True)
-        assert cold["cold_valid"]["intent_bodies"][0] == cold["cold_invalid"]["intent_bodies"][0]
+        # Receipts are named by random request IDs. The semantic retry has a different body.
+        original_body, = cold["cold_valid"]["intent_bodies"]
+        assert cold["cold_invalid"]["intent_bodies"].count(original_body) == 1
         report = dict(cold_hooks=cold, visual_request=reference_sha, selected=fixture_id, normal_http_200=len(receipts),
                       timeout_seconds={r["stage"] + "/" + r["role"]: r["http_read_timeout_sec"] for r in receipts},
                       upstream_status=terminal["http_status"], rejected=negative["rejected_count"],
