@@ -1,0 +1,307 @@
+"""Local warm-up only. Encode by default. No natural or engineering data admission."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from collections import Counter
+import hashlib
+import json
+import math
+from pathlib import Path
+import tempfile
+
+from .demonstration_sources import digest
+from .demonstration_solver import QUERY, MOVE
+from .demonstration_export import SCHEMA
+
+
+def weighted_turns(rows: list[dict]) -> list[tuple[dict, float]]:
+    """Uniform family, parent, distinct branch and approved turn; sum tokens per turn."""
+    groups = defaultdict(lambda: defaultdict(dict))
+    owners = {}
+    for row in rows:
+        family, parent = row["family"], row["parent_sha"]
+        if not row["calls"] or owners.setdefault(parent, family) != family:
+            raise ValueError("empty branch or disputed parent")
+        branches = groups[family][parent]
+        key = row["layout_sha"]
+        if digest(branches.setdefault(key, row["calls"])) != digest(row["calls"]):
+            raise ValueError("multiple labels on one layout")
+    if not groups:
+        raise ValueError("no approved demonstrations")
+    return [
+        (turn, 1 / (len(groups) * len(parents) * len(branches) * len(turns)))
+        for parents in groups.values()
+        for branches in parents.values()
+        for turns in branches.values()
+        for turn in turns
+    ]
+
+
+def check_turn(processor, turn: dict):
+    """Round trip the pinned student template, including tool arguments and one stop."""
+    from scripts.train_sceneexpert_repair_sft import encode_response
+
+    msg = turn["assistant"]
+    (call,) = msg["tool_calls"]
+    name = call["function"]["name"]
+    args = json.loads(call["function"]["arguments"])
+    if (
+        set(msg) != {"role", "content", "tool_calls"}
+        or msg["role"] != "assistant"
+        or msg["content"] != ""
+        or call["type"] != "function"
+        or name not in {QUERY, MOVE}
+        or turn["chat_template_kwargs"] != {"enable_thinking": False}
+    ):
+        raise ValueError("non-student target")
+    if name == QUERY and args != {}:
+        raise ValueError("query has arguments")
+    if name == MOVE and (
+        set(args) != {"object_id", "x", "y", "yaw"}
+        or not isinstance(args["object_id"], str)
+        or not args["object_id"].isidentifier()
+        or any(
+            type(args[k]) not in (float, int) or not math.isfinite(args[k])
+            for k in ("x", "y", "yaw")
+        )
+    ):
+        raise ValueError("invalid public action")
+    batch = encode_response(processor, turn)
+    labels = batch["labels"][0]
+    ids = labels[labels != -100].tolist()
+    text = processor.tokenizer.decode(ids, skip_special_tokens=False)
+    parts = ["<tool_call>", f"<function={name}>"]
+    for k, v in args.items():
+        parts.extend([f"<parameter={k}>", str(v), "</parameter>"])
+    parts.extend(["</function>", "</tool_call><|im_end|>"])
+    if text != "\n".join(parts):
+        raise ValueError("student decode changed public tool syntax or values")
+    return batch
+
+
+def check_encoding(path: Path, expected: str, turns: list[dict]) -> dict:
+    """Read only the processor; measure every student turn and its masked prefix."""
+    from scripts.train_sceneexpert_repair_sft import processor_digest
+    from scripts.train_sceneexpert_dpo import _load_processor
+
+    if not turns or processor_digest(path) != expected:
+        raise ValueError("empty export or processor mismatch")
+    processor = _load_processor(
+        {"model": {"multimodal": True, "trust_remote_code": False}}, str(path)
+    )
+    rows = []
+    for turn in turns:
+        batch = check_turn(processor, turn)
+        labels = batch["labels"][0]
+        mask = (labels != -100).nonzero().flatten()
+        rows.append(
+            dict(
+                prefix=int(mask[0]),
+                tokens=len(mask),
+                images="pixel_values" in batch,
+                length=len(labels),
+                turn_sha=digest(turn),
+                ids_sha=hashlib.sha256(
+                    batch["input_ids"].numpy().tobytes()
+                ).hexdigest(),
+            )
+        )
+    return dict(processor_sha=expected, turns=rows, trained=False)
+
+
+def backward_turn(model, batch, weight: float) -> float:
+    """Accumulate one whole assistant log loss without normalising by response length."""
+    import torch
+
+    count = (batch["labels"][:, 1:] != -100).sum()
+    if count.item() == 0 or not math.isfinite(weight) or weight <= 0:
+        raise ValueError("empty target or invalid weight")
+    loss = model(**batch).loss * count * weight
+    if not torch.isfinite(loss):
+        raise ValueError("nonfinite loss")
+    loss.backward()
+    return loss.item()
+
+
+def admission(payload: dict) -> list[dict]:
+    """Require the complete allocation denominator, including hard negative controls."""
+    from .demonstration_cli import BASE, PROCESSOR
+
+    if (
+        payload.get("schema") != SCHEMA
+        or payload["base_sha256"] != BASE
+        or payload["processor_sha256"] != PROCESSOR
+        or payload["behavior_condition"] != "base"
+        or payload["fast_write"] is not False
+    ):
+        raise ValueError("not a local Qwen3.8 export")
+    ledger = payload["ledger"]
+    groups = defaultdict(dict)
+    for item in ledger:
+        if (
+            item["origin"] != "authored_synthetic"
+            or item["namespace"] != "sceneexpert.authored.v1"
+            or item["split"] not in {"train", "dev"}
+            or item["outcome"] in {"inconsistent", "incomplete", "unsafe"}
+        ):
+            raise ValueError("quarantined batch")
+        if item["split"] == "train":
+            groups[item["parent_sha"]][item["intervention_id"]] = item
+    train = [r for r in ledger if r["split"] == "train"]
+    if (
+        len(groups) != 12
+        or len(train) != 48
+        or len({r["decision_id"] for r in ledger}) != len(ledger)
+        or len({r["layout_sha"] for r in ledger}) != len(ledger)
+        or sorted(Counter(r["family"] for r in train).values()) != [8] * 6
+        or {r["family"] for r in train}
+        & {r["family"] for r in ledger if r["split"] == "dev"}
+        or set(groups) & {r["parent_sha"] for r in ledger if r["split"] == "dev"}
+        or sum(r["observed"] for r in train) != 24
+    ):
+        raise ValueError("expected twelve complete training parents")
+    for group in groups.values():
+        if (
+            set(group) != {"first", "second", "compliant", "blocked"}
+            or len(
+                {(r["family"], r["observed"], r["relation"]) for r in group.values()}
+            )
+            != 1
+            or group["compliant"]["outcome"] != "keep"
+            or group["blocked"]["outcome"] not in {"no_candidate", "unobservable"}
+        ):
+            raise ValueError("control failure")
+    rows = payload["trajectories"]
+    approved = {r["decision_id"]: r for r in ledger if r["eligible"]}
+    if (
+        len(approved) != len(rows)
+        or len(rows) < 18
+        or len({r["parent_sha"] for r in rows}) < 10
+        or len({r["family"] for r in rows}) != 6
+        or len({r["relation"] for r in rows}) < 2
+        or len({r["layout_sha"] for r in rows}) != len(rows)
+    ):
+        raise ValueError("insufficient independently qualified edits")
+    for r in rows:
+        if (
+            r["split"] != "train"
+            or r["evidence_level"] != "local_verified"
+            or r["outcome"] != "verified_move"
+            or r["intervention_id"] not in {"first", "second"}
+            or digest(r["calls"]) != r["turns_sha"]
+            or any(digest(t["tools"]) != r["tool_schema_sha"] for t in r["calls"])
+            or {k: v for k, v in r.items() if k != "calls"}
+            != approved[r["decision_id"]]
+            or [digest([t["prompt"], t["tools"]]) for t in r["calls"]]
+            != r["visible_prefix_sha"]
+        ):
+            raise ValueError("unexpected branch or visible history")
+    return rows
+
+
+def fit(model, processor, rows: list[dict], lr: float, steps: int) -> list[float]:
+    """One full weighted gradient per update. A new run always starts at the base."""
+    import torch
+
+    params = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
+    if not params or any(
+        ".lora_" not in k or "visual" in k or "vision_tower" in k for k, _ in params
+    ):
+        raise ValueError("unexpected gradient scope")
+    optimizer = torch.optim.AdamW([p for _, p in params], lr=lr)
+    history = []
+    for _ in range(steps):
+        optimizer.zero_grad(set_to_none=True)
+        loss = 0.0
+        for turn, weight in weighted_turns(rows):
+            loss += backward_turn(
+                model, check_turn(processor, turn).to(model.device), weight
+            )
+        if any(
+            p.grad is None or not torch.isfinite(p.grad).all() for _, p in params
+        ) or not any(torch.count_nonzero(p.grad) for _, p in params):
+            raise ValueError("missing or invalid adapter gradients")
+        optimizer.step()
+        history.append(loss)
+    return history
+
+
+def main() -> None:
+    """Gate any parameter update on a separately approved run and reviewed base mapping."""
+    from scenesmith.scene_expert.prospective_sources import verified_bytes
+    from scripts.train_sceneexpert_repair_sft import (
+        verify_training_base,
+        load_adapter_model,
+    )
+    from scripts.train_sceneexpert_dpo import _load_processor
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("export", "model", "output", "grant", "mapping"):
+        parser.add_argument(
+            "--" + key, type=Path, required=key in {"export", "model", "output"}
+        )
+    parser.add_argument("--export-sha256", required=True)
+    parser.add_argument("--grant-sha256")
+    parser.add_argument("--train", action="store_true")
+    args = parser.parse_args()
+    payload = json.loads(verified_bytes(args.export, args.export_sha256))
+    rows = admission(payload)
+    report = check_encoding(
+        args.model, payload["processor_sha256"], [t for t, _ in weighted_turns(rows)]
+    )
+    if args.train:
+        if not args.grant or not args.grant_sha256 or not args.mapping:
+            parser.error("new approval and mapping required")
+        grant = json.loads(verified_bytes(args.grant, args.grant_sha256))
+        if (
+            grant["export_sha"] != args.export_sha256
+            or grant["stage"] not in {"fit8", "warmup"}
+            or grant["role"] != ["furniture", "designer", "request_design_change"]
+            or grant["deploy_verified"] is not True
+            or grant["approved"] is not True
+            or not math.isfinite(grant["lr"])
+            or grant["lr"] <= 0
+            or type(grant["steps"]) is not int
+            or not 1 <= grant["steps"] <= 32
+        ):
+            raise ValueError("invalid grant")
+        if grant["stage"] == "fit8":
+            rows = [r for r in rows if r["decision_id"] in grant["decisions"]]
+            if len(rows) != 8 or {len(r["calls"]) for r in rows} != {1, 2}:
+                raise ValueError("fit probe requires eight mixed examples")
+        elif grant["probe_passed"] is not True:
+            raise ValueError("missing fit evidence")
+        verify_training_base(
+            args.model,
+            json.loads(verified_bytes(args.mapping, grant["mapping_sha"])),
+            payload,
+        )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        stage = Path(tmp) / "completed"
+        stage.mkdir()
+        if args.train:
+            processor = _load_processor(
+                {"model": {"multimodal": True, "trust_remote_code": False}},
+                str(args.model),
+            )
+            model = load_adapter_model(args.model, grant["seed"])
+            report.update(
+                loss=fit(model, processor, rows, grant["lr"], grant["steps"]),
+                trained=True,
+                grant_sha=args.grant_sha256,
+                stage=grant["stage"],
+                export_sha=args.export_sha256,
+            )
+            model.save_pretrained(stage)
+            processor.save_pretrained(stage)
+        (stage / "receipt.json").write_text(json.dumps(report, indent=2))
+        stage.rename(args.output)
+
+
+if __name__ == "__main__":
+    main()

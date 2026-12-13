@@ -123,17 +123,17 @@ def verify_training_base(model: Path, manifest: dict, payload: dict) -> None:
                 raise ValueError(f"training shard fingerprint mismatch: {name}")
 
 
-def train(args, data, processor, destination: Path) -> None:
-    """One shuffled visit per accepted assignment per epoch, one trajectory per step."""
+def load_adapter_model(model_path: Path, seed: int):
+    """Create a fresh language-only adapter on the verified training base."""
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForImageTextToText
 
     if not torch.cuda.is_available():
         raise RuntimeError("training requires an allocated GPU")
-    torch.manual_seed(args.seed)
+    torch.manual_seed(seed)
     model = AutoModelForImageTextToText.from_pretrained(
-        args.model, local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}
+        model_path, local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}
     )
     model = get_peft_model(
         model,
@@ -159,6 +159,14 @@ def train(args, data, processor, destination: Path) -> None:
     )
     model.config.use_cache = False
     model.train()
+    return model
+
+
+def train(args, data, processor, destination: Path) -> None:
+    """One shuffled visit per accepted assignment per epoch, one trajectory per step."""
+    import torch
+
+    model = load_adapter_model(args.model, args.seed)
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad), lr=args.lr
     )
