@@ -93,6 +93,64 @@ def mock_read(state):
     )
 
 
+def test_blocked_strip_even_without_distance_filter():
+    for key in ("behind", "full"):
+        s = cases()[key][0]
+        c = s.contract
+        s.objects["unit_7"] = s.objects["unit_7"].model_copy(update={"x": -180})
+        gauge = c.transfer.model_copy(
+            update=dict(min_distance=0, max_distance=1000, width=1, clearance=0)
+        )
+        decision = solve(c.model_copy(update={"transfer": gauge}), mock_read(s))
+        assert (decision["kind"] == "keep") == (key == "behind")
+
+
+def test_legacy_off_rail_requires_a_verified_noop():
+    from scenesmith.scene_expert.slow_memory.demonstration_solver import QUERY
+
+    for key, expected in (
+        ("off_track_bad", "unsafe"),
+        ("off_track_fixed", "out_of_domain"),
+    ):
+        s = cases()[key][0]
+        s.contract = controls()[3].contract
+        read = mock_read(s)
+        ref = digest(s.model_dump())
+        branch = dict(
+            safe=key == "off_track_fixed",
+            goal=False,
+            physics={"stable": True},
+            poses={
+                k: [[1, 0, 0, o.x / 100], [0, 1, 0, o.y / 100]]
+                for k, o in s.objects.items()
+            },
+        )
+        row = dict(
+            decision_id=ref,
+            layout_sha=s.layout_sha,
+            tools=[],
+            tool_schema_sha=digest([]),
+            final_sha=digest(read),
+            action={"kind": "unobservable"},
+            keep=branch,
+            candidate=deepcopy(branch),
+            receipts=[
+                dict(
+                    turn=i,
+                    decision_id=ref,
+                    id=label,
+                    name=QUERY,
+                    arguments={},
+                    output=json.dumps(read),
+                )
+                for i, label in enumerate(("observe", "verify"))
+            ],
+        )
+        assert assess(s, row) == expected
+        row["receipts"][1]["name"] = MOVE
+        assert assess(s, row) == "inconsistent"
+
+
 def test_face_edges_and_reflection():
     for i in (0, 4):
         state = fixture(i)

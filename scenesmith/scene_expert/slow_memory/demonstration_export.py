@@ -43,6 +43,14 @@ def assess(state: State, row: dict, *, decoded: bool = False) -> str:
         else:
             return "inconsistent"
     move = action["kind"] == "move"
+    # v1 recorded a measured off-rail no-op as unobservable. Reclassify
+    # only this diagnostic after the same two reads, protection and pose checks.
+    legacy_off_rail = (
+        not decoded
+        and state.contract.transfer is None
+        and action == {"kind": "out_of_domain"}
+        and row["action"] == {"kind": "unobservable"}
+    )
     expected = [("observe", QUERY, {})]
     if move:
         expected.append(("place", MOVE, action["arguments"]))
@@ -51,7 +59,7 @@ def assess(state: State, row: dict, *, decoded: bool = False) -> str:
         row["decision_id"] != digest(state.model_dump())
         or row["layout_sha"] != state.layout_sha
         or row["tool_schema_sha"] != digest(row["tools"])
-        or row["action"] != action
+        or (row["action"] != action and not legacy_off_rail)
         or len(receipts) != len(expected)
         or digest(after) != row["final_sha"]
     ):
