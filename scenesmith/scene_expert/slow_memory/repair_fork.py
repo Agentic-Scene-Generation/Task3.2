@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
@@ -143,14 +145,18 @@ async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> di
         bank_write=False,
         independent_verdict=None,
     )
-    fixes = improve_furniture_relations(
-        teacher,
-        config=critic_cfg,
-        max_repairs=1,
-        allowed_relation_types={"generic_near_relation"},
-        candidate_projector=_project,
-        candidate_validator=lambda scene: _clear(scene, original),
-    )
+    # Restoration resolved the original asset references. Keep critic timing
+    # and any transient tool files outside the read-only observation directory.
+    with TemporaryDirectory(prefix="repair_teacher_") as scratch:
+        teacher.scene_dir = Path(scratch)
+        fixes = improve_furniture_relations(
+            teacher,
+            config=critic_cfg,
+            max_repairs=1,
+            allowed_relation_types={"generic_near_relation"},
+            candidate_projector=_project,
+            candidate_validator=lambda scene: _clear(scene, original),
+        )
     goals = _objects(teacher)
     changed = [k for k in original if original[k] != goals.get(k)]
     if len(fixes) != 1 or len(changed) != 1 or goals.keys() != original.keys():
@@ -161,12 +167,16 @@ async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> di
         return dict(result, status="not_planar_translation")
     # Native move preserves orientation for yaw=None. Never substitute a footprint centre.
     args = dict(object_id=oid, x=float(dst[0, 3]), y=float(dst[1, 3]), yaw=None)
-    tool = FurnitureTools(scene=trial, asset_manager=None, cfg=furniture_cfg).tools[
-        "move_furniture_tool"
-    ]
-    output = await tool.on_invoke_tool(
-        SimpleNamespace(context=None, tool_call_id="program_review"), json.dumps(args)
-    )
+    with TemporaryDirectory(prefix="repair_trial_") as scratch:
+        trial.scene_dir = Path(scratch)
+        tool = FurnitureTools(scene=trial, asset_manager=None, cfg=furniture_cfg).tools[
+            "move_furniture_tool"
+        ]
+        output = await tool.on_invoke_tool(
+            SimpleNamespace(context=None, tool_call_id="program_review"),
+            json.dumps(args),
+        )
+    trial.scene_dir = event["room"]
     receipt = json.loads(output)
     _require(
         original == _objects(keep)

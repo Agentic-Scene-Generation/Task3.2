@@ -379,7 +379,9 @@ def test_native_four_walls(tmp_path):
             except ValueError as error:
                 assert "conflicting or degraded" in str(error)
                 unknown += 1
+            originals = set(p.rglob("*"))
             result = asyncio.run(rf.propose(ev, cfg, critic))
+            assert set(p.rglob("*")) == originals
             assert result["status"] == "tool_reproduced", (
                 side,
                 yaw,
@@ -431,6 +433,50 @@ def test_native_four_walls(tmp_path):
                         ),
                         cid,
                     )
+                for phase in ("adopted", "returned"):
+                    ev["frames"][phase] = dict(moved, rollbacks=0)
+                    ev["hashes"][phase] = ev["hashes"]["runner"]
+                ev["edits"] = [
+                    dict(
+                        status="verified_edit",
+                        action=dict(
+                            name="move_furniture_tool",
+                            arguments=result["private_arguments"],
+                        ),
+                        witness=dict(
+                            object_id=pair[0],
+                            before=rf._objects(scene)[pair[0]],
+                            after=rf._objects(trial)[pair[0]],
+                        ),
+                    )
+                ]
+                labels = {}
+                for phase in cr.PHASES:
+                    start = phase in ("before", "keep")
+                    labels[phase] = dict(
+                        m,
+                        phase=phase,
+                        report=before if start else after,
+                        independent_label="fail" if start else "pass",
+                        protections={"access": "pass"},
+                        state_sha256=ev["hashes"]["before" if start else phase],
+                    )
+                reports = {}
+                credit = cr._measure(
+                    ev,
+                    dict(
+                        event_id=ev["event_id"],
+                        constraint_id=cid,
+                        pair=pair,
+                        keep_no_edit=True,
+                        matched_budget=True,
+                        keep_start=ev["hashes"]["before"],
+                        measurements=labels,
+                    ),
+                    cid,
+                    reports,
+                )
+                assert credit["status"] == "retained_tool_change" and len(reports) == 2
                 pos = trial.objects["stool_0"].transform.translation()
                 block = _object("obstacle", "table", tuple(pos), (0.35, 0.35, 0.45))
                 trial.objects[block.object_id] = block

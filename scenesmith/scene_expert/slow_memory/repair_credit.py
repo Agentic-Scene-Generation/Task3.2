@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from scenesmith.scene_expert.memory.native_placement import native_projection
+from scenesmith.scene_expert.memory.evidence import selected_pair
 from scenesmith.scene_expert.prospective_sources import verified_bytes
 
 from .repair_edits import _digest
@@ -23,13 +24,13 @@ def _matches_edit(frames: dict, edit: dict) -> bool:
     after = frames["runner"]["state"]["objects"]
     if frames["before"]["assets"] != frames["runner"]["assets"]:
         return False
-    if any(frames["before"]["state"].get(k) != frames["runner"]["state"].get(k)
-           for k in ("room_geometry", "text_description", "metadata")):
+    if any(
+        frames["before"]["state"].get(k) != frames["runner"]["state"].get(k)
+        for k in ("room_geometry", "text_description", "metadata")
+    ):
         return False
     if before.keys() != after.keys() or any(
-        before[k] != after[k]
-        for k in before
-        if k != oid
+        before[k] != after[k] for k in before if k != oid
     ):
         return False
     for objects, key in ((before, "before"), (after, "after")):
@@ -57,9 +58,18 @@ def _verdict(
     report: dict, cid: str, pair: tuple[str, str], kind: str
 ) -> tuple[int, str, str]:
     """Read the entire report, preserving any contrary native verdict."""
-    eligible, _, _, index = native_projection(report)
+    eligible, _, raw, index = native_projection(report)
     _require(cid in eligible, "no eligible unique constraint")
     constraint = eligible[cid]
+    # The projection intentionally omits a selected target whose verdict
+    # disagrees with the aggregate. Preserve that veto, even beside a valid row.
+    for check in raw:
+        if check["constraint_id"] != cid or selected_pair(check) is not None:
+            continue
+        observations = check["observations"]
+        if len(observations["related_objects"]) > 1:
+            raise ValueError("multiple native instance verdicts")
+        raise ValueError("conflicting or degraded native evidence")
     rows = [
         (p, r)
         for p, checks in index.items()
