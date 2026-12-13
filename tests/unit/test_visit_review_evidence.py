@@ -12,6 +12,7 @@ from tests.unit.test_success_trajectory import prepare_visits, save
 @pytest.mark.parametrize("condition", [
     "complete", "json_only", "missing_returned_side", "missing_final_blend",
     "changed_top", "unbound_review", "other_manifest", "other_stage_blend", "confirmed_failure",
+    "rerender_replaced_file", "legacy_state_only", "blend_absent_at_seal",
 ])
 def test_dual_state_views_control_export(tmp_path, monkeypatch, condition):
     state = "fail" if condition == "confirmed_failure" else "pass"
@@ -20,6 +21,28 @@ def test_dual_state_views_control_export(tmp_path, monkeypatch, condition):
     measurement = json.loads((tmp_path / attempt["measurement"]["path"]).read_bytes())
     returned = tmp_path / measurement["returned"]["artifact"]["path"]
     final = tmp_path / measurement["final"]["artifact"]["path"]
+    if condition in {"legacy_state_only", "blend_absent_at_seal"}:
+        receipt = tmp_path / "0/worker_states/returned.json"
+        seal = json.loads(receipt.read_bytes())
+        seal.pop("blend")
+        if condition == "legacy_state_only":
+            seal.pop("schema")
+        else:
+            seal.update(blend=None, blend_issue="missing at publication")
+        save(tmp_path, receipt.relative_to(tmp_path).as_posix(), seal)
+    if condition == "rerender_replaced_file":
+        import hashlib
+        blend = returned.with_name("scene.blend")
+        blend.write_bytes(b"later wall stage geometry")
+        manifest = returned.parent.parent / "critic_final_views/render_manifest.json"
+        contents = json.loads(manifest.read_bytes())
+        contents["input_sha256"] = hashlib.sha256(blend.read_bytes()).hexdigest()
+        ref = save(tmp_path, manifest.relative_to(tmp_path).as_posix(), contents)
+        item = measurement["returned"]["checks"]["guard"]
+        raw = json.loads((tmp_path / item["evidence"]["path"]).read_bytes())
+        raw["render_manifest_sha256"] = ref["sha256"]
+        item["evidence"] = save(tmp_path, "read-again.json", raw)
+        attempt["measurement"] = save(tmp_path, "measurement.json", measurement)
     if condition == "json_only":
         assert not list(tmp_path.rglob("*.png")) and not list(tmp_path.rglob("*.blend"))
     if condition in {"missing_returned_side", "confirmed_failure"}:
@@ -58,7 +81,10 @@ def test_dual_state_views_control_export(tmp_path, monkeypatch, condition):
 @pytest.mark.parametrize(("mode", "primary", "audited"), [
     ("query", "unknown", "no_edit"), ("query_move", "verified_edit", "verified_edit"),
     ("missing_return", "unknown", "unknown"), ("changed_snapshot", "unknown", "unknown"),
-    ("other_tool", "unknown", "unknown"),
+    ("other_tool", "unknown", "unknown"), ("move", "verified_edit", "verified_edit"),
+    ("old_query_missing", "unknown", "unknown"), ("old_query_collision", "unknown", "no_edit"),
+    ("old_move_collision", "verified_edit", "verified_edit"), ("old_move_missing", "unknown", "unknown"),
+    ("conflict", "unknown", None), ("duplicate", "unknown", None),
 ])
 def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited):
     from agents import Agent, function_tool
@@ -87,8 +113,11 @@ def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited)
             value = await tool.on_invoke_tool(SimpleNamespace(tool_call_id=cid), args)
             return action, value
 
+        if mode in {"move", "old_move_collision", "old_move_missing", "conflict", "duplicate"}:
+            action, out = await invoke(agent.tools[1], "move-1", dict(object_id="chair", x=1.0, y=0.0))
+            return [(action, None if mode == "old_move_missing" else out)]
         action, out = await invoke(agent.tools[0], "read-1", {})
-        pairs = [(action, None if mode == "missing_return" else out)]
+        pairs = [(action, None if mode in {"missing_return", "old_query_missing"} else out)]
         if mode == "query_move":
             pairs.append(await invoke(agent.tools[1], "move-1", dict(object_id="chair", x=1.0, y=0.0)))
         elif mode == "changed_snapshot":
@@ -98,13 +127,54 @@ def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited)
             pairs.append((dict(id="another", type="function", function=dict(name="other", arguments="{}")), out))
         return pairs
 
-    plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], edit_fixture=fixture)
+    wire_case = "history" if mode.startswith("old_") else mode
+    plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], edit_fixture=fixture, wire_case=wire_case)
+    ledger, = export(tmp_path, plan, review)["ledger"]
+    assert (ledger["reach"], ledger["delivery"], ledger["edit_outcome"]) == ("yes", "success", primary)
+    accepted = int(mode in {"query_move", "move", "old_move_collision"})
+    unknown = {"duplicate": 2, "old_move_missing": 1, "conflict": 1}.get(mode, 0)
+    assert ledger["tool_returns"] == dict(accepted=accepted, rejected=0, unknown=unknown)
     result = audit(tmp_path, plan, review)
+    assert result["assigned_train"] == 1
+    if audited is None:
+        assert ledger["integrity_errors"] and not ledger["sft_eligible"]
+        assert result["eligible_families"] == result["eligible_trajectories"] == 0
+        assert result["rows"] == []
+        return
+    assert not ledger["integrity_errors"] and ledger["sft_eligible"]
     row, = result["rows"]
     assert (row["primary"], row["audited"]) == (primary, audited)
     assert result["eligible_trajectories"] == result["assigned_train"] == result["eligible_families"] == 1
     assert result["primary_counts"][primary] == result["audited_counts"][audited] == 1
     assert result["verified_edit_families"] == int(primary == "verified_edit")
+
+
+def test_native_writer_reservation_and_exclusive_seal(tmp_path, monkeypatch):
+    from scenesmith.scene_expert.slow_memory.visit_receipts import reserve_native_checkpoint, seal_native_state
+
+    run = tmp_path / "run"
+    run.mkdir()
+    launch = dict(native_scene="s", job_uid="j", worker_uid="w", assignment_id="a", attempt_id="t", plan_sha256="p")
+    save(run, "policy_run_receipt.json", launch)
+    monkeypatch.setenv("SCENEEXPERT_NATURAL_VISIT_ROOT", str(run))
+    state = run / "s/room/scene_states/scene_after_furniture/scene_state.json"
+    reserve_native_checkpoint("returned", state)
+    with pytest.raises(FileExistsError):
+        reserve_native_checkpoint("returned", state)
+    state.write_bytes(b"rejected")
+    reserve_native_checkpoint("returned", state, rejected_attempt=1)
+    assert (state.parent.with_name("scene_after_furniture.rejected_1") / state.parent.name / state.name).read_bytes() == b"rejected"
+    state.write_bytes(b"{}")
+    seal_native_state("returned", state)
+    seal = run / "worker_states/returned.json"
+    original = seal.read_bytes()
+    assert json.loads(original)["blend"] is None and json.loads(original)["blend_issue"]
+    state.with_name("scene.blend").write_bytes(b"late")
+    with pytest.raises(FileExistsError):
+        seal_native_state("returned", state)
+    with pytest.raises(FileExistsError):
+        reserve_native_checkpoint("returned", state, rejected_attempt=2)
+    assert seal.read_bytes() == original and state.read_bytes() == b"{}"
 
 
 @pytest.mark.parametrize(("continuation", "expected"), [

@@ -18,8 +18,10 @@ def _bound(root: Path, item: dict) -> bytes:
     return verified_bytes(path, item["sha256"])
 
 
-def _render_digest(root: Path, stage: str, artifact: dict) -> str:
+def _render_digest(root: Path, stage: str, artifact: dict, sealed_blend: str | None) -> str:
     """Reopen both fixed views beside the specific Worker-sealed state."""
+    if not sealed_blend:
+        raise ValueError("missing blend digest at Worker checkpoint publication")
     state = (root / artifact["path"]).resolve()
     if not state.is_relative_to(root.resolve()) or not state.match(SUFFIX[stage].as_posix()):
         raise ValueError("unexpected native state path")
@@ -30,11 +32,13 @@ def _render_digest(root: Path, stage: str, artifact: dict) -> str:
         blend, output=state.parent.parent, project_root=root.resolve(),
         resolution=1536, samples=4, engine="eevee", side="production_default_corner",
     )
+    if views["house_sha256"] != sealed_blend:
+        raise ValueError("render input differs from the blend sealed by the Worker")
     return views["manifest_sha256"]
 
 
 def protected_delivery(
-    root: Path, contract: dict, measurement: dict | None, *, expected: dict
+    root: Path, contract: dict, measurement: dict | None, *, expected: dict, sealed_blends: dict | None = None
 ) -> tuple[str, list[str]]:
     """Apply a frozen per-task contract. Inputs are assessor-side, never model-visible.
 
@@ -80,7 +84,7 @@ def protected_delivery(
         render_sha = None
         if any(item and item.get("outcome") == "pass" for item in checks.values()):
             try:
-                render_sha = _render_digest(root, stage, expected[stage])
+                render_sha = _render_digest(root, stage, expected[stage], (sealed_blends or {}).get(stage))
             except (OSError, ValueError, KeyError, TypeError, struct.error) as exc:
                 missing.append(f"{stage}/views: {exc}")
         for key in required[stage]:

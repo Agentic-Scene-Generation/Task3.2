@@ -178,13 +178,21 @@ def test_native_tool_returns_and_unanswered_moves(tmp_path):
     from scenesmith.scene_expert.slow_memory.success_trajectory import movement_counts
 
     moves = [dict(id=s, model_selected_coordinates=True) for s in ("a", "b", "c")]
-    call = dict(decision_id="one", actions=moves, prompt=[])
+    assistant = dict(role="assistant", tool_calls=[
+        dict(id=a["id"], type="function", function=dict(name="move_furniture_tool", arguments="{}"))
+        for a in moves
+    ])
+    call = dict(decision_id="one", actions=moves, prompt=[], assistant=assistant)
     feedback = [
         dict(role="tool", tool_call_id=k, content=json.dumps(dict(success=v)))
         for k, v in [("a", True), ("b", False)]
     ]
     assert movement_counts(
         [call, dict(decision_id="one", actions=[], prompt=feedback)],
+        tmp_path, {}, "case",
+    ) == dict(accepted=0, rejected=0, unknown=3)
+    assert movement_counts(
+        [call, dict(decision_id="one", actions=[], prompt=[assistant, *feedback])],
         tmp_path,
         {},
         "case",

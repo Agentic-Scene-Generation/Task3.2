@@ -20,6 +20,71 @@ def _body(root: Path, receipt: dict, case: str, rid: str, kind: str) -> dict:
     return json.loads(verified_bytes(path, receipt["sha256"]))
 
 
+def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]]) -> dict:
+    """Read only this decision's terminal-sealed SDK tool outputs."""
+    terminal = run / "policy_exit.json"
+    results = {}
+    if not terminal.is_file() or not issued:
+        return results
+    decisions = {decision for decision, _ in issued}
+    for name, sha in json.loads(terminal.read_bytes())["application_artifact_sha256"][case].items():
+        path = (run / name).resolve()
+        if "/llm_payloads/" not in name or not any(d in path.name for d in decisions):
+            continue
+        if not path.is_relative_to(run.resolve()):
+            raise ValueError("SDK receipt outside visit")
+        payload = json.loads(verified_bytes(path, sha))
+        decision = payload.get("decision_id")
+        if decision not in decisions or decision not in path.name or not target(
+            payload.get("stage"), payload.get("agent_role"), payload.get("event")
+        ):
+            continue
+        for item in (payload.get("agent_trace") or {}).get("tool_results", []):
+            key = (decision, item.get("tool_call_id"))
+            if key in issued:
+                _record_return(results, key, item["output"])
+    return results
+
+
+def _record_return(results: dict, key: tuple[str, str], value) -> None:
+    if key in results and results[key] != value:
+        raise ValueError(f"conflicting current tool returns: {key}")
+    results[key] = value
+
+
+def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
+    """Bind each result to one issued action. Compare SDK and wire when both exist."""
+    issued = [(row["decision_id"], a["id"]) for row in calls for a in row["actions"]]
+    if len(issued) != len(set(issued)):
+        raise ValueError("duplicate issued tool ID within a decision")
+    results = _sdk_returns(run, case, set(issued))
+    for call in calls:
+        ids = {a["id"] for a in call["actions"]}
+        if not ids:
+            continue
+        decision, prefix = call["decision_id"], call["prompt"]
+        n = len(prefix)
+        for followup in calls:
+            messages = followup["prompt"]
+            if followup["decision_id"] != decision or len(messages) < n + 2 or messages[:n] != prefix:
+                continue
+            assistant = messages[n]
+            if (assistant.get("role") != "assistant"
+                    or assistant.get("tool_calls") != call["assistant"].get("tool_calls")
+                    or (assistant.get("content") or "") != (call["assistant"].get("content") or "")):
+                continue
+            seen = set()
+            for message in messages[n + 1:]:
+                if message.get("role") != "tool":
+                    break
+                cid = message.get("tool_call_id")
+                if cid not in ids or cid in seen:
+                    raise ValueError("ambiguous tool return after issuing turn")
+                seen.add(cid)
+                _record_return(results, (decision, cid), message["content"])
+    return results
+
+
 def read_call(root: Path, dispatch: dict, response: dict) -> dict:
     """Recover student-visible input and one complete assistant output; never label a scene."""
     case, rid = dispatch["case_id"], dispatch["request_id"]

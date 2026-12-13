@@ -9,7 +9,8 @@ from collections import Counter
 from pathlib import Path
 
 from scenesmith.scene_expert.slow_memory.repair_edits import trajectory_edits
-from scenesmith.scene_expert.slow_memory.success_trajectory import export, native_tool_results, original
+from scenesmith.scene_expert.slow_memory.repair_wire import native_tool_results as _paired_returns
+from scenesmith.scene_expert.slow_memory.success_trajectory import export, original
 
 
 def _room_observation(reply) -> dict | None:
@@ -36,39 +37,6 @@ def _room_observation(reply) -> dict | None:
                 return None
         objects[key] = row
     return objects
-
-
-def _paired_returns(calls: list[dict], run: Path, case: str) -> dict:
-    """Join a reply to the current SDK decision or to the wire turn that issued it."""
-    # A later request can carry tool messages from earlier decisions with reused IDs.
-    # Read sealed SDK results first, then use only observed continuations of this turn.
-    results = native_tool_results([dict(decision_id=c["decision_id"], prompt=[]) for c in calls], run, case)
-    for call in calls:
-        decision = call["decision_id"]
-        needed = {a["id"] for a in call["actions"] if (decision, a["id"]) not in results}
-        if not needed:
-            continue
-        prefix = call["prompt"]
-        for followup in calls:
-            messages = followup["prompt"]
-            n = len(prefix)
-            if followup["decision_id"] != decision or len(messages) < n + 2 or messages[:n] != prefix:
-                continue
-            assistant = messages[n]
-            if (assistant.get("role") != "assistant"
-                    or assistant.get("tool_calls") != call["assistant"].get("tool_calls")
-                    or (assistant.get("content") or "") != (call["assistant"].get("content") or "")):
-                continue
-            for message in messages[n + 1:]:
-                if message.get("role") != "tool":
-                    break
-                cid = message.get("tool_call_id")
-                if cid in needed:
-                    key, value = (decision, cid), message.get("content")
-                    if key in results and results[key] != value:
-                        raise ValueError("conflicting tool replies for one issued turn")
-                    results[key] = value
-    return results
 
 
 def audit_outcome(calls: list[dict], results: dict, run: Path, case: str, seals: dict, primary: str) -> str:

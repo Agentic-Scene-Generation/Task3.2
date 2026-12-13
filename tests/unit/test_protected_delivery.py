@@ -19,6 +19,7 @@ def test_complete_failed_rolled_back_or_partial(tmp_path):
         checks={"returned": ["collision"], "final": ["payload", "access"]},
     )
     measurement = {k: v for k, v in contract.items() if k != "checks"}
+    sealed = {}
     for stage, names in contract["checks"].items():
         data = stage.encode()
         path = tmp_path / SUFFIX[stage]
@@ -27,6 +28,7 @@ def test_complete_failed_rolled_back_or_partial(tmp_path):
         ref = {"path": SUFFIX[stage].as_posix(), "sha256": hashlib.sha256(data).hexdigest()}
         blend = path.with_name("scene.blend" if stage == "returned" else "house.blend")
         _, manifest, _, _ = _final_view_fixture(tmp_path, 1536, blend.relative_to(tmp_path).as_posix())
+        sealed[stage] = hashlib.sha256(blend.read_bytes()).hexdigest()
         render_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
 
         def evidence(outcome):
@@ -53,22 +55,22 @@ def test_complete_failed_rolled_back_or_partial(tmp_path):
             },
         )
     expected = {k: measurement[k]["artifact"] for k in contract["checks"]}
-    assert protected_delivery(tmp_path, contract, measurement, expected=expected) == (
+    assert protected_delivery(tmp_path, contract, measurement, expected=expected, sealed_blends=sealed) == (
         "success",
         [],
     )
     assert (
-        protected_delivery(tmp_path, contract, None, expected=expected)[0] == "unknown"
+        protected_delivery(tmp_path, contract, None, expected=expected, sealed_blends=sealed)[0] == "unknown"
     )
     del measurement["final"]["checks"]["access"]
-    assert protected_delivery(tmp_path, contract, measurement, expected=expected) == (
+    assert protected_delivery(tmp_path, contract, measurement, expected=expected, sealed_blends=sealed) == (
         "unknown",
         ["final/access"],
     )
     measurement["final"]["checks"]["payload"].update(
         outcome="fail", evidence=evidence("fail")
     )
-    assert protected_delivery(tmp_path, contract, measurement, expected=expected) == (
+    assert protected_delivery(tmp_path, contract, measurement, expected=expected, sealed_blends=sealed) == (
         "failure",
         ["final/payload", "final/access"],
     )
@@ -76,4 +78,4 @@ def test_complete_failed_rolled_back_or_partial(tmp_path):
         "artifact"
     ]["sha256"]
     with pytest.raises(ValueError, match="another state"):
-        protected_delivery(tmp_path, contract, measurement, expected=expected)
+        protected_delivery(tmp_path, contract, measurement, expected=expected, sealed_blends=sealed)

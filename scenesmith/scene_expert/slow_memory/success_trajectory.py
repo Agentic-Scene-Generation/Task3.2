@@ -13,7 +13,7 @@ from scenesmith.scene_expert.geometry_lineage import SHELL_VERSION, geometry_dig
 from scenesmith.scene_expert.prospective_sources import verified_bytes
 from scenesmith.scene_expert.slow_memory.protected_delivery import protected_delivery
 from scenesmith.scene_expert.slow_memory.repair_policy import model_for, target
-from scenesmith.scene_expert.slow_memory.repair_wire import read_call
+from scenesmith.scene_expert.slow_memory.repair_wire import native_tool_results, read_call
 
 
 def original(root: Path, reference: dict) -> dict:
@@ -190,39 +190,6 @@ def role_reach(run: Path, launch: dict, case: str) -> tuple[str, bool]:
     return ("yes" if positive else "no" if closed else "unknown"), closed
 
 
-def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
-    results = {}
-    terminal = run / "policy_exit.json"
-    if terminal.is_file():
-        seals = json.loads(terminal.read_bytes())["application_artifact_sha256"][case]
-        known = {r["decision_id"] for r in calls}
-        for name, sha in seals.items():
-            if "/llm_payloads/" not in name or not any(
-                d in Path(name).name for d in known
-            ):
-                continue
-            payload = original(run, dict(path=name, sha256=sha))
-            decision = payload.get("decision_id")
-            if decision not in known or not target(
-                payload.get("stage"), payload.get("agent_role"), payload.get("event")
-            ):
-                continue
-            for item in (payload.get("agent_trace") or {}).get("tool_results", []):
-                key = (decision, item.get("tool_call_id"))
-                if key in results and results[key] != item.get("output"):
-                    raise ValueError("conflicting SDK tool returns")
-                results[key] = item.get("output")
-    for r in calls:
-        for message in r["prompt"]:
-            if message.get("role") == "tool" and message.get("tool_call_id"):
-                key = (r["decision_id"], message["tool_call_id"])
-                content = message.get("content")
-                if key in results and results[key] != content:
-                    raise ValueError("conflicting native tool returns")
-                results[key] = content
-    return results
-
-
 def movement_counts(calls: list[dict], run: Path, launch: dict, case: str, *, results=None) -> dict:
     if results is None:
         results = native_tool_results(calls, run, case)
@@ -253,7 +220,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         cross_table,
         reach_interval,
     )
-    from scenesmith.scene_expert.slow_memory.visit_receipts import expected_states
+    from scenesmith.scene_expert.slow_memory.visit_receipts import checkpoint_evidence
 
     partition(plan["assignments"])
     conditions = {a.get("fast_condition") for a in plan["assignments"] if a["split"] == "train"}
@@ -316,6 +283,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                         stage_counts = inventory.get("stage_retrieval_counts")
                         inventory_complete = inventory.get("complete") is True
                         case = item["case_id"]
+                        # Keep observed coordinate attempts unknown if their receipts are ambiguous.
+                        moves = movement_counts(calls, run, launch, case, results={})
                         results = native_tool_results(calls, run, case)
                         moves = movement_counts(calls, run, launch, case, results=results)
                         if inventory_complete and closed:
@@ -331,12 +300,13 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     if decision.get("measurement")
                     else None
                 )
+                states, blends = checkpoint_evidence(root, run, launch)
                 state, reasons = protected_delivery(
-                    root, item, measured, expected=expected_states(root, run, launch)
+                    root, item, measured, expected=states, sealed_blends=blends
                 )
                 reason = ", ".join(reasons)
                 if item.get("geometry_source") == "fresh_text":
-                    final = expected_states(root, run, launch).get("final")
+                    final = states.get("final")
                     if final:
                         fingerprint = geometry_digest(original(root, final))
                         seal = json.loads((run / "worker_states/final.json").read_bytes())

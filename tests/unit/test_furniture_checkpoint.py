@@ -164,10 +164,6 @@ class TestFinalFurnitureRescore(unittest.TestCase):
                 ),
             ),
             patch(
-                f"{module}.critic_config_from_any",
-                return_value=SimpleNamespace(enabled=True),
-            ),
-            patch(
                 f"{module}.seating_orientation_targets",
                 return_value=None,
             ),
@@ -177,7 +173,7 @@ class TestFinalFurnitureRescore(unittest.TestCase):
                 _apply_and_rescore_final_furniture_state(
                     furniture_agent=agent,
                     scene=scene,
-                    cfg_dict={},
+                    cfg_dict={"scenebenchmark_critic": {"enabled": True}},
                     previous_scene_hash="0",
                 )
             )

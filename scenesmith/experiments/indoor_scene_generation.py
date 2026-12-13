@@ -2074,6 +2074,13 @@ def _generate_room(
                 furniture_agent.cleanup()
 
         # Always save state after furniture stage (unconditional for resumability).
+        from scenesmith.scene_expert.slow_memory.visit_receipts import reserve_native_checkpoint, seal_native_state
+
+        checkpoint = room_dir / "scene_states/scene_after_furniture/scene_state.json"
+        reserve_native_checkpoint(
+            "returned", checkpoint,
+            rejected_attempt=scene_expert_retry_attempt if rejected_furniture_retry else 0,
+        )
         logger.log_scene(scene=scene, name="scene_after_furniture")
         _export_scene_blend_file(
             scene=scene,
@@ -2089,9 +2096,7 @@ def _generate_room(
             room_dir=room_dir,
             allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
         )
-        from scenesmith.scene_expert.slow_memory.visit_receipts import seal_native_state
-
-        seal_native_state("returned", room_dir / "scene_states/scene_after_furniture/scene_state.json")
+        seal_native_state("returned", checkpoint)
     elif start_idx == 1:
         # Starting from wall_objects - load scene from saved furniture state.
         console_logger.info("Loading scene from saved furniture state for wall_objects")
@@ -3631,15 +3636,18 @@ class IndoorSceneGenerationExperiment(BaseExperiment):
                     }
                     snapshot_count = stage_to_count.get(stop_stage, len(snapshots))
 
+                    from scenesmith.scene_expert.slow_memory.visit_receipts import reserve_native_checkpoint, seal_native_state
+
+                    checkpoint = scene_dir / "combined_house/house_state.json"
                     for name, types in snapshots[:snapshot_count]:
+                        if name == "combined_house":
+                            reserve_native_checkpoint("final", checkpoint)
                         house_scene.assemble(
                             cfg=cfg_dict, output_name=name, include_object_types=types
                         )
 
                     if snapshot_count == len(snapshots):
-                        from scenesmith.scene_expert.slow_memory.visit_receipts import seal_native_state
-
-                        seal_native_state("final", scene_dir / "combined_house/house_state.json")
+                        seal_native_state("final", checkpoint)
 
                     if os.getenv("SCENEEXPERT_GROUP_DEPLOY") == "1" and snapshot_count == len(snapshots):
                         from scenesmith.scene_expert.group_scene import measure_final_group

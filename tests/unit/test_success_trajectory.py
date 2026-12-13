@@ -31,7 +31,7 @@ def save(root, name, value):
     return {"path": name, "sha256": hashlib.sha256(content).hexdigest()}
 
 
-def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixture=None, with_views=True):
+def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixture=None, with_views=True, wire_case=None):
     policy = dict(
         schema=SCHEMA,
         condition="base",
@@ -102,36 +102,41 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
                     save(scene, f"scene_expert/audit/llm_payloads/{decision}.json", dict(
                         decision_id=decision, stage="furniture", agent_role="designer", event="request_design_change",
                         agent_trace=dict(tool_results=results)))
-                request = httpx.Request(
-                    "POST",
-                    "https://fixture.invalid/v1/chat/completions",
-                    json={
-                        "model": "q",
-                        "messages": [{"role": "user", "content": "repair"}],
-                    },
-                )
-                await hooks["request"][0](request)
-                response = httpx.Response(
-                    200,
-                    request=request,
-                    json={
-                        "model": "q",
-                        "id": "response" + case,
-                        "choices": [
-                            {
-                                "message": message,
-                                "finish_reason": "tool_calls" if edit_fixture else "stop",
-                            }
-                        ],
-                    },
-                )
-                await hooks["response"][0](response)
+                prompt = [{"role": "user", "content": "repair"}]
+                turns = [(prompt, message)]
+                if wire_case == "history":
+                    issued = message["tool_calls"][0]
+                    prior = dict(role="tool", tool_call_id=issued["id"], content='{"success": true, "previous": true}')
+                    turns = [([dict(role="assistant", tool_calls=[issued]), prior, *prompt], message)]
+                if wire_case in {"conflict", "duplicate"}:
+                    issued = message["tool_calls"][0]
+                    reply = dict(role="tool", tool_call_id=issued["id"], content='{"success": false}')
+                    following = message if wire_case == "duplicate" else dict(role="assistant", content="Done")
+                    turns.append((prompt + [message, reply], following))
+                for index, (messages, answer) in enumerate(turns):
+                    request = httpx.Request("POST", "https://fixture.invalid/v1/chat/completions",
+                                            json={"model": "q", "messages": messages})
+                    await hooks["request"][0](request)
+                    response = httpx.Response(200, request=request, json={
+                        "model": "q", "id": f"response{case}_{index}",
+                        "choices": [dict(message=answer, finish_reason="tool_calls" if answer.get("tool_calls") else "stop")],
+                    })
+                    await hooks["response"][0](response)
 
         asyncio.run(capture())
         directory = run / "application_dispatch" / case
-        req = next(directory.glob("*.dispatch.json"))
-        rsp = next(directory.glob("*.response.json"))
-        dispatch = json.loads(req.read_bytes())
+        requests = []
+        for req in sorted(directory.glob("*.dispatch.json")):
+            dispatch = json.loads(req.read_bytes())
+            rsp = directory / (dispatch["request_id"] + ".response.json")
+            requests.append(dict(
+                request_id=dispatch["request_id"], request_sha256=dispatch["request_sha256"],
+                response_sha256=json.loads(rsp.read_bytes())["response_body"]["sha256"],
+                http_status=200, served_model="q", base_sha256=policy["base_sha256"],
+                adapter_sha256=None, adapter_scale=0,
+                dispatch_sha256=hashlib.sha256(req.read_bytes()).hexdigest(),
+                http_receipt_sha256=hashlib.sha256(rsp.read_bytes()).hexdigest(),
+            ))
         server = dict(
             assignment_id=case,
             complete=True,
@@ -146,22 +151,7 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
             retrieved_splits=[],
             fast_snapshot_before=policy["fast_sha256"],
             fast_snapshot_after=policy["fast_sha256"],
-            requests=[
-                dict(
-                    request_id=dispatch["request_id"],
-                    request_sha256=dispatch["request_sha256"],
-                    response_sha256=json.loads(rsp.read_bytes())["response_body"][
-                        "sha256"
-                    ],
-                    http_status=200,
-                    served_model="q",
-                    base_sha256=policy["base_sha256"],
-                    adapter_sha256=None,
-                    adapter_scale=0,
-                    dispatch_sha256=hashlib.sha256(req.read_bytes()).hexdigest(),
-                    http_receipt_sha256=hashlib.sha256(rsp.read_bytes()).hexdigest(),
-                )
-            ],
+            requests=requests,
         )
         measurement = {
             k: assignment[k]
@@ -179,12 +169,12 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
                 path.relative_to(tmp_path).as_posix(),
                 {"layout": final_layout} if stage == "final" and final_layout else {"native": stage, "room": case},
             )
-            seal_native_state(stage, path)
             view_binding = {}
             if with_views:
                 blend = path.with_name("house.blend" if stage == "final" else "scene.blend")
                 _, manifest, _, _ = _final_view_fixture(scene, 1536, blend.relative_to(scene).as_posix())
                 view_binding["render_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            seal_native_state(stage, path)
             measurement[stage] = dict(
                 artifact=artifact,
                 checks={
