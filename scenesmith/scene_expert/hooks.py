@@ -3706,6 +3706,10 @@ def build_hook_runner(
 
     task_spec = SceneTaskSpec.model_validate(compiled_payload["task_spec"])
     intent_contract = dict(compiled_payload.get("intent_contract") or {})
+    if os.getenv("SCENEEXPERT_NATURAL_VISIT_ROOT"):
+        from .slow_memory.repair_boundaries import seal_contract
+
+        seal_contract(prompt, intent_contract)
     compiler_metadata = dict(compiled_payload.get("compiler_metadata") or {})
     task_compiler_trace = dict(compiler_metadata.get("task_compiler_trace") or {})
     intent_trace = dict(compiler_metadata.get("intent_trace") or {})

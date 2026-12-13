@@ -223,6 +223,7 @@ def improve_furniture_relations(
     max_candidate_evaluations: int | None = None,
     allowed_relation_types: Collection[str] | None = None,
     candidate_validator: Callable[[RoomScene], bool] | None = None,
+    candidate_projector: Callable[[RoomScene, _RepairTarget], _RepairTarget | None] | None = None,
 ) -> list[FurnitureRelationFix]:
     """Apply selected critic targets when the whole-scene evaluation improves.
 
@@ -296,6 +297,10 @@ def improve_furniture_relations(
                 continue
             if candidate_evaluations >= candidate_budget:
                 break
+            if candidate_projector is not None:
+                target = candidate_projector(scene, target)
+                if target is None:
+                    continue
             obj = scene.objects.get(UniqueID(target.object_id))
             if obj is None or not _repair_target_type_allowed(
                 obj, target.relation_type

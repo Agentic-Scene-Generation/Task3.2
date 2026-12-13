@@ -90,7 +90,7 @@ class Scene:
         )
 
 
-def fixture(root: Path, monkeypatch, mode: str) -> tuple:
+def fixture(root: Path, monkeypatch, mode: str, semantic=None) -> tuple:
     plan = dict(
         assignment_id="test",
         attempt_id=mode,
@@ -113,7 +113,7 @@ def fixture(root: Path, monkeypatch, mode: str) -> tuple:
         job_uid="j",
         worker_uid="w",
         source="engineering_control",
-        target=dict(case_id="control"),
+        target=dict(case_id="control", prompt_sha256=SPEC.get("prompt_sha256")),
         dispatch_capture=dict(
             schema_version=routing.CAPTURE_SCHEMA,
             cases_by_scene={"scene_000": "control"},
@@ -129,6 +129,16 @@ def fixture(root: Path, monkeypatch, mode: str) -> tuple:
     room.mkdir(parents=True)
     app = root / "application_dispatch/control"
     s = Scene(room)
+    if semantic:
+        observation.seal_contract(*semantic)
+        state = s.to_state_dict
+
+        def with_contract():
+            frame = state()
+            frame["metadata"] = {"scenebenchmark_intent_contract": semantic[1]}
+            return frame
+
+        s.to_state_dict = with_contract
     agent = SimpleNamespace(scene=s)
 
     def revert():
@@ -194,6 +204,20 @@ def fixture(root: Path, monkeypatch, mode: str) -> tuple:
                 app,
                 decision,
             ).tools[0]
+            if semantic:
+
+                async def query(ctx, args):
+                    return "{}"
+
+                read = journal_edits(
+                    SimpleNamespace(
+                        tools=[Tool("query", query)], clone=SimpleNamespace
+                    ),
+                    s,
+                    app,
+                    decision,
+                ).tools[0]
+                await read.on_invoke_tool(SimpleNamespace(tool_call_id="q1"), "{}")
             reply = await tool.on_invoke_tool(
                 SimpleNamespace(tool_call_id="m1"), fn["arguments"]
             )
@@ -396,6 +420,8 @@ def test_disabled_and_ambiguous(tmp_path, monkeypatch):
     assert not delivery_audit(bank, [], block, msg)["delivered"]
     assert not delivery_audit(bank, [r], block, msg)["delivered"]
     accepted = [dict(**r, text="hint")]
+    assert not delivery_audit(bank, [r], block, msg, accepted)["delivered"]
+    msg[0]["content"] = "old"
     assert delivery_audit(bank, [r], block, msg, accepted)["delivered"] == [
         ("success", "x", TAG)
     ]

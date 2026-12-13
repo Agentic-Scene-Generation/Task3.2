@@ -79,6 +79,27 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
     lineage = cohort["lineage"]
     reserved = EXPOSED | {"407", "411", "477"}
     formal = plan["purpose"] == "natural_first_visit"
+    if "prior_assignment" in plan:
+        prior = plan["prior_assignment"]
+        previous = bound_json(root, prior["plan"], "previous allocation")
+        approval = bound_json(root, prior["approval"], "previous PI authorization")
+        if (not formal or "prior_assignment" in previous
+                or previous["purpose"] != plan["purpose"]
+                or approval.get("approved") is not True
+                or approval.get("scope") != "one_natural_train_first_visit"
+                or approval.get("plan_sha256") != prior["plan"]["sha256"]
+                or any(approval[k] != previous[k] for k in ("assignment_id", "attempt_id"))
+                or any(previous[k] == plan[k] for k in ("assignment_id", "attempt_id", "pair_id"))
+                or any(previous[k] != plan[k] for k in (
+                    "draw_seed", "family_review", "source_authorization", "source_roster",
+                    "budget", "behavior_policy", "hard_limit_sec", "memory_sha256", "fast_condition"))
+                or "semantics" not in plan.get("repair_observation", {})):
+            raise ValueError("unverified exclusion or changed sampling protocol")
+        old, _ = selected_target(root, previous)
+        if approval["case_id"] != old["case_id"]:
+            raise ValueError("previous authorization case mismatch")
+        # Reserved before outcome inspection, even if no application receipt exists.
+        reserved.add(old["case_id"])
     donors = []
     quarantine = set()
     if formal:
@@ -287,6 +308,14 @@ def dispatch(root, args, plan, sha):
             "scripts/train_sceneexpert_repair_sft.py", "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml",
         })
     if "repair_observation" in plan:
+        if "semantics" in plan["repair_observation"]:
+            required.update({
+                "scenesmith/scene_expert/hooks.py",
+                "scenesmith/scene_expert/slow_memory/repair_index.py",
+                "scenesmith/scene_expert/slow_memory/repair_event.py",
+                "scenesmith/scene_expert/slow_memory/repair_credit.py",
+                "scenesmith/scene_expert/slow_memory/repair_fork.py",
+            })
         required.update({
             "scenesmith/scene_expert/slow_memory/repair_boundaries.py",
             "scenesmith/scene_expert/slow_memory/repair_edits.py",
@@ -301,6 +330,12 @@ def dispatch(root, args, plan, sha):
     for ref in plan["source_files"]:
         _verified_file(root, ref)
     target, case = selected_target(root, plan)
+    if "semantics" in plan.get("repair_observation", {}):
+        from scenesmith.scene_expert.slow_memory.repair_index import validate_semantics
+
+        validate_semantics(plan["repair_observation"], case.prompt)
+        if file_hash(model_path(root, plan["processor_path"]) / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
+            raise ValueError("template differs from preregistration")
     if plan["purpose"] not in {"natural_first_visit", "engineering_control"}:
         raise ValueError("unknown visit purpose")
     if args.run and plan["purpose"] != "natural_first_visit":

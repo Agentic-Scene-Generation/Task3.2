@@ -64,6 +64,66 @@ def restore(event: dict, phase: str = "before") -> Any:
     return scene
 
 
+def _translation_only(src: Any, dst: Any) -> bool:
+    import numpy as np
+
+    return bool(
+        np.allclose(src[:3, :3], dst[:3, :3], rtol=0, atol=1e-12)
+        and src[2, 3] == dst[2, 3]
+    )
+
+
+def _project(scene: Any, target: Any) -> Any:
+    """Clip the existing centre to the room envelope, then test the true contour."""
+    from dataclasses import replace
+    import numpy as np
+    from shapely.geometry import Polygon, box
+
+    geom = scene.room_geometry
+    if geom is None or target.relation_type != "generic_near_relation":
+        return None
+    obj = scene.objects.get(target.object_id)
+    bounds = obj.compute_world_bounds() if obj else None
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    half = (np.asarray(hi[:2]) - lo[:2]) / 2
+    limits = np.array([geom.length, geom.width]) / 2 - half - geom.wall_thickness
+    if not np.isfinite(limits).all() or (limits < 0).any() or (half <= 0).any():
+        return None
+    centre = np.clip(target.target_center_xy, -limits, limits)
+    floor = Polygon(geom.room_local_footprint_vertices)
+    if not floor.is_valid or not floor.covers(box(*(centre - half), *(centre + half))):
+        return None
+    return replace(target, target_center_xy=tuple(map(float, centre)))
+
+
+def _clear(scene: Any, original: dict) -> bool:
+    """Conservative broad-phase rejection, never a claim of physical success."""
+    import numpy as np
+    from scenesmith.agent_utils.clearance_zones import compute_door_clearance_violations
+
+    if compute_door_clearance_violations(scene):
+        return False
+    changed = [oid for oid, row in _objects(scene).items() if original.get(oid) != row]
+    if len(changed) != 1:
+        return False
+    moved = scene.objects[changed[0]]
+    bounds = moved.compute_world_bounds()
+    if bounds is None:
+        return False
+    lo, hi = bounds
+    for obj in scene.objects.values():
+        if obj is moved or obj.object_type.value in ("wall", "floor", "ceiling"):
+            continue
+        other = obj.compute_world_bounds()
+        if other is None or not np.isfinite(other).all():
+            return False
+        if np.all(np.minimum(hi, other[1]) - np.maximum(lo, other[0]) > 1e-9):
+            return False
+    return True
+
+
 async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> dict:
     """An adjacency proposal must survive an actual native tool call from the same s0."""
     import numpy as np
@@ -88,6 +148,8 @@ async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> di
         config=critic_cfg,
         max_repairs=1,
         allowed_relation_types={"generic_near_relation"},
+        candidate_projector=_project,
+        candidate_validator=lambda scene: _clear(scene, original),
     )
     goals = _objects(teacher)
     changed = [k for k in original if original[k] != goals.get(k)]
@@ -95,11 +157,7 @@ async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> di
         return dict(result, status="no_isolated_proposal")
     oid = changed[0]
     src, dst = (np.asarray(x[oid]["pose"]) for x in (original, goals))
-    if (
-        not np.array_equal(src[:3, :3], dst[:3, :3])
-        or src[2, 3] != dst[2, 3]
-        or original[oid]["scale"] != goals[oid]["scale"]
-    ):
+    if not _translation_only(src, dst) or original[oid]["scale"] != goals[oid]["scale"]:
         return dict(result, status="not_planar_translation")
     # Native move preserves orientation for yaw=None. Never substitute a footprint centre.
     args = dict(object_id=oid, x=float(dst[0, 3]), y=float(dst[1, 3]), yaw=None)
@@ -119,6 +177,7 @@ async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> di
     actual = _objects(trial)
     match = (
         receipt.get("success") is True
+        and _clear(trial, original)
         and receipt.get("object_id") == oid
         and not receipt.get("error")
         and actual.keys() == goals.keys()

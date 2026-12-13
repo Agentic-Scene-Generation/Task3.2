@@ -33,6 +33,9 @@ def journal_edits(agent, scene, directory: Path, decision: str):
     """Observe native tool execution on a per-invocation agent with unchanged tool schemas."""
     active = set()
     overlapping = set()
+    from scenesmith.scene_expert.routing_dispatch import REPAIR_OBSERVER
+    observer = REPAIR_OBSERVER.get()
+    indexed = getattr(observer, "indexed", False)
 
     def wrap(tool):
         async def invoke(ctx, arguments):
@@ -41,7 +44,11 @@ def journal_edits(agent, scene, directory: Path, decision: str):
                 overlapping.update(active)
                 overlapping.add(call_id)
             active.add(call_id)
+            if indexed:
+                observer.tool(call_id, True)
             try:
+                if tool.name not in MUTATIONS:
+                    return await tool.on_invoke_tool(ctx, arguments)
                 before = _objects(scene)
                 output = await tool.on_invoke_tool(ctx, arguments)
                 after = _objects(scene)
@@ -56,11 +63,14 @@ def journal_edits(agent, scene, directory: Path, decision: str):
                 publish_once(directory / f"{decision}.{_digest(call_id)}.edit.json", row)
                 return output
             finally:
+                if indexed:
+                    observer.tool(call_id, False)
                 active.discard(call_id)
                 overlapping.discard(call_id)
         return replace(tool, on_invoke_tool=invoke)
 
-    return agent.clone(tools=[wrap(t) if t.name in MUTATIONS else t for t in agent.tools])
+    return agent.clone(tools=[wrap(t) if t.name in MUTATIONS or
+                              (indexed and hasattr(t, "on_invoke_tool")) else t for t in agent.tools])
 
 
 def action_outcome(action, result, row) -> str:

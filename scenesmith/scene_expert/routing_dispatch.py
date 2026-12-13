@@ -111,7 +111,7 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
     _write(root, row["case_id"], request_id, "dispatch", row)
     observer = REPAIR_OBSERVER.get()
     if observer is not None:
-        observer.request(row)
+        observer.request(row, request.content)
     # Correlation identifiers only. Never copy authorization headers or bodies.
     for key in (*context, "request_id"):
         request.headers[f"X-SceneExpert-{key.replace('_', '-')}"] = row[key]

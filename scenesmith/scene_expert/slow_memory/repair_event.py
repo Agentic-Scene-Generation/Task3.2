@@ -82,12 +82,31 @@ def history_counts(root: Path, manifest: Path, sha256: str) -> dict:
     return dict(counts)
 
 
+def text_parts(messages: list) -> list[str]:
+    """Include all delivered text parts, including multipart histories."""
+    parts = []
+    for msg in messages:
+        body = msg.get("content")
+        if isinstance(body, str):
+            parts.append(body)
+        elif isinstance(body, list):
+            parts.extend(
+                p["text"]
+                for p in body
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
+    return parts
+
+
 def delivery_audit(
     bank: dict,
     selections: list | None,
     delivery: dict | None,
     prompt: list,
     accepted: list | None = None,
+    *,
+    prior: list | None = None,
+    history_complete: bool = True,
 ) -> dict:
     """Count only the new instruction. History and a previous delivery do not qualify."""
     admitted = {
@@ -102,16 +121,9 @@ def delivery_audit(
     candidates = None if selections is None else {key(s) for s in selections}
     rows = (delivery or {}).get("decisions", [])
     text = (delivery or {}).get("text", "")
-    content = (
-        prompt[-1].get("content")
-        if prompt and prompt[-1].get("role") == "user"
-        else None
-    )
-    parts = (
-        [content]
-        if isinstance(content, str)
-        else [p.get("text", "") for p in content or [] if p.get("type") == "text"]
-    )
+    current = bool(prompt and prompt[-1].get("role") == "user")
+    parts = text_parts(prompt[-1:]) if current else []
+    history = text_parts(prompt[:-1] if current else prompt)
     copies = sum(p.count(text) for p in parts) if text else 0
     keys = [key(r) for r in rows]
     observed = [key(r) for r in rows if r["decision"] == "delivered"]
@@ -126,6 +138,32 @@ def delivery_audit(
         and all(fragment and text.count(fragment) == 1 for fragment in fragments)
         and len(set(fragments)) == len(fragments)
     )
+    delivered, repeated, unknown, exposures = [], [], [], []
+    for k in observed:
+        fragment = approved.get(k)
+        if not joined:
+            unknown.append(k)
+            continue
+        new = sum(p.count(fragment) for p in parts)
+        old = sum(p.count(fragment) for p in history)
+        complete = history_complete
+        for receipt in prior or []:
+            hits = [
+                i
+                for i in receipt
+                if key(i) == k and i["text_sha256"] == _digest(fragment)
+            ]
+            if len(hits) != 1:
+                complete = False
+            else:
+                old += hits[0]["copies"]
+        exposures.append(dict(key=k, prior_seen=old > 0, current_copies=new))
+        if new and (old or new > 1):
+            repeated.append(k)
+        elif not complete:
+            unknown.append(k)
+        elif new == 1 and copies == 1:
+            delivered.append(k)
     return dict(
         admitted=sorted(admitted),
         stage_candidates=sorted(candidates) if candidates is not None else None,
@@ -133,9 +171,48 @@ def delivery_audit(
         stage_accepted=sorted(approved),
         block_copies=copies,
         source_join=joined,
-        delivered=observed if observed and copies == 1 and joined else [],
+        block_delivered=copies > 0,
+        exposures=exposures,
+        repeated=repeated,
+        unknown=unknown,
+        first_unique=delivered,
+        delivered=delivered,
         effect=None,
     )
+
+
+def recover_turns(
+    first: dict, runner: dict, cuts: list, calls: list, edits: list
+) -> list:
+    """Link each full reply to the next pre-request frame or the Runner endpoint."""
+    from .repair_index import apply
+
+    frame = {k: first[k] for k in ("state", "assets")}
+    _require(len(cuts) == len(calls) + 1, "incomplete reply chain")
+    turns = []
+    for n, cut in enumerate(cuts):
+        after = apply(frame, cut["patch"])
+        _require(cut["ordinal"] == n and cut["overlap"] is False, "overlapping request")
+        actions = calls[n - 1]["actions"] if n else []
+        ids = [a["id"] for a in actions]
+        _require(
+            Counter(ids) == Counter(cut["completed"]), "outstanding or foreign tool"
+        )
+        writes = [e for e in edits if e["action"]["id"] in ids]
+        _require(
+            [e["action"] for e in writes]
+            == [a for a in actions if a["name"] in MUTATIONS],
+            "unwitnessed write",
+        )
+        if not writes:
+            _require(after == frame, "unobserved state change")
+        if n:
+            turns.append(
+                dict(call=calls[n - 1], before=frame, runner=after, edits=writes)
+            )
+        frame = after
+    _require(frame == {k: runner[k] for k in frame}, "runner drift")
+    return turns
 
 
 def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
@@ -298,12 +375,108 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         stages = [s for s in trace["stages"] if s["stage"] == "furniture"]
         if len(stages) == 1:
             selections = (stages[0].get("memory_pack") or {}).get("selections")
+    prior = []
+    complete = False
+    turns = []
+    pairs = {}
+    binding = {}
+    if "semantics" in spec:
+        from .repair_index import bind, candidates, first_pair
+
+        prefix = f"repair_boundaries/{case}/"
+        semantic = sealed(prefix + "semantics.json")
+        contract = semantic["contract"]
+        binding = bind(spec, contract)
+        _require(
+            identity(semantic) == identity(launch)
+            and binding == semantic["bindings"]
+            and spec["prompt_sha256"] == launch["target"]["prompt_sha256"]
+            and semantic["observed_ns"] < first["observed_ns"],
+            "foreign semantic contract",
+        )
+        cuts = [
+            sealed(prefix + decision_id + "." + rid + ".cut.json")
+            for rid in ids + ["end"]
+        ]
+        _require(
+            all(
+                identity(c) == identity(launch)
+                and all(c[k] == v for k, v in scope.items())
+                for c in cuts
+            ),
+            "foreign cut",
+        )
+        turns = recover_turns(first, frames["runner"], cuts, calls, edits)
+        for turn in turns:
+            for k in ("before", "runner"):
+                frame = turn[k]
+                _require(
+                    frame["assets"] == asset_hashes(room, frame["state"]),
+                    "reply asset drift",
+                )
+                _require(
+                    frame["state"]["metadata"].get("scenebenchmark_intent_contract")
+                    == contract,
+                    "compiled contract changed",
+                )
+        history = []
+        seen_initial = False
+        complete = True
+        for r in sealed(inventory)["requests"]:
+            rid = r["request_id"]
+            row = sealed(f"application_dispatch/{case}/{rid}.dispatch.json")
+            if (row["stage"], row["role"]) != ("furniture", "designer"):
+                continue
+            name = prefix + rid + ".exposure.json"
+            if name not in seals:
+                complete = False
+                continue
+            receipt = sealed(name)
+            _require(
+                identity(receipt) == identity(launch)
+                and all(
+                    receipt[k] == row[k]
+                    for k in ("request_id", "request_sha256", "decision_id")
+                ),
+                "foreign exposure",
+            )
+            if rid == ids[0]:
+                break
+            if row["event"] == "request_initial_design":
+                seen_initial = True
+            prior.append(receipt["items"])
+        for name in seals:
+            if name.startswith(prefix) and not name.endswith("semantics.json"):
+                item = sealed(name)
+                _require(
+                    identity(item) == identity(launch), "foreign visibility history"
+                )
+                history.append((item["observed_ns"], item["visible"]))
+        visible = [v for _, v in sorted(history, key=lambda x: x[0])]
+        visible.append(candidates(spec, returned))
+        for alias, cid in binding.items():
+            if cid:
+                pairs[cid] = None
+            if cid and seen_initial and complete:
+                try:
+                    pairs[cid] = first_pair(visible, alias)
+                except ValueError:
+                    pairs[cid] = None
+        spec = dict(
+            spec,
+            constraints={
+                cid: spec["constraints"][k] for k, cid in binding.items() if cid
+            },
+        )
+        complete = complete and seen_initial
     fast = delivery_audit(
         sealed("bank_admission.json"),
         selections,
         first["delivery"],
         calls[0]["prompt"],
         first.get("accepted"),
+        prior=prior,
+        history_complete=complete,
     )
     return dict(
         event_id=_digest([terminal_sha256, decision_id]),
@@ -317,6 +490,9 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         hashes={k: _digest(f["state"]) for k, f in frames.items()},
         calls=calls,
         edits=edits,
+        turns=turns,
+        pairs=pairs,
+        bindings=binding,
         fast=fast,
         results=results,
         training_authorized=False,

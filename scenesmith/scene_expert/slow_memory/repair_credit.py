@@ -21,9 +21,13 @@ def _matches_edit(frames: dict, edit: dict) -> bool:
     oid = row["object_id"]
     before = frames["before"]["state"]["objects"]
     after = frames["runner"]["state"]["objects"]
+    if frames["before"]["assets"] != frames["runner"]["assets"]:
+        return False
+    if any(frames["before"]["state"].get(k) != frames["runner"]["state"].get(k)
+           for k in ("room_geometry", "text_description", "metadata")):
+        return False
     if before.keys() != after.keys() or any(
-        before[k]["transform"] != after[k]["transform"]
-        or before[k]["scale_factor"] != after[k]["scale_factor"]
+        before[k] != after[k]
         for k in before
         if k != oid
     ):
@@ -54,17 +58,22 @@ def _verdict(
 ) -> tuple[int, str, str]:
     """Read the entire report, preserving any contrary native verdict."""
     eligible, _, _, index = native_projection(report)
+    _require(cid in eligible, "no eligible unique constraint")
     constraint = eligible[cid]
+    rows = [
+        (p, r)
+        for p, checks in index.items()
+        for r in checks
+        if r["constraint"]["constraint_id"] == cid
+    ]
+    _require(rows, "zero native pair matches")
+    _require(len(rows) == 1, "multiple native instance verdicts")
+    p, row = rows[0]
+    _require(p == pair, "different native instance pair")
     _require(
-        sum(
-            r["constraint"]["constraint_id"] == cid
-            for rows in index.values()
-            for r in rows
-        )
-        == 1,
-        "multiple instance verdicts require separate review",
+        row["status"] in ("verified_pass", "verified_fail"),
+        "conflicting or degraded native evidence",
     )
-    (row,) = [r for r in index.get(pair, []) if r["constraint"]["constraint_id"] == cid]
     _require(
         kind == "furniture" or constraint["relation"] in ("near", "next_to"),
         "unsupported opening relation",
@@ -76,7 +85,39 @@ def _verdict(
     )
 
 
-def _measure(event: dict, review: dict, cid: str) -> dict:
+MEASURER = "native.furniture.functional_dependency.v1"
+
+
+def native_report(event: dict, phase: str) -> dict:
+    """Run the complete native rule pipeline without its live timing-log writer."""
+    from .repair_fork import restore
+    from scenesmith.scenebenchmark_critic.api import (
+        room_scene_to_case_pack,
+        run_case_pack_checks,
+        build_evaluation_payload,
+    )
+    from scenesmith.scenebenchmark_critic.config import CriticConfig
+
+    scene = restore(event, phase)
+    config = CriticConfig(enabled=True, metrics=("functional_dependency",))
+    pack = room_scene_to_case_pack(
+        scene, stage="furniture", metrics=list(config.metrics)
+    )
+    results = run_case_pack_checks(pack, config=config, timing={})
+    return build_evaluation_payload(
+        case_pack=pack,
+        results=results,
+        stage="furniture",
+        scope=f"room:{scene.room_id}",
+        config=config,
+    )
+
+
+def _report_hash(report: dict) -> str:
+    return _digest([report[k] for k in ("case_pack", "results")])
+
+
+def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> dict:
     spec = event["spec"]
     kind = spec["constraints"][cid]
     _require(
@@ -94,7 +135,17 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
     identities = set()
     values = {}
     damage = []
-    for phase in PHASES:
+    natural = event["source"] == "natural"
+    if natural:
+        _require(
+            event.get("pairs", {}).get(cid) == (subject, anchor),
+            "missing or changed bound instance",
+        )
+    if cache is None:
+        cache = {}
+    references = {}
+    phases = PHASES + tuple(event.get("subsequent", []))
+    for phase in phases:
         key = "before" if phase == "keep" else phase
         frame = frames[key]
         state = frame["state"]
@@ -132,11 +183,35 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
             )
             ids.append((anchor, opening["geometry_sha256"], _digest(bound)))
         identities.add(tuple(ids))
-        value, signature, relation = _verdict(m["report"], cid, (subject, anchor), kind)
+        stamp = _digest(
+            [
+                MEASURER,
+                cid,
+                subject,
+                anchor,
+                frames["before"].get("room_id"),
+                frames["before"].get("room_type"),
+                state,
+                frame["assets"],
+            ]
+        )
+        if stamp not in cache:
+            cache[stamp] = native_report(event, key) if natural else m["report"]
+        report = cache[stamp]
+        actual = _report_hash(report)
+        supplied = _report_hash(m["report"])
+        _require(actual == supplied, f"{phase}: report conflict {actual} vs {supplied}")
+        value, signature, relation = _verdict(report, cid, (subject, anchor), kind)
+        references[phase] = dict(
+            input_sha256=stamp,
+            native_sha256=actual,
+            independent=m["independent_label"],
+            native=value,
+        )
         signatures.add(signature)
         _require(
             m["independent_label"] == ("pass" if value else "fail"),
-            "no independent agreement",
+            f"{phase}: independent {m['independent_label']} disagrees with native {value} ({actual})",
         )
         values[phase] = value
         for name in spec["protections"]:
@@ -155,7 +230,9 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
         and _matches_edit(frames, edits[0])
     )
     if (
-        frames["adopted"]["rollbacks"]
+        any(not values[k] for k in event.get("subsequent", []))
+        and model
+        or frames["adopted"]["rollbacks"]
         or (model or adopted)
         and not (adopted and returned)
     ):
@@ -173,6 +250,8 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
     return dict(
         status=status,
         values=values,
+        measurements=references,
+        measurer=MEASURER if natural else "fixture",
         tool_delta=model - start,
         controller_delta=adopted - model,
         total_delta=adopted - start,
@@ -180,6 +259,28 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
         protection_failures=damage,
         relation=relation,
         anchor_kind=kind,
+    )
+
+
+def reply_event(event: dict, ordinal: int) -> dict:
+    """Preserve original context, full parallel group and all subsequent endpoints."""
+    turn = event["turns"][ordinal]
+    frames = event["frames"].copy()
+    for key in ("before", "runner"):
+        frames[key] = dict(frames["before"], **turn[key])
+    later = []
+    for t in event["turns"][ordinal + 1 :]:
+        key = "after_" + t["call"]["request_id"]
+        later.append(key)
+        frames[key] = t["runner"]
+    return dict(
+        event,
+        frames=frames,
+        hashes={k: _digest(f["state"]) for k, f in frames.items()},
+        subsequent=later,
+        edits=turn["edits"],
+        calls=[turn["call"]],
+        event_id=_digest([event["event_id"], ordinal, turn["call"]["request_id"]]),
     )
 
 
@@ -200,6 +301,20 @@ def inspect(
             event_id=event["event_id"],
             hashes=event["hashes"],
             fast=event["fast"],
+            bindings=event.get("bindings"),
+            pairs=event.get("pairs"),
+            parent=event["target"],
+            terminal_sha256=terminal_sha256,
+            reply_index=[
+                dict(
+                    event_id=reply_event(event, i)["event_id"],
+                    request_id=t["call"]["request_id"],
+                    before=_digest(t["before"]["state"]),
+                    runner=_digest(t["runner"]["state"]),
+                    writes=len(t["edits"]),
+                )
+                for i, t in enumerate(event.get("turns", []))
+            ],
             requests=[
                 {k: c[k] for k in ("request_id", "request_sha256", "response_sha256")}
                 for c in event["calls"]
@@ -211,49 +326,70 @@ def inspect(
             summary["reason"] = "independent review absent"
             return summary
         verdict = json.loads(verified_bytes(review, review_sha256))
-        _require(
-            set(verdict) == set(event["spec"]["constraints"]),
-            "partial relation inventory",
-        )
-        measures = {k: _measure(event, v, k) for k, v in verdict.items()}
-        summary.update(status="reviewed", relations=measures)
-        # An internal review index only. Never pass these provenance IDs to the student.
-        if (
-            event["source"] == "natural"
-            and len(event["edits"]) == 1
-            and all(
-                not x["protection_failures"]
-                and min(x["tool_delta"], x["total_delta"], x["delivery_delta"]) >= 0
-                for x in measures.values()
+        summary["review_sha256"] = review_sha256
+        constraints = event["spec"]["constraints"]
+        if event["source"] == "natural":
+            _require(
+                constraints
+                and len(constraints) == len(event["bindings"])
+                and all(event["bindings"].values()),
+                "unbound semantic target",
             )
-        ):
-            action_id = event["edits"][0]["action"]["id"]
-            (turn,) = [
-                c
-                for c in event["calls"]
-                if any(a["id"] == action_id for a in c["actions"])
-            ]
-            summary["review_candidates"] = [
-                dict(
-                    evidence=[event["event_id"], cid, review_sha256],
-                    fast=dict(
-                        relation=m["relation"],
-                        anchor_kind=m["anchor_kind"],
-                        procedure=[
-                            "query_current_pair",
-                            "move_relative_to_current_anchor",
-                            "recheck_relation_and_access",
-                        ],
-                    ),
-                    slow={
-                        k: turn[k]
-                        for k in ("request_id", "request_sha256", "response_sha256")
-                    },
-                )
-                for cid, m in measures.items()
-                if m["status"] == "retained_tool_change"
-                and m["relation"] in {"near", "next_to"}
-            ]
+        cache = {}
+
+        def grade(sample: dict, rows: dict) -> dict:
+            _require(set(rows) == set(constraints), "partial relation inventory")
+            return {k: _measure(sample, v, k, cache) for k, v in rows.items()}
+
+        indexed = "invocation" in verdict and "replies" in verdict
+        summary["relations"] = grade(
+            event, verdict["invocation"] if indexed else verdict
+        )
+        summary["replies"] = []
+        summary["review_candidates"] = []
+        if indexed:
+            ids = [t["call"]["request_id"] for t in event["turns"]]
+            _require(
+                ids and set(ids) == set(verdict["replies"]), "partial reply inventory"
+            )
+            for i, rid in enumerate(ids):
+                sample = reply_event(event, i)
+                rows = verdict["replies"][rid]
+                if rows is None:
+                    summary["replies"].append(dict(request_id=rid, status="unreviewed"))
+                    continue
+                measures = grade(sample, rows)
+                summary["replies"].append(dict(request_id=rid, relations=measures))
+                if (
+                    event["source"] == "natural"
+                    and len(sample["edits"]) == 1
+                    and all(
+                        not m["protection_failures"]
+                        and min(m["tool_delta"], m["total_delta"], m["delivery_delta"])
+                        >= 0
+                        for m in measures.values()
+                    )
+                ):
+                    for cid, m in measures.items():
+                        if m["status"] != "retained_tool_change":
+                            continue
+                        summary["review_candidates"].append(
+                            dict(
+                                event_id=sample["event_id"],
+                                parent_event_id=event["event_id"],
+                                terminal_sha256=terminal_sha256,
+                                decision_id=decision_id,
+                                constraint_id=cid,
+                                review_sha256=review_sha256,
+                                execution_sha256=_digest(sample["edits"]),
+                                reports=m["measurements"],
+                                wire=summary["requests"][i],
+                                bank_status="requires_writer_and_certification",
+                                fast_text=None,
+                                training_authorized=False,
+                            )
+                        )
+        summary["status"] = "reviewed"
     except (
         OSError,
         KeyError,
@@ -261,7 +397,12 @@ def inspect(
         TypeError,
         IndexError,
         AttributeError,
+        RuntimeError,
+        ImportError,
     ) as exc:
         summary["status"] = "missing_evidence"
-        summary["reason"] = type(exc).__name__
+        summary.pop("review_candidates", None)
+        summary["reason"] = (
+            str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        )
     return summary
