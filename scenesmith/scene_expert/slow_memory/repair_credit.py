@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import numpy as np
 
 from scenesmith.scene_expert.memory.native_placement import native_projection
 from scenesmith.scene_expert.prospective_sources import verified_bytes
@@ -14,12 +15,55 @@ from .repair_event import read_event, _require
 PHASES = ("before", "runner", "adopted", "returned", "keep")
 
 
+def _matches_edit(frames: dict, edit: dict) -> bool:
+    """Tie the journal's actual tool transform to the two independent boundaries."""
+    row = edit["witness"]
+    oid = row["object_id"]
+    before = frames["before"]["state"]["objects"]
+    after = frames["runner"]["state"]["objects"]
+    if before.keys() != after.keys() or any(
+        before[k]["transform"] != after[k]["transform"]
+        or before[k]["scale_factor"] != after[k]["scale_factor"]
+        for k in before
+        if k != oid
+    ):
+        return False
+    for objects, key in ((before, "before"), (after, "after")):
+        obj = objects[oid]
+        transform = obj["transform"]
+        expected = np.eye(4)
+        expected[:3, 3] = transform["translation"]
+        w, x, y, z = transform["rotation_wxyz"]
+        if not np.isclose(w * w + x * x + y * y + z * z, 1, rtol=0, atol=1e-10):
+            return False
+        # Unit quaternion action R = I + 2 w [v]x + 2 [v]x^2, Drake stores w first.
+        skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+        expected[:3, :3] += 2 * (w * skew + skew @ skew)
+        actual = np.asarray(row[key]["pose"])
+        if (
+            actual.shape != (4, 4)
+            or not np.allclose(actual, expected, rtol=0, atol=1e-10)
+            or obj["scale_factor"] != row[key]["scale"]
+        ):
+            return False
+    return True
+
+
 def _verdict(
     report: dict, cid: str, pair: tuple[str, str], kind: str
 ) -> tuple[int, str, str]:
     """Read the entire report, preserving any contrary native verdict."""
     eligible, _, _, index = native_projection(report)
     constraint = eligible[cid]
+    _require(
+        sum(
+            r["constraint"]["constraint_id"] == cid
+            for rows in index.values()
+            for r in rows
+        )
+        == 1,
+        "multiple instance verdicts require separate review",
+    )
     (row,) = [r for r in index.get(pair, []) if r["constraint"]["constraint_id"] == cid]
     _require(
         kind == "furniture" or constraint["relation"] in ("near", "next_to"),
@@ -73,14 +117,20 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
         if kind == "opening":
             # Structural openings are not ordinary movable objects.
             opening = m["opening"]
+            (bound,) = [
+                o
+                for o in state["room_geometry"]["openings"]
+                if o["opening_id"] == anchor
+            ]
             _require(
                 opening["id"] == anchor
                 and opening["bound"] is True
+                and opening["opening_sha256"] == _digest(bound)
                 and opening["geometry_sha256"]
                 == frame["assets"][state["room_geometry"]["sdf_path"]],
                 "unverified opening",
             )
-            ids.append((anchor, opening["geometry_sha256"]))
+            ids.append((anchor, opening["geometry_sha256"], _digest(bound)))
         identities.add(tuple(ids))
         value, signature, relation = _verdict(m["report"], cid, (subject, anchor), kind)
         signatures.add(signature)
@@ -102,6 +152,7 @@ def _measure(event: dict, review: dict, cid: str) -> dict:
         and edits[0]["status"] == "verified_edit"
         and edits[0]["action"]["name"] == "move_furniture_tool"
         and edits[0]["action"]["arguments"]["object_id"] in (subject, anchor)
+        and _matches_edit(frames, edits[0])
     )
     if (
         frames["adopted"]["rollbacks"]
@@ -166,6 +217,43 @@ def inspect(
         )
         measures = {k: _measure(event, v, k) for k, v in verdict.items()}
         summary.update(status="reviewed", relations=measures)
+        # An internal review index only. Never pass these provenance IDs to the student.
+        if (
+            event["source"] == "natural"
+            and len(event["edits"]) == 1
+            and all(
+                not x["protection_failures"]
+                and min(x["tool_delta"], x["total_delta"], x["delivery_delta"]) >= 0
+                for x in measures.values()
+            )
+        ):
+            action_id = event["edits"][0]["action"]["id"]
+            (turn,) = [
+                c
+                for c in event["calls"]
+                if any(a["id"] == action_id for a in c["actions"])
+            ]
+            summary["review_candidates"] = [
+                dict(
+                    evidence=[event["event_id"], cid, review_sha256],
+                    fast=dict(
+                        relation=m["relation"],
+                        anchor_kind=m["anchor_kind"],
+                        procedure=[
+                            "query_current_pair",
+                            "move_relative_to_current_anchor",
+                            "recheck_relation_and_access",
+                        ],
+                    ),
+                    slow={
+                        k: turn[k]
+                        for k in ("request_id", "request_sha256", "response_sha256")
+                    },
+                )
+                for cid, m in measures.items()
+                if m["status"] == "retained_tool_change"
+                and m["relation"] in {"near", "next_to"}
+            ]
     except (
         OSError,
         KeyError,
@@ -174,5 +262,6 @@ def inspect(
         IndexError,
         AttributeError,
     ) as exc:
+        summary["status"] = "missing_evidence"
         summary["reason"] = type(exc).__name__
     return summary

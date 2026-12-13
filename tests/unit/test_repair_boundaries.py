@@ -59,7 +59,9 @@ class Scene:
         for name in ("cart", "desk"):
             (root / name).write_bytes(name.encode())
         self.x = 0.0
-        matrix = SimpleNamespace(tolist=lambda: [[self.x]])
+        matrix = SimpleNamespace(
+            tolist=lambda: [[1, 0, 0, self.x], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+        )
         self.objects = {
             "cart": SimpleNamespace(
                 object_id="cart",
@@ -76,6 +78,11 @@ class Scene:
                     object_id=k,
                     object_type="furniture",
                     geometry_path=k,
+                    scale_factor=1,
+                    transform=dict(
+                        translation=[self.x if k == "cart" else 4, 0, 0],
+                        rotation_wxyz=[1, 0, 0, 0],
+                    ),
                     x=self.x if k == "cart" else 4,
                 )
                 for k in ("cart", "desk")
@@ -382,18 +389,40 @@ def test_disabled_and_ambiguous(tmp_path, monkeypatch):
     bank = dict(records=dict(success=dict(x=dict(content_hash=TAG))))
     block = dict(text="hint", decisions=[dict(**r, decision="delivered")])
     msg = [dict(role="user", content="old hint"), dict(role="user", content="new")]
-    assert not delivery_audit(bank, [r], block, msg)["delivered"]
+    assert not delivery_audit(bank, [r], block, msg, [dict(**r, text="hint")])[
+        "delivered"
+    ]
     msg[-1]["content"] = "new hint"
     assert not delivery_audit(bank, [], block, msg)["delivered"]
-    assert delivery_audit(bank, [r], block, msg)["delivered"] == [("success", "x", TAG)]
-    msg[-1]["content"] = "hint hint"
     assert not delivery_audit(bank, [r], block, msg)["delivered"]
+    accepted = [dict(**r, text="hint")]
+    assert delivery_audit(bank, [r], block, msg, accepted)["delivered"] == [
+        ("success", "x", TAG)
+    ]
+    assert not delivery_audit(bank, [r], block, msg, [dict(**r, text="unrelated")])[
+        "delivered"
+    ]
+    msg[-1]["content"] = "hint hint"
+    assert not delivery_audit(bank, [r], block, msg, accepted)["delivered"]
+
+
+def test_witness_and_conflicting_measurement(tmp_path, monkeypatch):
+    from scenesmith.scene_expert.slow_memory.repair_credit import _measure
+
+    event = read_event(*fixture(tmp_path, monkeypatch, "model"))
+    review = review_for(event, "model")["c"]
+    event["edits"][0]["witness"]["after"]["pose"][0][3] += 0.1
+    assert _measure(event, review, "c")["status"] == "unresolved_group"
+    results = review["measurements"]["runner"]["report"]["results"]
+    results.append(dict(results[0], check_id="opposite", label="fail"))
+    with pytest.raises((KeyError, ValueError)):
+        _measure(event, review, "c")
 
 
 def test_native_fork(tmp_path):
     pytest.importorskip("pydrake")
     from hydra import initialize_config_dir, compose
-    from test_furniture_relation_repair import (
+    from tests.unit.test_furniture_relation_repair import (
         _scene,
         _object,
         _attach_intent_contract,

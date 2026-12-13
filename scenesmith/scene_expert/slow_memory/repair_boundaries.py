@@ -111,6 +111,21 @@ class _Observation:
                     (scope["role"], scope["event"]), {}
                 )
                 record["delivery"] = ctx.get("memory_delivery")
+                raw = getattr(scene, "scene_expert_accepted_memory_bundle", None)
+                if raw:
+                    from scenesmith.scene_expert.schemas import MemoryInjectionBundle
+
+                    bundle = MemoryInjectionBundle.model_validate(raw)
+                    record["accepted"] = [
+                        dict(
+                            memory_type=item.source.memory_type,
+                            memory_id=item.source.memory_id,
+                            content_hash=item.source.content_hash,
+                            text=item.text,
+                        )
+                        for item in bundle.accepted_items
+                        if bundle.stage == scope["stage"]
+                    ]
             data = json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
             path = (
                 self.run

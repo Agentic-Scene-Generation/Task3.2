@@ -83,7 +83,11 @@ def history_counts(root: Path, manifest: Path, sha256: str) -> dict:
 
 
 def delivery_audit(
-    bank: dict, selections: list | None, delivery: dict | None, prompt: list
+    bank: dict,
+    selections: list | None,
+    delivery: dict | None,
+    prompt: list,
+    accepted: list | None = None,
 ) -> dict:
     """Count only the new instruction. History and a previous delivery do not qualify."""
     admitted = {
@@ -111,16 +115,22 @@ def delivery_audit(
     copies = sum(p.count(text) for p in parts) if text else 0
     keys = [key(r) for r in rows]
     observed = [key(r) for r in rows if r["decision"] == "delivered"]
+    approved = {key(r): r["text"] for r in accepted or []}
+    fragments = [approved.get(k) for k in observed]
     joined = (
         candidates is not None
-        and set(keys) <= candidates
-        and set(keys) <= admitted
+        and set(keys) == set(approved)
+        and len(approved) == len(accepted or [])
+        and set(keys) <= candidates <= admitted
         and len(set(keys)) == len(keys)
+        and all(fragment and text.count(fragment) == 1 for fragment in fragments)
+        and len(set(fragments)) == len(fragments)
     )
     return dict(
         admitted=sorted(admitted),
         stage_candidates=sorted(candidates) if candidates is not None else None,
         decisions=rows,
+        stage_accepted=sorted(approved),
         block_copies=copies,
         source_join=joined,
         delivered=observed if observed and copies == 1 and joined else [],
@@ -289,12 +299,18 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         if len(stages) == 1:
             selections = (stages[0].get("memory_pack") or {}).get("selections")
     fast = delivery_audit(
-        sealed("bank_admission.json"), selections, first["delivery"], calls[0]["prompt"]
+        sealed("bank_admission.json"),
+        selections,
+        first["delivery"],
+        calls[0]["prompt"],
+        first.get("accepted"),
     )
     return dict(
         event_id=_digest([terminal_sha256, decision_id]),
         decision_id=decision_id,
         spec=spec,
+        target=launch["target"],
+        source=launch["source"],
         policy=launch["repair_policy"],
         room=room,
         frames=frames,
