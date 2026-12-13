@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import tempfile
 
-from .demonstration_sources import digest, comparison_panel
+from .demonstration_sources import digest, comparison_panel, validate_controls
 from .demonstration_solver import QUERY, MOVE
 from .demonstration_export import SCHEMA
 from .demonstration_replay import message
@@ -101,6 +101,17 @@ def check_encoding(path: Path, expected: str, turns: list[dict]) -> dict:
                 prefix=int(mask[0]),
                 tokens=len(mask),
                 images="pixel_values" in batch,
+                image_tensors={
+                    k: dict(
+                        shape=list(v.shape),
+                        dtype=str(v.dtype),
+                        sha256=hashlib.sha256(
+                            v.contiguous().numpy().tobytes()
+                        ).hexdigest(),
+                    )
+                    for k, v in batch.items()
+                    if k in {"pixel_values", "image_grid_thw"}
+                },
                 length=len(labels),
                 turn_sha=digest(turn),
                 ids_sha=hashlib.sha256(
@@ -108,7 +119,14 @@ def check_encoding(path: Path, expected: str, turns: list[dict]) -> dict:
                 ).hexdigest(),
             )
         )
-    return dict(processor_sha=expected, turns=rows, trained=False)
+    return dict(
+        processor_sha=expected,
+        template_sha256=hashlib.sha256(
+            (path / "chat_template.jinja").read_bytes()
+        ).hexdigest(),
+        turns=rows,
+        trained=False,
+    )
 
 
 def backward_turn(model, batch, weight: float) -> float:
@@ -157,6 +175,7 @@ def admission(payload: dict) -> list[dict]:
 
     if (
         payload.get("schema") != SCHEMA
+        or "quarantine" in payload
         or payload["base_sha256"] != BASE
         or payload["processor_sha256"] != PROCESSOR
         or payload["behavior_condition"] != "base"
@@ -166,7 +185,7 @@ def admission(payload: dict) -> list[dict]:
     ledger = payload["ledger"]
     if len(ledger) != 64 or comparison_panel(ledger) != payload.get("panel"):
         raise ValueError("missing or changed preregistered panel")
-    groups = defaultdict(dict)
+    validate_controls(ledger)
     for item in ledger:
         if (
             item["origin"] != "authored_synthetic"
@@ -175,23 +194,10 @@ def admission(payload: dict) -> list[dict]:
             or item["outcome"] in {"inconsistent", "incomplete", "unsafe"}
         ):
             raise ValueError("quarantined batch")
-        if item["split"] == "train":
-            groups[item["parent_sha"]][item["intervention_id"]] = item
     if len({r["layout_sha"] for r in ledger}) != len(ledger) or any(
         r["eligible"] for r in ledger if r["split"] == "dev"
     ):
         raise ValueError("duplicate layout or development leakage")
-    for group in groups.values():
-        if (
-            set(group) != {"first", "second", "compliant", "blocked"}
-            or len(
-                {(r["family"], r["observed"], r["relation"]) for r in group.values()}
-            )
-            != 1
-            or group["compliant"]["outcome"] != "keep"
-            or group["blocked"]["outcome"] not in {"no_candidate", "unobservable"}
-        ):
-            raise ValueError("control failure")
     rows = payload["trajectories"]
     approved = {r["decision_id"]: r for r in ledger if r["eligible"]}
     if (
@@ -208,6 +214,7 @@ def admission(payload: dict) -> list[dict]:
             r["split"] != "train"
             or r["evidence_level"] != "local_verified"
             or r["outcome"] != "verified_move"
+            or r.get("shortcut", {}).get("distinguishes") is not True
             or r["intervention_id"] not in {"first", "second"}
             or digest(r["calls"]) != r["turns_sha"]
             or any(digest(t["tools"]) != r["tool_schema_sha"] for t in r["calls"])
@@ -248,6 +255,26 @@ def fit(model, processor, rows: list[dict], lr: float, steps: int) -> list[float
     return history
 
 
+def evaluate(model, processor, rows: list[dict]) -> list[dict]:
+    """Evaluate the signed sample before the first and after the last update."""
+    import torch
+
+    scores = []
+    model.eval()
+    try:
+        with torch.no_grad():
+            for turn, _ in weighted_turns(rows):
+                batch = check_turn(processor, turn).to(model.device)
+                count = (batch["labels"][:, 1:] != -100).sum().item()
+                value = model(**batch).loss.item() * count
+                if not count or not math.isfinite(value):
+                    raise ValueError("invalid eval NLL")
+                scores.append(dict(turn_sha=digest(turn), sum_nll=value))
+    finally:
+        model.train()
+    return scores
+
+
 def main() -> None:
     """Gate any parameter update on a separately approved run and reviewed base mapping."""
     from scenesmith.scene_expert.prospective_sources import verified_bytes
@@ -264,16 +291,28 @@ def main() -> None:
         )
     parser.add_argument("--export-sha256", required=True)
     parser.add_argument("--grant-sha256")
+    parser.add_argument("--deployment", type=Path)
+    parser.add_argument("--probe", type=Path)
     parser.add_argument("--train", action="store_true")
     args = parser.parse_args()
     payload = json.loads(verified_bytes(args.export, args.export_sha256))
     rows = admission(payload)
-    report = check_encoding(
-        args.model, payload["processor_sha256"], [t for t, _ in weighted_turns(rows)]
-    )
+    probe = None
     if args.train:
-        if not args.grant or not args.grant_sha256 or not args.mapping:
-            parser.error("new approval and mapping required")
+        from .demonstration_probe import (
+            deployment,
+            verify_probe,
+            select_probe,
+            adapter_identity,
+        )
+
+        if (
+            not args.grant
+            or not args.grant_sha256
+            or not args.mapping
+            or not args.deployment
+        ):
+            parser.error("new approval, deployment evidence and mapping required")
         grant = json.loads(verified_bytes(args.grant, args.grant_sha256))
         if (
             grant["export_sha"] != args.export_sha256
@@ -288,16 +327,25 @@ def main() -> None:
         ):
             raise ValueError("invalid grant")
         if grant["stage"] == "fit8":
-            rows = [r for r in rows if r["decision_id"] in grant["decisions"]]
-            if len(rows) != 8 or {len(r["calls"]) for r in rows} != {1, 2}:
-                raise ValueError("fit probe requires eight mixed examples")
-        elif grant["probe_passed"] is not True:
-            raise ValueError("missing fit evidence")
+            rows = select_probe(rows, grant["decisions"])
+        elif args.probe is None:
+            parser.error("independent fit replay evidence required")
+        else:
+            probe = verify_probe(args.probe, grant, rows)
+        deployment(
+            json.loads(verified_bytes(args.deployment, grant["deployment_sha"])),
+            grant,
+            rows,
+            payload["base_sha256"],
+        )
         verify_training_base(
             args.model,
             json.loads(verified_bytes(args.mapping, grant["mapping_sha"])),
             payload,
         )
+    report = check_encoding(
+        args.model, payload["processor_sha256"], [t for t, _ in weighted_turns(rows)]
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -310,14 +358,24 @@ def main() -> None:
                 str(args.model),
             )
             model = load_adapter_model(args.model, grant["seed"])
+            if grant["stage"] == "fit8":
+                report["eval_before"] = evaluate(model, processor, rows)
             report.update(
                 loss=fit(model, processor, rows, grant["lr"], grant["steps"]),
                 trained=True,
                 grant_sha=args.grant_sha256,
                 stage=grant["stage"],
                 export_sha=args.export_sha256,
+                mapping_sha=grant["mapping_sha"],
+                deployment_sha=grant["deployment_sha"],
+                role=grant["role"],
+                decisions=[r["decision_id"] for r in rows],
+                probe=probe,
             )
+            if grant["stage"] == "fit8":
+                report["eval_after"] = evaluate(model, processor, rows)
             model.save_pretrained(stage)
+            report["adapter"] = adapter_identity(stage)
             processor.save_pretrained(stage)
         (stage / "receipt.json").write_text(json.dumps(report, indent=2))
         stage.rename(args.output)

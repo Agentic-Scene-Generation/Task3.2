@@ -24,6 +24,46 @@ from scenesmith.scene_expert.slow_memory.demonstration_fit import (
 from scenesmith.scene_expert.qwen4_proposal import public_action, incremental_coverage
 
 
+def test_probe_records_are_ordered_and_bound(tmp_path):
+    from scenesmith.scene_expert.slow_memory.demonstration_probe import (
+        mean_nll,
+        select_probe,
+        verify_probe,
+        deployment,
+    )
+
+    ids = list("abcdefgh")
+    rows = [dict(decision_id=k, calls=[{}] * (1 + i % 2)) for i, k in enumerate(ids)]
+    assert select_probe(rows[::-1], ids) == rows
+    with pytest.raises(ValueError):
+        select_probe(rows, ids[:-1] + ["a"])
+    with pytest.raises(ValueError):
+        verify_probe(tmp_path, dict(probe_passed=True), rows)
+    turns = [({"example": "a"}, 0.25), ({"example": "b"}, 0.75)]
+    records = [dict(turn_sha=digest(t), sum_nll=i) for i, (t, w) in enumerate(turns)]
+    assert mean_nll(records, turns) == 0.75
+    with pytest.raises(ValueError):
+        mean_nll(records[::-1], turns)
+    row = dict(decision_id="a", layout_sha="layout", fast_sha="fast")
+    grant = dict(
+        role=["furniture", "designer", "request_design_change"], mapping_sha="mapping"
+    )
+    request = dict(messages=["current"], tools=["tool"])
+    capture = dict(
+        **grant,
+        base_sha256="base",
+        adapter=None,
+        origin="production_before_dispatch",
+        units=["absolute_m", "degrees"],
+        records={"a": dict(**row, base_response="base answer", requests=[request])},
+    )
+    row["visible_prefix_sha"] = [digest([request["messages"], request["tools"]])]
+    deployment(capture, grant, [row], "base")
+    request["messages"] = ["changed"]
+    with pytest.raises(ValueError):
+        deployment(capture, grant, [row], "base")
+
+
 def observation(state):
     return dict(
         success=True,
@@ -161,6 +201,32 @@ def test_no_control_and_cross_fold_admission():
         )
         for s in states
     ]
+    from scenesmith.scene_expert.slow_memory.demonstration_solver import Transfer
+
+    states = [
+        s.model_copy(
+            update=dict(
+                blocked_reason=(
+                    "no_candidate" if s.intervention_id == "blocked" else None
+                ),
+                contract=s.contract.model_copy(
+                    update={
+                        "transfer": Transfer(
+                            cart="+y",
+                            ports=("-y", "-y"),
+                            receivers=("+y", "+y") if s.contract.opposite else None,
+                            width=20,
+                            min_distance=10,
+                            max_distance=80,
+                            clearance=0,
+                            specification="unit fixture",
+                        )
+                    }
+                ),
+            )
+        )
+        for s in states
+    ]
     with pytest.raises(ValueError, match="ancestry"):
         validate_sources(states, refs(), {"excluded"})
     with pytest.raises(ValueError, match="ancestry"):
@@ -204,10 +270,59 @@ def test_proposal_drops_teacher_tokens():
             public_action(response)
 
 
-def test_parent_not_state_saturation():
-    panel = [dict(id=i, parent=i % 12, family=(i % 12) // 2) for i in range(16)]
-    report = incremental_coverage(panel, set(range(10)), {12, 13, 14, 15, 10})
-    assert report["saturated"] and report["extra_parents"] == [10]
+def test_state_and_global_parent_coverage():
+    ledger = [
+        dict(
+            parent_sha=str(i),
+            family=str(i // 2),
+            split="train" if i < 12 else "dev",
+            decision_id=f"{i}-{n}",
+            intervention_id=k,
+            observed=bool(i % 2),
+        )
+        for i in range(16)
+        for n, k in enumerate(["first", "second", "compliant", "blocked"])
+    ]
+    panel = comparison_panel(ledger)
+    chosen = {r["parent"]: r["id"] for r in panel[:12]}
+    baseline = {
+        f"{i}-{j}": (
+            i % 2 == 0 or i in (1, 3) or (i in (5, 7) and chosen[str(i)] != f"{i}-{j}")
+        )
+        for i in range(12)
+        for j in range(2)
+    }
+    teacher = {r["id"]: r["parent"] in {"5", "7", "9"} for r in panel}
+    report = incremental_coverage(panel, ledger, baseline, teacher)
+    assert sum(baseline.values()) == 18 and not report["saturated"]
+    assert report["extra_parents_on_panel"] == ["5", "7", "9"]
+    assert report["extra_parents_global"] == ["9"] and len(report["extra_states"]) == 3
+    assert not report["compare_possible"] and not report["expand_supply"]
+    costs = dict(
+        additional_choices=True,
+        new_severe_harm=False,
+        extra_gpu_hours=2,
+        reference_gpu_hours=2,
+    )
+    assert incremental_coverage(panel, ledger, baseline, teacher, **costs)[
+        "expand_supply"
+    ]
+    for name in list(baseline):
+        if name not in teacher:
+            baseline[name] = None
+    b = incremental_coverage(panel, ledger, baseline, teacher, **costs)
+    assert (
+        b["extra_parents_global"] is None
+        and b["parent_bounds"] == [0, 3]
+        and not b["expand_supply"]
+    )
+    assert incremental_coverage(panel, ledger, dict.fromkeys(baseline, True))[
+        "saturated"
+    ]
+    one_family = {k: not k.startswith(("0-", "1-")) for k in baseline}
+    assert incremental_coverage(panel, ledger, one_family)["saturated"]
+    with pytest.raises(ValueError):
+        incremental_coverage(panel, ledger, {}, teacher)
 
 
 def test_pair_requires_information_and_distinct_solutions(tmp_path):
@@ -322,12 +437,14 @@ def test_warmup_denominator_and_rejection():
                 layout_sha=key,
                 decision_id=key,
                 intervention_id=kind,
+                blocked_reason="no_candidate" if kind == "blocked" else None,
                 observed=bool(parent % 2),
                 relation="dock" if parent < 6 else "bracket",
                 split="train" if parent < 12 else "dev",
                 namespace="sceneexpert.authored.v1",
                 origin="authored_synthetic",
                 evidence_level="local_verified",
+                shortcut=dict(distinguishes=True),
                 eligible=i < 2 and parent < 12,
                 outcome=outcome,
                 turns_sha=digest(calls),
@@ -339,6 +456,21 @@ def test_warmup_denominator_and_rejection():
                 payload["trajectories"].append(dict(entry, calls=calls))
     payload["panel"] = comparison_panel(payload["ledger"])
     assert len(admission(payload)) == 24
+    for idx in (2, 3, 50, 51):
+        bad = deepcopy(payload)
+        bad["ledger"][idx]["outcome"] = "verified_move"
+        with pytest.raises(ValueError, match="control"):
+            admission(bad)
+    for label in ("unobservable", "unsafe", "out_of_domain", "unknown"):
+        bad = deepcopy(payload)
+        bad["ledger"][51]["outcome"] = label
+        with pytest.raises(ValueError):
+            admission(bad)
+    bad = deepcopy(payload)
+    for item in bad["ledger"]:
+        item["observed"] = bool(int(item["family"]) % 2)
+    with pytest.raises(ValueError, match="imbalanced"):
+        comparison_panel(bad["ledger"])
     assert len(payload["panel"]) == 16
     assert len({r["parent"] for r in payload["panel"][:12]}) == 12
     assert all(int(r["parent"]) < 12 for r in payload["panel"])

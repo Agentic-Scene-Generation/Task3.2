@@ -52,6 +52,9 @@ class State(BaseModel):
     split: Literal["control", "train", "dev"]
     namespace: str
     support: str
+    blocked_reason: Literal["no_candidate", "unobservable"] | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
 
     @property
     def layout_sha(self) -> str:
@@ -184,6 +187,10 @@ def validate_sources(states: list[State], reviewed: dict, protected: set[str]) -
             or state.support not in state.objects
             or not state.contract.centred_upright
             or not state.contract.unloaded
+            or state.contract.transfer is None
+            or state.contract.continuous
+            or (state.intervention_id == "blocked")
+            != (state.blocked_reason is not None)
             or not isinstance(source["ancestors"], list)
             or not source["ancestors"]
             or state.layout_sha in layouts
@@ -227,6 +234,9 @@ def validate_sources(states: list[State], reviewed: dict, protected: set[str]) -
             or not targets[0].isidentifier()
         ):
             raise ValueError("ambiguous, fixed or loaded target")
+        fixed = (*base.contract.stations, targets[0])
+        if any(group["first"].objects[k] != group["second"].objects[k] for k in fixed):
+            raise ValueError("diagnostic pair changed its reference or target")
         if digest({k: v.model_dump() for k, v in base.objects.items()}) != parent:
             raise ValueError("parent is not the compliant layout")
         for child in group.values():
@@ -243,6 +253,50 @@ def validate_sources(states: list[State], reviewed: dict, protected: set[str]) -
                 )
             ):
                 raise ValueError("unpaired intervention")
+
+
+def validate_controls(ledger: list[dict]) -> None:
+    """Apply one outcome policy in audit and admission, including development."""
+    groups = defaultdict(dict)
+    for r in ledger:
+        key = r["intervention_id"]
+        group = groups[r["parent_sha"]]
+        if key in group or r["outcome"] not in {
+            "verified_move",
+            "keep",
+            "unobservable",
+            "no_candidate",
+            "no_improvement",
+            "out_of_domain",
+        }:
+            raise ValueError("quarantined batch")
+        if r["eligible"] and (
+            r["split"] != "train"
+            or r["outcome"] != "verified_move"
+            or key not in {"first", "second"}
+        ):
+            raise ValueError("ineligible allocation")
+        group[key] = r
+    for group in groups.values():
+        if (
+            set(group) != {"first", "second", "compliant", "blocked"}
+            or len(
+                {
+                    (r["family"], r["split"], r["observed"], r["relation"])
+                    for r in group.values()
+                }
+            )
+            != 1
+        ):
+            raise ValueError("broken control group")
+        blocked = group["blocked"]
+        reason = blocked.get("blocked_reason")
+        if (
+            group["compliant"]["outcome"] != "keep"
+            or reason not in {"no_candidate", "unobservable"}
+            or blocked["outcome"] != reason
+        ):
+            raise ValueError("control failure")
 
 
 def comparison_panel(ledger: list[dict]) -> list[dict]:
@@ -273,9 +327,9 @@ def comparison_panel(ledger: list[dict]) -> list[dict]:
     parents = [group["first"] for group in groups.values()]
     for split, count in (("train", 6), ("dev", 2)):
         cohort = [r for r in parents if r["split"] == split]
-        if (
-            sorted(Counter(r["family"] for r in cohort).values()) != [2] * count
-            or sum(r["observed"] for r in cohort) != count
+        if sorted(Counter(r["family"] for r in cohort).values()) != [2] * count or any(
+            {r["observed"] for r in cohort if r["family"] == f} != {False, True}
+            for f in {r["family"] for r in cohort}
         ):
             raise ValueError("incomplete or imbalanced family panel")
 

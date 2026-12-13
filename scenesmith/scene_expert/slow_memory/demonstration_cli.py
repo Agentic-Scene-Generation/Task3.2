@@ -132,6 +132,9 @@ def run_replay(root: Path, states: list[State], plan: dict) -> None:
             row = asyncio.run(replay(state, directory, cfg))
             render(state, row, directory)
             row["views"], _ = media(directory)
+            if state.contract.transfer:
+                render(state, row, directory, post=True)
+                row["post_views"], _ = media(directory, post=True)
             row["seconds"] = time.monotonic() - start
             save(directory / "row.json", row)
             seals.append(digest(row))
@@ -282,13 +285,20 @@ def main() -> None:
             dict(ledger=result["ledger"], reason="branch mismatch"),
         )
         raise ValueError("changed branch or missing original")
-    if seal["failures"] or any(
-        e["outcome"] in {"incomplete", "inconsistent", "unsafe"}
-        for e in result["ledger"]
+    if (
+        result.get("quarantine")
+        or seal["failures"]
+        or any(
+            e["outcome"] in {"incomplete", "inconsistent", "unsafe"}
+            for e in result["ledger"]
+        )
     ):
         save(
             root / "quarantine.json",
-            dict(ledger=result["ledger"], reason="invalid evidence"),
+            dict(
+                ledger=result["ledger"],
+                reason=result.get("quarantine", "invalid evidence"),
+            ),
         )
         raise ValueError("quarantine incomplete or unsafe evidence")
     if review and set(review["accepted"]) != {
@@ -342,6 +352,14 @@ def verify_pairs(result: dict, root: Path) -> None:
             pairs.setdefault(row["parent_sha"], {})[row["intervention_id"]] = (i, row)
     for group in pairs.values():
         (i, a), (j, b) = group["first"], group["second"]
+        if (
+            (a["eligible"] or b["eligible"])
+            and a.get("origin") == "authored_synthetic"
+            and not all(
+                e.get("shortcut", {}).get("distinguishes") is True for e in (a, b)
+            )
+        ):
+            raise ValueError("non-discriminating diagnostic pair")
         if not (a["outcome"] == b["outcome"] == "verified_move"):
             # A failed mate counts against coverage. Never use it as evidence
             # that the student had to query before choosing an endpoint.

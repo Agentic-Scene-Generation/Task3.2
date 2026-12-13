@@ -209,26 +209,82 @@ class ProposalService:
 
 
 def incremental_coverage(
-    panel: list[dict], baseline: set[str], teacher: set[str]
+    panel: list[dict],
+    ledger: list[dict],
+    baseline24: dict[str, bool | None],
+    teacher16: dict[str, bool] | None = None,
+    *,
+    additional_choices: bool = False,
+    new_severe_harm: bool | None = None,
+    extra_gpu_hours: float | None = None,
+    reference_gpu_hours: float | None = None,
 ) -> dict:
-    """Count state and distinct parent gains separately, including baseline-only wins."""
-    parents = {r["id"]: r["parent"] for r in panel}
-    families = {r["parent"]: r["family"] for r in panel}
-    if (
-        len(parents) != 16
-        or len(panel) != 16
-        or len(families) != 12
-        or len(set(families.values())) != 6
-        or any(r["family"] != families[r["parent"]] for r in panel)
-        or not (baseline | teacher) <= parents.keys()
+    """Count eligible states within the frozen panel and new parents across both sides.
+
+    Use None for unresolved nonpanel qualifications. The current deterministic
+    re-solver has no proposal input and therefore no incremental supply channel.
+    """
+    from .slow_memory.demonstration_sources import comparison_panel
+
+    if comparison_panel(ledger) != panel:
+        raise ValueError("comparison does not match the frozen roster")
+    parents = {
+        r["decision_id"]: r["parent_sha"]
+        for r in ledger
+        if r["split"] == "train" and r["intervention_id"] in ("first", "second")
+    }
+    family = {r["id"]: r["family"] for r in panel}
+    ids = set(family)
+    if baseline24.keys() != parents.keys() or any(
+        type(v) is not bool and not (v is None and k not in ids)
+        for k, v in baseline24.items()
     ):
-        raise ValueError("expected the frozen sixteen-state training panel")
-    bp = {parents[s] for s in baseline}
-    added = {parents[s] for s in teacher} - bp
-    return dict(
-        extra_states=sorted(teacher - baseline),
-        baseline_only=sorted(baseline - teacher),
-        extra_parents=sorted(added),
-        extra_families=sorted({families[k] for k in added}),
-        saturated=len(families) - len(bp) < 3 or len(baseline) > 13,
+        raise ValueError("need all baseline keys and resolved panel outcomes")
+    base = {k for k, v in baseline24.items() if v is True}
+    possible = ids - base
+    seen = {parents[k] for k in base}
+    unknown = {parents[k] for k, v in baseline24.items() if v is None} - seen
+    saturated = len(possible) < 3 or len({family[k] for k in possible}) < 2
+    report = dict(
+        saturated=saturated,
+        max_state_gain=len(possible),
+        max_parent_gain=12 - len(seen),
+        compare_possible=additional_choices is True and not saturated,
+        expand_supply=False,
     )
+    if teacher16 is None:
+        return report
+    if teacher16.keys() != ids or any(type(v) is not bool for v in teacher16.values()):
+        raise ValueError("unresolved or foreign teacher decisions")
+    teacher = {k for k, v in teacher16.items() if v}
+    delta = teacher - base
+    families = {family[k] for k in delta}
+    extra = {parents[k] for k in teacher} - seen
+    confirmed = extra - unknown
+    exact = confirmed == extra
+    gate = len(delta) >= 3 and len(families) >= 2 and new_severe_harm is False
+    report.update(
+        extra_states=sorted(delta),
+        extra_state_families=sorted(families),
+        baseline_only=sorted((ids & base) - teacher),
+        extra_parents_on_panel=sorted(
+            {parents[k] for k in teacher} - {parents[k] for k in base & ids}
+        ),
+        extra_parents_global=sorted(extra) if exact else None,
+        parent_bounds=[len(confirmed), len(extra)],
+        state_gate=gate,
+        hours_per_parent=None,
+    )
+    if (
+        gate
+        and report["compare_possible"]
+        and exact
+        and extra
+        and all(
+            type(v) in (float, int) and math.isfinite(v) and v >= 0
+            for v in (extra_gpu_hours, reference_gpu_hours)
+        )
+    ):
+        cost = extra_gpu_hours / len(extra)
+        report.update(hours_per_parent=cost, expand_supply=cost <= reference_gpu_hours)
+    return report

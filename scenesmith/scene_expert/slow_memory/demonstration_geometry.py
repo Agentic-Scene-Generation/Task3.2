@@ -51,6 +51,72 @@ def mesh_file(asset: Asset, path: Path) -> Path:
     return path
 
 
+def measure_transfer(state: State, target: str, boxes: dict, poses: dict) -> list[dict]:
+    """World-space mesh audit. Split projected faces at every obstacle edge."""
+    import numpy as np
+
+    c = state.contract
+    spec = c.transfer
+    i = int(c.axis == "y")
+    j = 1 - i
+
+    def normal(k, face):
+        col = int(face[1] == "y")
+        return poses[k][j][col] * (1 if face[0] == "+" else -1)
+
+    def side(k, face, sign):
+        a, b = boxes[target], boxes[k]
+        direction = 1 if b[0][j] >= a[1][j] else -1
+        near = a[int(direction > 0)][j]
+        far = b[int(direction < 0)][j]
+        gap = float(direction * (far - near))
+        facing = bool(
+            sign * normal(target, spec.cart) * direction > 1 - 1e-7
+            and normal(k, face) * direction < -1 + 1e-7
+        )
+        lower, upper = sorted((near, far))
+        left, right = max(a[0][i], b[0][i]), min(a[1][i], b[1][i])
+        masks = []
+        for key, (lo, hi) in [*boxes.items(), (None, (c.door[::2], c.door[1::2]))]:
+            if key in (target, k) or lo[j] >= upper - 1e-5 or hi[j] <= lower + 1e-5:
+                continue
+            x, y = max(lo[i], left), min(hi[i], right)
+            if y > x + 1e-5:
+                masks.append((x, y))
+        edges = sorted({left, right, *(v for m in masks for v in m)})
+        width = run = 0.0
+        if right > left:
+            for x, y in zip(edges, edges[1:]):
+                run = (
+                    0.0
+                    if any(lo < (x + y) / 2 < hi for lo, hi in masks)
+                    else run + y - x
+                )
+                width = max(width, run)
+        ok = bool(
+            facing
+            and spec.min_distance - 1e-5 <= gap <= spec.max_distance + 1e-5
+            and width + 1e-5 >= spec.width + 2 * spec.clearance
+            and abs(np.mean(a, axis=0)[i] - np.mean(b, axis=0)[i]) <= c.radius + 1e-5
+        )
+        return dict(
+            port=k,
+            facing=facing,
+            distance_cm=gap,
+            overlap_cm=float(max(0, right - left)),
+            clear_cm=float(width),
+            passed=ok,
+        )
+
+    results = []
+    for n, k in enumerate(c.stations):
+        sides = [side(k, spec.ports[n], 1)]
+        if c.opposite:
+            sides.append(side(c.opposite[n], spec.receivers[n], -1))
+        results.append(dict(sides=sides, passed=all(s["passed"] for s in sides)))
+    return results
+
+
 def endpoint(state: State, scene) -> dict:
     """Use actual mesh vertices and transforms to remeasure all protected footprints."""
     import numpy as np
@@ -118,7 +184,7 @@ def endpoint(state: State, scene) -> dict:
             and abs(x - centres[s][axis]) <= c.radius + 1e-5
             for o, s in zip(c.opposite, c.stations)
         )
-    return dict(
+    result = dict(
         goal=goal,
         safe=safe,
         poses={
@@ -126,6 +192,10 @@ def endpoint(state: State, scene) -> dict:
             for k, o in scene.objects.items()
         },
     )
+    if c.transfer:
+        result["transfer"] = measure_transfer(state, target, boxes, result["poses"])
+        result["goal"] = bool(goal and any(p["passed"] for p in result["transfer"]))
+    return result
 
 
 def settle(state: State, poses: dict) -> dict:

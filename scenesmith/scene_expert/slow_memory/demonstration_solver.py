@@ -10,6 +10,27 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 QUERY = "get_current_scene_state"
 MOVE = "move_furniture_tool"
 Span = tuple[int, int]
+Face = Literal["+x", "-x", "+y", "-y"]
+
+
+class Transfer(BaseModel):
+    """Public, local-frame faces and required clear handoff aperture in cm."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    cart: Face
+    ports: tuple[Face, Face]
+    receivers: tuple[Face, Face] | None = None
+    min_distance: int = Field(ge=0)
+    max_distance: int = Field(gt=0)
+    width: int = Field(gt=0)
+    clearance: int = Field(ge=0)
+    specification: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_distance(self) -> "Transfer":
+        if self.max_distance < self.min_distance or not self.specification.strip():
+            raise ValueError("unbound transfer dimensions")
+        return self
 
 
 class Contract(BaseModel):
@@ -31,11 +52,14 @@ class Contract(BaseModel):
     centred_upright: bool
     unloaded: bool
     continuous: bool
+    transfer: Transfer | None = Field(default=None, exclude_if=lambda x: x is None)
 
     @model_validator(mode="after")
     def check_domain(self) -> "Contract":
         """Require a real reserved area and distinct station identities."""
         ids = self.stations + (self.opposite or ())
+        if self.transfer and bool(self.opposite) != bool(self.transfer.receivers):
+            raise ValueError("each receiving surface needs a declared face")
         if len(set(ids)) != len(ids) or self.aisle[0] >= self.aisle[1]:
             raise ValueError("ambiguous stations or aisle")
         for i in (0, 2):
@@ -56,6 +80,14 @@ class Contract(BaseModel):
             "Use centred upright bounds only if certified and only move an unloaded "
             "target. Use integer cm endpoints with margin inside feasible intervals. "
             "Keep a compliant layout. Tools use absolute metres and degrees.\n"
+            + (
+                "Transfer requires facing local faces rotated by yaw. Cart faces port, "
+                "its reverse faces the paired receiver. On each side require inclusive "
+                "normal distance limits and one straight unobstructed strip of width "
+                "plus clearance on both lateral edges, excluding the door and intervening footprints.\n"
+                if self.transfer
+                else ""
+            )
             + self.model_dump_json()
         )
 
@@ -121,6 +153,55 @@ def subtract(span: Span, blocked: list[Span]) -> list[Span]:
     return parts
 
 
+def _aperture(task: Contract, boxes: dict, target: str, index: int, u: int) -> bool:
+    """Subtract obstacle shadows on the tangent line using public footprints."""
+    spec = task.transfer
+    i = int(task.axis == "y")
+    j = 1 - i
+    t = boxes[target]
+
+    def facing(face: Face, yaw: int) -> int:
+        axis = (("+x", "+y", "-x", "-y").index(face) + yaw // 90) % 4
+        return (1 if axis < 2 else -1) if axis % 2 == j else 0
+
+    direction = facing(spec.cart, t[4])
+    if not direction:
+        return False
+    sides = [(task.stations[index], spec.ports[index], direction)]
+    if task.opposite:
+        sides.append((task.opposite[index], spec.receivers[index], -direction))
+    for name, face, sign in sides:
+        s = boxes[name]
+        if facing(face, s[4]) != -sign:
+            return False
+        near = t[j] + sign * t[j + 2]
+        far = s[j] - sign * s[j + 2]
+        if not spec.min_distance <= sign * (far - near) <= spec.max_distance:
+            return False
+        low, high = sorted((near, far))
+        start = max(u - t[i + 2], s[i] - s[i + 2])
+        end = min(u + t[i + 2], s[i] + s[i + 2])
+        shadows = [
+            (b[i] - b[i + 2], b[i] + b[i + 2])
+            for k, b in boxes.items()
+            if k not in {target, name}
+            and b[j] - b[j + 2] < high
+            and b[j] + b[j + 2] > low
+        ]
+        if task.door[2 * j] < high and task.door[2 * j + 1] > low:
+            shadows.append(task.door[2 * i : 2 * i + 2])
+        # These are continuous lengths, not counts of inclusive lattice points.
+        needed = spec.width + 2 * spec.clearance
+        for l, r in sorted(shadows):
+            if min(l, end) - start >= needed:
+                break
+            start = max(start, r)
+        else:
+            if end - start < needed:
+                return False
+    return True
+
+
 def solve(task: Contract, observation: dict | None) -> dict:
     """Return a necessary observation, one canonical public move, keep or abstain."""
     if not task.centred_upright or not task.unloaded:
@@ -153,8 +234,12 @@ def solve(task: Contract, observation: dict | None) -> dict:
     origin, width, depth = target[i], target[i + 2], target[j + 2]
     lo, hi = task.room[2 * i : 2 * i + 2]
     bottom, top = task.room[2 * j : 2 * j + 2]
-    if target[j] != task.track or not bottom + depth <= task.track <= top - depth:
-        return dict(kind="unobservable")
+    if (
+        target[j] != task.track
+        or not bottom + depth <= task.track <= top - depth
+        or (task.transfer and task.continuous)
+    ):
+        return dict(kind="out_of_domain")
     blocked = [(task.aisle[0] - width + 1, task.aisle[1] + width - 1)]
     door = task.door
     if task.track + depth > door[2 * j] and task.track - depth < door[2 * j + 1]:
@@ -177,6 +262,26 @@ def solve(task: Contract, observation: dict | None) -> dict:
                     spans[-1][1] = max(spans[-1][1], b)
                 else:
                     spans.append([a, b])
+    if task.transfer:
+        filtered = []
+        for a, b in spans:
+            for u in range(a, b + 1):
+                # Alignment and aperture must belong to the same port pair.
+                if not any(
+                    abs(u - boxes[k][i]) <= task.radius
+                    and (
+                        not task.opposite
+                        or abs(u - boxes[task.opposite[n]][i]) <= task.radius
+                    )
+                    and _aperture(task, boxes, target_id, n, u)
+                    for n, k in enumerate(task.stations)
+                ):
+                    continue
+                if filtered and filtered[-1][1] + 1 == u:
+                    filtered[-1][1] = u
+                else:
+                    filtered.append([u, u])
+        spans = filtered
     if any(a <= origin <= b for a, b in spans):
         return dict(kind="keep", intervals=spans)
     candidates = [

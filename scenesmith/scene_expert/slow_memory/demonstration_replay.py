@@ -160,8 +160,8 @@ async def replay(state: State, directory: Path, cfg) -> dict:
     )
 
 
-def render(state: State, row: dict, directory: Path) -> None:
-    """Save pre-action meshes and their fixed dual views in a private output tree."""
+def render(state: State, row: dict, directory: Path, *, post: bool = False) -> None:
+    """Keep the audit-only candidate views outside the student's observation tree."""
     import bpy
     import subprocess
     import sys
@@ -187,14 +187,15 @@ def render(state: State, row: dict, directory: Path) -> None:
         bench=(0.52, 0.32, 0.16),
         press=(0.21, 0.30, 0.55),
     )
+    branch = "candidate" if post else "keep"
     for idx, (name, asset) in enumerate(state.objects.items()):
-        p = directory / "keep" / f"asset_{idx}.obj"
+        p = directory / branch / f"asset_{idx}.obj"
         if hashlib.sha256(p.read_bytes()).hexdigest() != row["meshes"][name]:
             raise ValueError("substituted mesh")
         mesh = trimesh.load(p, force="mesh", process=False)
         place(
             name,
-            mesh.apply_transform(np.asarray(row["keep"]["poses"][name])),
+            mesh.apply_transform(np.asarray(row[branch]["poses"][name])),
             colors[asset.kind],
         )
     desk = state.objects[state.support]
@@ -213,7 +214,8 @@ def render(state: State, row: dict, directory: Path) -> None:
         ).apply_translation([0.0, 0.0, -0.025]),
         (0.72, 0.69, 0.62),
     )
-    path = directory / "keep" / "scene.blend"
+    path = directory / ("post/candidate" if post else "keep") / "scene.blend"
+    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise FileExistsError(path)
     bpy.ops.wm.save_as_mainfile(filepath=str(path))
