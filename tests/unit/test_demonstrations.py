@@ -8,6 +8,7 @@ import pytest
 
 from scenesmith.scene_expert.slow_memory.demonstration_sources import (
     controls,
+    comparison_panel,
     digest,
     validate_sources,
 )
@@ -164,6 +165,9 @@ def test_no_control_and_cross_fold_admission():
         validate_sources(states, refs(), {"excluded"})
     with pytest.raises(ValueError, match="ancestry"):
         validate_sources(states, refs(), {states[0].family})
+    states = [s.model_copy(update=dict(split="train")) for s in states]
+    with pytest.raises(ValueError, match="ancestry"):
+        validate_sources(states, refs(), {"excluded"})
     with pytest.raises(ValueError):
         admission(dict(schema="sceneexpert.success_trajectories.v1"))
 
@@ -206,6 +210,44 @@ def test_parent_not_state_saturation():
     assert report["saturated"] and report["extra_parents"] == [10]
 
 
+def test_pair_requires_information_and_distinct_solutions(tmp_path):
+    from scenesmith.scene_expert.slow_memory.demonstration_cli import verify_pairs
+
+    result = dict(ledger=[])
+    for i, state in enumerate(controls()[:2]):
+        (tmp_path / str(i)).mkdir()
+        row = dict(action=solve(state.contract, observation(state)))
+        (tmp_path / str(i) / "row.json").write_text(json.dumps(row))
+        result["ledger"].append(
+            dict(
+                parent_sha=state.parent_sha,
+                intervention_id=state.intervention_id,
+                visible_prefix_sha=["same", str(i)],
+                observed=False,
+                eligible=True,
+                outcome="verified_move",
+                branch_sha=digest(row),
+            )
+        )
+    verify_pairs(result, tmp_path)
+    second = result["ledger"][1]
+    second["visible_prefix_sha"][0] = "private"
+    with pytest.raises(ValueError, match="information"):
+        verify_pairs(result, tmp_path)
+    second["visible_prefix_sha"][0] = "same"
+    second["outcome"] = "no_improvement"
+    with pytest.raises(ValueError, match="alternative"):
+        verify_pairs(result, tmp_path)
+    second["outcome"] = "verified_move"
+    row["action"]["intervals"].append([-156, -156])
+    (tmp_path / "1" / "row.json").write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="changed"):
+        verify_pairs(result, tmp_path)
+    second["branch_sha"] = digest(row)
+    with pytest.raises(ValueError, match="separate"):
+        verify_pairs(result, tmp_path)
+
+
 def test_weighted_shift_gradient():
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -244,6 +286,8 @@ def test_weighted_shift_gradient():
 def test_warmup_denominator_and_rejection():
     from scenesmith.scene_expert.slow_memory.demonstration_cli import BASE, PROCESSOR
     from scenesmith.scene_expert.slow_memory.demonstration_export import SCHEMA
+    from scenesmith.scene_expert.slow_memory.demonstration_replay import message
+    from scenesmith.scene_expert.slow_memory.demonstration_solver import QUERY, MOVE
 
     payload = dict(
         schema=SCHEMA,
@@ -254,11 +298,24 @@ def test_warmup_denominator_and_rejection():
         ledger=[],
         trajectories=[],
     )
-    for parent in range(12):
+    for parent in range(16):
         for i, kind in enumerate(("first", "second", "compliant", "blocked")):
             outcome = ("verified_move", "verified_move", "keep", "no_candidate")[i]
             key = f"{parent}-{i}"
-            calls = [dict(prompt=[key], tools=[])]
+            query = message(QUERY, {}, "observe")
+            user = dict(role="user", content=[dict(type="text", text=str(parent))])
+            history = [
+                user,
+                query,
+                dict(role="tool", tool_call_id="observe", content=key),
+            ]
+            calls = [
+                dict(prompt=history, tools=[], assistant=message(MOVE, {}, "place"))
+            ]
+            if parent % 2:
+                user["content"].extend([dict(type="image_url")] * 2)
+            else:
+                calls.insert(0, dict(prompt=[user], tools=[], assistant=query))
             entry = dict(
                 family=str(parent // 2),
                 parent_sha=str(parent),
@@ -267,20 +324,41 @@ def test_warmup_denominator_and_rejection():
                 intervention_id=kind,
                 observed=bool(parent % 2),
                 relation="dock" if parent < 6 else "bracket",
-                split="train",
+                split="train" if parent < 12 else "dev",
                 namespace="sceneexpert.authored.v1",
                 origin="authored_synthetic",
                 evidence_level="local_verified",
-                eligible=i < 2,
+                eligible=i < 2 and parent < 12,
                 outcome=outcome,
                 turns_sha=digest(calls),
                 tool_schema_sha=digest([]),
-                visible_prefix_sha=[digest([[key], []])],
+                visible_prefix_sha=[digest([t["prompt"], []]) for t in calls],
             )
             payload["ledger"].append(entry)
-            if i < 2:
+            if entry["eligible"]:
                 payload["trajectories"].append(dict(entry, calls=calls))
+    payload["panel"] = comparison_panel(payload["ledger"])
     assert len(admission(payload)) == 24
+    assert len(payload["panel"]) == 16
+    assert len({r["parent"] for r in payload["panel"][:12]}) == 12
+    assert all(int(r["parent"]) < 12 for r in payload["panel"])
+    with pytest.raises(ValueError, match="panel"):
+        admission(dict(payload, ledger=payload["ledger"][:48]))
+    with pytest.raises(ValueError, match="panel"):
+        admission(dict(payload, panel=payload["panel"][::-1]))
+    bad = deepcopy(payload)
+    bad["ledger"][-1]["eligible"] = True
+    with pytest.raises(ValueError):
+        admission(bad)
+    bad = deepcopy(payload)
+    # Even internally consistent hashes cannot authorize supervision of a future read.
+    edit = bad["trajectories"][0]
+    edit["calls"][-1]["prompt"][2]["tool_call_id"] = "verify"
+    for entry in (edit, bad["ledger"][0]):
+        entry["turns_sha"] = digest(edit["calls"])
+        entry["visible_prefix_sha"] = [digest([t["prompt"], []]) for t in edit["calls"]]
+    with pytest.raises(ValueError, match="history"):
+        admission(bad)
     for mutation in (
         dict(origin="engineering_control"),
         dict(split="dev"),

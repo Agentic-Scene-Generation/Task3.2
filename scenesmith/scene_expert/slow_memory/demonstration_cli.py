@@ -13,7 +13,13 @@ import time
 from pathlib import Path
 
 from scenesmith.scene_expert.prospective_sources import verified_bytes
-from .demonstration_sources import State, controls, digest, validate_sources
+from .demonstration_sources import (
+    State,
+    controls,
+    digest,
+    validate_sources,
+    comparison_panel,
+)
 from .demonstration_replay import replay, render
 from .demonstration_export import audit, media, student_turns
 from .repair_policy import model_for
@@ -72,6 +78,25 @@ def roster(plan: dict) -> list[State]:
     forbidden.update(s.parent_sha for s in controls())
     validate_sources(states, source["reviewed"], forbidden)
     return states
+
+
+def panel_for(states: list[State]) -> list[dict]:
+    """Smaller engineering previews have no research panel or training entitlement."""
+    if len(states) != 64:
+        return []
+    return comparison_panel(
+        [
+            dict(
+                parent_sha=s.parent_sha,
+                family=s.family,
+                split=s.split,
+                observed=s.observed,
+                intervention_id=s.intervention_id,
+                decision_id=digest(s.model_dump()),
+            )
+            for s in states
+        ]
+    )
 
 
 def run_replay(root: Path, states: list[State], plan: dict) -> None:
@@ -214,6 +239,7 @@ def main() -> None:
         )
         states = roster(plan)
         plan["allocations"] = [digest(s.model_dump()) for s in states]
+        plan["panel"] = panel_for(states)
         root.mkdir(parents=True)
         save(root / "plan.json", plan)
         save(root / "states.json", [s.model_dump() for s in states])
@@ -224,9 +250,11 @@ def main() -> None:
         not args.source or bound("source") != plan["source"]
     ):
         raise ValueError("independent source review required")
-    if plan["files"] != inventory() or plan["allocations"] != [
-        digest(s.model_dump()) for s in states
-    ]:
+    if (
+        plan["panel"] != panel_for(states)
+        or plan["files"] != inventory()
+        or plan["allocations"] != [digest(s.model_dump()) for s in states]
+    ):
         raise ValueError("source or allocation drift")
     if args.command == "replay":
         if any((root / str(i)).exists() for i in range(len(states))):
@@ -244,6 +272,7 @@ def main() -> None:
     ):
         raise ValueError("wrong review or engineering input")
     result = audit(states, root, plan["policy"], review)
+    result["panel"] = plan["panel"]
     if (
         len(result["ledger"]) != len(seal["branches"])
         or [e.get("branch_sha") for e in result["ledger"]] != seal["branches"]
@@ -266,6 +295,7 @@ def main() -> None:
         r["review_key"] for r in result["trajectories"]
     }:
         raise ValueError("unmatched accepted review item")
+    verify_pairs(result, root)
     if args.command == "audit":
         if not plan["source"]:
             verify_controls(result, root)
@@ -302,12 +332,35 @@ def verify_controls(result: dict, root: Path) -> None:
             "no_candidate",
         ]:
             raise ValueError("control outcomes changed")
-        if (a["visible_prefix_sha"][0] == b["visible_prefix_sha"][0]) != (offset == 0):
-            raise ValueError("wrong information at first supervised turn")
-        left, right = [
-            json.loads((root / str(i) / "row.json").read_bytes())["action"]["intervals"]
-            for i in (offset, offset + 1)
-        ]
+
+
+def verify_pairs(result: dict, root: Path) -> None:
+    """Reject a claimed contrast when a single blind endpoint would work on both."""
+    pairs = {}
+    for i, row in enumerate(result["ledger"]):
+        if row["intervention_id"] in ("first", "second"):
+            pairs.setdefault(row["parent_sha"], {})[row["intervention_id"]] = (i, row)
+    for group in pairs.values():
+        (i, a), (j, b) = group["first"], group["second"]
+        if not (a["outcome"] == b["outcome"] == "verified_move"):
+            # A failed mate counts against coverage. Never use it as evidence
+            # that the student had to query before choosing an endpoint.
+            if not a["observed"] and (a["eligible"] or b["eligible"]):
+                raise ValueError("unverified hidden alternative")
+            continue
+        first_equal = a["visible_prefix_sha"][0] == b["visible_prefix_sha"][0]
+        if (
+            first_equal == a["observed"]
+            or a["visible_prefix_sha"][-1] == b["visible_prefix_sha"][-1]
+        ):
+            raise ValueError("wrong information at supervised turn")
+        intervals = []
+        for idx, entry in ((i, a), (j, b)):
+            row = json.loads((root / str(idx) / "row.json").read_bytes())
+            if digest(row) != entry["branch_sha"] or not row["action"]["intervals"]:
+                raise ValueError("missing or changed pair evidence")
+            intervals.append(row["action"]["intervals"])
+        left, right = intervals
         if any(max(x, z) <= min(y, w) for x, y in left for z, w in right):
             raise ValueError("opposing intervention did not separate actions")
 

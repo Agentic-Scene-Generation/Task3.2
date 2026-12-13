@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 import tempfile
 
-from .demonstration_sources import digest
+from .demonstration_sources import digest, comparison_panel
 from .demonstration_solver import QUERY, MOVE
 from .demonstration_export import SCHEMA
+from .demonstration_replay import message
 
 
 def weighted_turns(rows: list[dict]) -> list[tuple[dict, float]]:
@@ -125,6 +125,32 @@ def backward_turn(model, batch, weight: float) -> float:
     return loss.item()
 
 
+def verify_history(row: dict) -> None:
+    """An edit may see the current observation, never a verification suffix."""
+    calls = row["calls"]
+    if len(calls) != (1 if row["observed"] else 2):
+        raise ValueError("unexpected supervision length")
+    edit = calls[-1]
+    prefix = edit["prompt"]
+    query = message(QUERY, {}, "observe")
+    if (
+        len(prefix) != 3
+        or prefix[0]["role"] != "user"
+        or prefix[1] != query
+        or set(prefix[2]) != {"role", "tool_call_id", "content"}
+        or prefix[2]["role"] != "tool"
+        or prefix[2]["tool_call_id"] != "observe"
+        or edit["assistant"]["tool_calls"][0]["function"]["name"] != MOVE
+        or [part["type"] for part in prefix[0]["content"]]
+        != (["text", "image_url", "image_url"] if row["observed"] else ["text"])
+    ):
+        raise ValueError("unrecognized student history")
+    if not row["observed"] and (
+        calls[0]["prompt"] != prefix[:1] or calls[0]["assistant"] != query
+    ):
+        raise ValueError("first target is not the required observation")
+
+
 def admission(payload: dict) -> list[dict]:
     """Require the complete allocation denominator, including hard negative controls."""
     from .demonstration_cli import BASE, PROCESSOR
@@ -138,6 +164,8 @@ def admission(payload: dict) -> list[dict]:
     ):
         raise ValueError("not a local Qwen3.8 export")
     ledger = payload["ledger"]
+    if len(ledger) != 64 or comparison_panel(ledger) != payload.get("panel"):
+        raise ValueError("missing or changed preregistered panel")
     groups = defaultdict(dict)
     for item in ledger:
         if (
@@ -149,19 +177,10 @@ def admission(payload: dict) -> list[dict]:
             raise ValueError("quarantined batch")
         if item["split"] == "train":
             groups[item["parent_sha"]][item["intervention_id"]] = item
-    train = [r for r in ledger if r["split"] == "train"]
-    if (
-        len(groups) != 12
-        or len(train) != 48
-        or len({r["decision_id"] for r in ledger}) != len(ledger)
-        or len({r["layout_sha"] for r in ledger}) != len(ledger)
-        or sorted(Counter(r["family"] for r in train).values()) != [8] * 6
-        or {r["family"] for r in train}
-        & {r["family"] for r in ledger if r["split"] == "dev"}
-        or set(groups) & {r["parent_sha"] for r in ledger if r["split"] == "dev"}
-        or sum(r["observed"] for r in train) != 24
+    if len({r["layout_sha"] for r in ledger}) != len(ledger) or any(
+        r["eligible"] for r in ledger if r["split"] == "dev"
     ):
-        raise ValueError("expected twelve complete training parents")
+        raise ValueError("duplicate layout or development leakage")
     for group in groups.values():
         if (
             set(group) != {"first", "second", "compliant", "blocked"}
@@ -198,6 +217,7 @@ def admission(payload: dict) -> list[dict]:
             != r["visible_prefix_sha"]
         ):
             raise ValueError("unexpected branch or visible history")
+        verify_history(r)
     return rows
 
 

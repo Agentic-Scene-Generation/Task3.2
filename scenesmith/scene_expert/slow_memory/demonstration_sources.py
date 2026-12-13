@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter, defaultdict
 from typing import Literal
 import re
 
@@ -200,17 +201,32 @@ def validate_sources(states: list[State], reviewed: dict, protected: set[str]) -
             *source["ancestors"],
         ):
             if (
-                not key
+                not isinstance(key, str)
+                or not key.strip()
                 or key in protected
-                or owners.setdefault(key, state.split) != state.split
+                or owners.setdefault(key, (state.split, state.family))
+                != (state.split, state.family)
             ):
-                raise ValueError("protected or split-crossing ancestry")
+                raise ValueError(
+                    "protected or shared ancestry across splits or families"
+                )
     if set(reviewed) != {digest(x.model_dump()) for x in states}:
         raise ValueError("incomplete source roster")
     for parent, group in parents.items():
         if set(group) != {"first", "second", "compliant", "blocked"}:
             raise ValueError("incomplete intervention set")
         base = group["compliant"]
+        roles = set(base.contract.stations + (base.contract.opposite or ()))
+        targets = [
+            k for k, v in base.objects.items() if v.description == base.contract.target
+        ]
+        if (
+            len(targets) != 1
+            or not roles <= base.objects.keys()
+            or targets[0] in roles | {base.support}
+            or not targets[0].isidentifier()
+        ):
+            raise ValueError("ambiguous, fixed or loaded target")
         if digest({k: v.model_dump() for k, v in base.objects.items()}) != parent:
             raise ValueError("parent is not the compliant layout")
         for child in group.values():
@@ -227,3 +243,56 @@ def validate_sources(states: list[State], reviewed: dict, protected: set[str]) -
                 )
             ):
                 raise ValueError("unpaired intervention")
+
+
+def comparison_panel(ledger: list[dict]) -> list[dict]:
+    """Freeze 16 edit opportunities from allocation order alone, before replay."""
+    groups = defaultdict(dict)
+    families = {}
+    seen = set()
+    for item in ledger:
+        parent, family, split = item["parent_sha"], item["family"], item["split"]
+        kind = item["intervention_id"]
+        if (
+            split not in {"train", "dev"}
+            or type(item["observed"]) is not bool
+            or families.setdefault(family, split) != split
+            or kind in groups[parent]
+            or item["decision_id"] in seen
+        ):
+            raise ValueError("duplicate or split-crossing allocation")
+        groups[parent][kind] = item
+        seen.add(item["decision_id"])
+    for group in groups.values():
+        if (
+            set(group) != {"first", "second", "compliant", "blocked"}
+            or len({(x["family"], x["observed"], x["split"]) for x in group.values()})
+            != 1
+        ):
+            raise ValueError("inconsistent parent allocation")
+    parents = [group["first"] for group in groups.values()]
+    for split, count in (("train", 6), ("dev", 2)):
+        cohort = [r for r in parents if r["split"] == split]
+        if (
+            sorted(Counter(r["family"] for r in cohort).values()) != [2] * count
+            or sum(r["observed"] for r in cohort) != count
+        ):
+            raise ValueError("incomplete or imbalanced family panel")
+
+    # Alternate the side across parents within each observation condition.
+    # The second pass takes two complementary edits per condition.
+    primary, extra = [], []
+    for observed in (False, True):
+        cohort = [
+            r for r in parents if r["split"] == "train" and r["observed"] == observed
+        ]
+        for i, row in enumerate(cohort):
+            group = groups[row["parent_sha"]]
+            pair = [group["first"], group["second"]]
+            primary.append(pair[i % 2])
+            if i < 2:
+                extra.append(pair[1 - i % 2])
+    return [
+        dict(id=r["decision_id"], parent=r["parent_sha"], family=r["family"])
+        for r in primary + extra
+    ]
