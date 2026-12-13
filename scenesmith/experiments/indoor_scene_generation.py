@@ -1966,6 +1966,10 @@ def _generate_room(
                 render_gpu_id=render_gpu_id,
             )
             try:
+                if os.getenv("SCENEEXPERT_NATURAL_VISIT_ROOT"):
+                    from scenesmith.scene_expert.slow_memory.repair_boundaries import install
+
+                    install(furniture_agent)
                 try:
                     asyncio.run(
                         furniture_agent.add_furniture(

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 CAPTURE_SCHEMA = "sceneexpert.app_dispatch.v2"
+REPAIR_OBSERVER: ContextVar[Any] = ContextVar("repair_observer", default=None)
 _SCOPE: ContextVar[dict[str, str] | None] = ContextVar(
     "routing_dispatch_scope", default=None
 )
@@ -108,6 +109,9 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)
     _write(root, row["case_id"], request_id, "dispatch", row)
+    observer = REPAIR_OBSERVER.get()
+    if observer is not None:
+        observer.request(row)
     # Correlation identifiers only. Never copy authorization headers or bodies.
     for key in (*context, "request_id"):
         request.headers[f"X-SceneExpert-{key.replace('_', '-')}"] = row[key]
@@ -226,18 +230,29 @@ def routed_invocation(path: Path | None, *, stage: str, role: str, event: str):
     """Scope one SDK Runner invocation, including its retries and nested tools."""
     identity = structured_dispatch_identity(path, stage=stage, role=role, event=event)
     with structured_decision(identity):
+        observer = REPAIR_OBSERVER.get()
+        if observer is not None and identity is not None:
+            observer.boundary("before", identity)
         try:
             yield identity["decision_id"] if identity is not None else None
         except BaseException:
             finish_dispatch_decision(identity, completed=False)
             raise
         else:
+            if observer is not None and identity is not None:
+                observer.boundary("runner", identity)
             finish_dispatch_decision(identity, completed=True)
 
 
 def capture_files(output: Path, case_id: str, scene: Path) -> dict[str, str]:
     """Seal actual application files at native arm termination."""
     paths = list((output / "application_dispatch" / case_id).glob("*.json"))
+    observations = output / "repair_boundaries" / case_id
+    if observations.is_dir():
+        paths.extend(observations.glob("*.json"))
+        for name in ("worker_states/returned.json", "bank_admission.json", "worker_inventory.json"):
+            if (output / name).is_file():
+                paths.append(output / name)
     paths.extend((scene / "scene_expert/audit/llm_payloads").glob("*.json"))
     digests = {}
     for path in sorted(set(paths)):

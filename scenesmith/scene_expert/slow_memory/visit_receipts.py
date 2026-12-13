@@ -71,6 +71,14 @@ def seal_native_state(stage: str, path: Path) -> None:
         path=artifact.relative_to(run).as_posix(),
         sha256=hashlib.sha256(data).hexdigest(),
     )
+    if stage == "returned" and "repair_observation" in launch:
+        from .repair_boundaries import asset_hashes
+
+        try:
+            seal["assets"] = asset_hashes(artifact.parents[2], json.loads(data))
+        except Exception as exc:
+            # Loss of attribution must not turn a native delivery into a retry.
+            seal["asset_error"] = type(exc).__name__
     if blend.is_file() and not blend.is_symlink() and blend.stat().st_size:
         with blend.open("rb") as stream:
             seal["blend"] = dict(path=blend.relative_to(run).as_posix(),

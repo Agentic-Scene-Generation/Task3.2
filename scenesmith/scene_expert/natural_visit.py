@@ -219,7 +219,14 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
         if not ((condition == "cold_empty" and not any(active.values()))
                 or (condition == "certified_history" and has_experience)):
             raise ValueError("declared fast condition disagrees with certified memory records")
+    optional = {}
+    if "repair_observation" in plan:
+        from scenesmith.scene_expert.slow_memory.repair_boundaries import check_spec
+
+        check_spec(plan["repair_observation"])
+        optional["repair_observation"] = plan["repair_observation"]
     return dict(
+        **optional,
         fast_condition=condition,
         schema_version=SCHEMA,
         source="natural",
@@ -278,6 +285,16 @@ def dispatch(root, args, plan, sha):
             "scenesmith/scene_expert/slow_memory/repair_edits.py", "scenesmith/scene_expert/group_accounting.py",
             *(f"scenesmith/{stage}_agents/base_{stage}_agent.py" for stage in ("furniture", "wall", "ceiling", "manipuland")),
             "scripts/train_sceneexpert_repair_sft.py", "configurations/experiment/ablation_4c_qwen3_hybrid_memory.yaml",
+        })
+    if "repair_observation" in plan:
+        required.update({
+            "scenesmith/scene_expert/slow_memory/repair_boundaries.py",
+            "scenesmith/scene_expert/slow_memory/repair_edits.py",
+            "scenesmith/agent_utils/stage_working_memory.py",
+            "scenesmith/scene_expert/routing_dispatch.py",
+            "scenesmith/agent_utils/base_stateful_agent.py",
+            "scenesmith/agent_utils/room.py",
+            "scenesmith/agent_utils/house.py",
         })
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
@@ -424,7 +441,11 @@ def dispatch(root, args, plan, sha):
         raise ValueError("approval or actual allocation differs from first visit")
     from scripts.train_sceneexpert_repair_sft import processor_digest
 
-    if processor_digest(model_path(root, plan["processor_path"])) != policy["processor_sha256"]:
+    processor_root = model_path(root, plan["processor_path"])
+    if "repair_observation" in plan:
+        if file_hash(processor_root / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
+            raise ValueError("observation template differs from the assigned processor")
+    if processor_digest(processor_root) != policy["processor_sha256"]:
         raise ValueError("installed processor differs from the frozen policy")
     if any(
         os.getenv(k)

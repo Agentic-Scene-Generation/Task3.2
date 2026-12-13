@@ -82,6 +82,37 @@ def test_frozen_processor_and_vision(record_property):
     )
     assert "pixel_values" in data and int((data["labels"] != -100).sum()) == 3
 
+    # Both calls were issued before any tool return. Keep a single assistant turn.
+    calls = [
+        dict(id="first", type="function", function=dict(
+            name="move_furniture_tool", arguments='{"object_id":"cart_a","x":1.12345,"y":0.0}')),
+        dict(id="second", type="function", function=dict(
+            name="move_furniture_tool", arguments='{"object_id":"cart_b","x":-0.2718,"y":1.0}')),
+    ]
+    row = dict(
+        prompt=[dict(role="system", content="Preserve access."),
+                dict(role="user", content=[
+                    dict(type="image_url", image_url=dict(url=url)),
+                    dict(type="text", text="Memory: check the approach.")])],
+        tools=[dict(type="function", function=dict(name="move_furniture_tool",
+            parameters=dict(type="object", properties=dict(
+                object_id=dict(type="string"), x=dict(type="number"), y=dict(type="number")))))],
+        assistant=dict(role="assistant", content=None, tool_calls=calls),
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    frozen = json.dumps(row)
+    data = encode_response(processor, row)
+    assert json.dumps(row) == frozen and "pixel_values" in data
+    labels = data["labels"][0]
+    ids = labels[labels != -100].tolist()
+    answer = processor.tokenizer.decode(ids)
+    assert ids[-1] == processor.tokenizer.eos_token_id and ids.count(ids[-1]) == 1
+    assert answer.count("move_furniture_tool") == 2
+    assert answer.index("cart_a") < answer.index("1.12345") < answer.index("cart_b") < answer.index("-0.2718")
+    assert "Memory:" not in answer and "tool_response" not in answer
+    assert "check the approach" in processor.tokenizer.decode(data["input_ids"][0][labels == -100])
+    record_property("grouped_vision_response_tokens", len(ids))
+
 
 def test_cpu_adapter_round_trip(tmp_path, record_property):
     import torch
