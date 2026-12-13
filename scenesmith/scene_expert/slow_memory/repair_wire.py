@@ -52,6 +52,20 @@ def _record_return(results: dict, key: tuple[str, str], value) -> None:
     results[key] = value
 
 
+def _ordered_tools(items: list[dict] | None) -> list[dict]:
+    # Preserve every key except a redundant, correctly positioned top-level index.
+    out = []
+    for i, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            raise ValueError("malformed tool echo")
+        data = dict(item)
+        index = data.pop("index", i)
+        if type(index) is not int or index != i:
+            raise ValueError("invalid echoed ordinal")
+        out.append(data)
+    return out
+
+
 def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
     """Bind each result to one issued action. Compare SDK and wire when both exist."""
     issued = [(row["decision_id"], a["id"]) for row in calls for a in row["actions"]]
@@ -62,6 +76,7 @@ def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
         ids = {a["id"] for a in call["actions"]}
         if not ids:
             continue
+        issued_tools = _ordered_tools(call["assistant"].get("tool_calls"))
         decision, prefix = call["decision_id"], call["prompt"]
         n = len(prefix)
         for followup in calls:
@@ -69,10 +84,17 @@ def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
             if followup["decision_id"] != decision or len(messages) < n + 2 or messages[:n] != prefix:
                 continue
             assistant = messages[n]
-            if (assistant.get("role") != "assistant"
-                    or assistant.get("tool_calls") != call["assistant"].get("tool_calls")
-                    or (assistant.get("content") or "") != (call["assistant"].get("content") or "")):
+            if assistant.get("role") != "assistant":
                 continue
+            reply = messages[n + 1]
+            if reply.get("role") != "tool":
+                continue
+            echo = assistant.get("tool_calls") or []
+            if not any(isinstance(a, dict) and a.get("id") in ids for a in echo):
+                continue
+            if (_ordered_tools(echo) != issued_tools
+                    or (assistant.get("content") or "") != (call["assistant"].get("content") or "")):
+                raise ValueError("inconsistent current assistant echo")
             seen = set()
             for message in messages[n + 1:]:
                 if message.get("role") != "tool":
@@ -85,7 +107,7 @@ def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
     return results
 
 
-def read_call(root: Path, dispatch: dict, response: dict) -> dict:
+def read_call(root: Path, dispatch: dict, response: dict, *, audit_attempts: bool = False) -> dict:
     """Recover student-visible input and one complete assistant output; never label a scene."""
     case, rid = dispatch["case_id"], dispatch["request_id"]
     if (
@@ -125,7 +147,8 @@ def read_call(root: Path, dispatch: dict, response: dict) -> dict:
         fn = item["function"]
         args = fn["arguments"]
         args = json.loads(args) if isinstance(args, str) else args
-        if not item.get("id") or item["id"] in seen or not isinstance(args, dict):
+        if (not isinstance(item.get("id"), str) or not item["id"]
+                or (not audit_attempts and item["id"] in seen) or not isinstance(args, dict)):
             raise ValueError("invalid or duplicate assistant tool call")
         seen.add(item["id"])
         move = fn["name"] == "move_furniture_tool"

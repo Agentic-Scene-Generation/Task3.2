@@ -138,7 +138,7 @@ def reviewed_calls(
         if target(*identity):
             if r.get("response_sha256") != response["response_body"]["sha256"]:
                 raise ValueError("application and serving response bytes differ")
-            rows.append(read_call(run, dispatch, response))
+            rows.append(read_call(run, dispatch, response, audit_attempts=True))
     return rows
 
 

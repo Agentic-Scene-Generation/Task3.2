@@ -104,6 +104,8 @@ def prepare_visits(tmp_path, monkeypatch, states, final_layout=None, edit_fixtur
                         agent_trace=dict(tool_results=results)))
                 prompt = [{"role": "user", "content": "repair"}]
                 turns = [(prompt, message)]
+                if callable(wire_case):
+                    turns = wire_case(prompt, message)
                 if wire_case == "history":
                     issued = message["tool_calls"][0]
                     prior = dict(role="tool", tool_call_id=issued["id"], content='{"success": true, "previous": true}')

@@ -85,6 +85,10 @@ def test_dual_state_views_control_export(tmp_path, monkeypatch, condition):
     ("old_query_missing", "unknown", "unknown"), ("old_query_collision", "unknown", "no_edit"),
     ("old_move_collision", "verified_edit", "verified_edit"), ("old_move_missing", "unknown", "unknown"),
     ("conflict", "unknown", None), ("duplicate", "unknown", None),
+    ("echo_conflict", "unknown", None), ("echo_changed", "unknown", None),
+    ("echo_wrong_index", "unknown", None), ("echo_bool_index", "unknown", None),
+    ("echo_ok", "verified_edit", "verified_edit"), ("echo_http", "verified_edit", "verified_edit"),
+    ("same_message_duplicate", "unknown", None),
 ])
 def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited):
     from agents import Agent, function_tool
@@ -113,6 +117,12 @@ def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited)
             value = await tool.on_invoke_tool(SimpleNamespace(tool_call_id=cid), args)
             return action, value
 
+        if mode.startswith("echo_") or mode == "same_message_duplicate":
+            action, out = await invoke(agent.tools[1], "move-1", dict(object_id="chair", x=1.0, y=0.0))
+            if mode == "same_message_duplicate":
+                return [(action, out), (action, out)]
+            action["index"] = 0
+            return [(action, None if mode == "echo_http" else out)]
         if mode in {"move", "old_move_collision", "old_move_missing", "conflict", "duplicate"}:
             action, out = await invoke(agent.tools[1], "move-1", dict(object_id="chair", x=1.0, y=0.0))
             return [(action, None if mode == "old_move_missing" else out)]
@@ -127,12 +137,32 @@ def test_secondary_readonly_audit(tmp_path, monkeypatch, mode, primary, audited)
             pairs.append((dict(id="another", type="function", function=dict(name="other", arguments="{}")), out))
         return pairs
 
+    def sdk_echo(prompt, message):
+        from copy import deepcopy
+
+        echo = deepcopy(message)
+        call, = echo["tool_calls"]
+        call.pop("index")
+        if mode == "echo_changed":
+            call["function"]["arguments"] = '{"object_id":"chair","x":9,"y":0}'
+        if mode in {"echo_wrong_index", "echo_bool_index"}:
+            call["index"] = 1 if mode == "echo_wrong_index" else False
+        content = json.dumps(dict(success=True, object_id="chair"))
+        if mode == "echo_conflict":
+            content = '{"success":false}'
+        reply = dict(role="tool", tool_call_id=call["id"], content=content)
+        return [(prompt, message), (prompt + [echo, reply], dict(role="assistant", content="Done"))]
+
     wire_case = "history" if mode.startswith("old_") else mode
+    if mode.startswith("echo_"):
+        wire_case = sdk_echo
     plan, review = prepare_visits(tmp_path, monkeypatch, ["pass"], edit_fixture=fixture, wire_case=wire_case)
     ledger, = export(tmp_path, plan, review)["ledger"]
     assert (ledger["reach"], ledger["delivery"], ledger["edit_outcome"]) == ("yes", "success", primary)
-    accepted = int(mode in {"query_move", "move", "old_move_collision"})
-    unknown = {"duplicate": 2, "old_move_missing": 1, "conflict": 1}.get(mode, 0)
+    accepted = int(primary == "verified_edit")
+    unknown = 2 if mode in {"duplicate", "same_message_duplicate"} else int(
+        audited is None or mode == "old_move_missing"
+    )
     assert ledger["tool_returns"] == dict(accepted=accepted, rejected=0, unknown=unknown)
     result = audit(tmp_path, plan, review)
     assert result["assigned_train"] == 1
