@@ -169,7 +169,7 @@ def _readings(root, run, pin, event, sample, packet, plan, states, blends, cid):
         )
         _require(state != "unknown", "unknown delivery")
         candidate = any(
-            r["constraint_id"] == cid and r["event_id"] == sample["event_id"]
+            cid in r["constraint_reports"] and r["event_id"] == sample["event_id"]
             for r in summary.get("review_candidates", [])
         )
         findings.append((measures, state, issues, candidate))
@@ -304,12 +304,21 @@ def recover_reviewed_reply(
     measures, delivery, issues, candidate = findings
     fast, slow, reason = eligibility(measures, cid, delivery, issues, candidate)
     anchor_type, approach = _approach(sample, cid)
-    (edit,) = sample["edits"]
-    _require(
-        edit["action"]["arguments"]["object_id"] == sample["pairs"][cid][0]
-        and credit._matches_edit(sample["frames"], edit),
-        "unrelated or ambiguous mutation",
-    )
+    group = len(call["actions"]) > 1
+    if group:
+        _require(
+            fast == "success"
+            and slow
+            and credit.supported_group(sample, sample["pairs"][cid]),
+            "unreviewable group",
+        )
+    else:
+        (edit,) = sample["edits"]
+        _require(
+            edit["action"]["arguments"]["object_id"] == sample["pairs"][cid][0]
+            and credit._matches_edit(sample["frames"], edit),
+            "unrelated or ambiguous mutation",
+        )
     if fast == "failure":
         _require(
             issues == ["returned/" + packet["target_check"]]
@@ -326,7 +335,18 @@ def recover_reviewed_reply(
         cfg = compose(
             config_name="config", overrides=["experiment=scene_rsi_community"]
         ).furniture_agent
-    replay = asyncio.run(replay_move(sample, cfg))
+    if group:
+        from .repair_group import replay_reply_group
+
+        replay = _digest(
+            asyncio.run(
+                replay_reply_group(
+                    sample, call["actions"], sample["edits"], furniture_cfg=cfg
+                )
+            )
+        )
+    else:
+        replay = asyncio.run(replay_move(sample, cfg))
     origin = Origin(
         source="natural",
         namespace=target["namespace"],
@@ -379,9 +399,16 @@ def recover_reviewed_reply(
         review_version=packet["version"],
         signed_by=reviewers,
         idempotency_key=_digest(
-            [terminal_sha, decision_id, request_id, cid, packet["version"]]
+            [
+                terminal_sha,
+                decision_id,
+                request_id,
+                None if group else cid,
+                packet["version"],
+            ]
         ),
-        fast=fast,
+        # The fast writer describes a single move and cannot represent joint effects.
+        fast="diagnostic" if group else fast,
         slow_candidate=slow,
         reason=reason,
     )

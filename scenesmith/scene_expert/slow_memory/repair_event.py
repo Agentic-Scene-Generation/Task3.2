@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
@@ -52,10 +53,14 @@ def sdk_groups(trace: dict) -> list[list[tuple]]:
     return groups
 
 
-def history_counts(root: Path, manifest: Path, sha256: str) -> dict:
-    """Check grouping only, without inventing HTTP turns or adopted states."""
-    counts = Counter()
+def historical_records(
+    root: Path, manifest: Path, sha256: str
+) -> Iterator[tuple[Path, str, dict]]:
+    """Read each pinned SDK invocation once. Never infer a missing decision ID."""
+    seen = set()
     for ref in json.loads(verified_bytes(manifest, sha256))["rows"]:
+        _require(ref["sha"] not in seen, "repeated historical payload")
+        seen.add(ref["sha"])
         path = (root / ref["path"]).resolve()
         _require(
             path.is_relative_to(root.resolve()), "historical reference outside root"
@@ -66,6 +71,13 @@ def history_counts(root: Path, manifest: Path, sha256: str) -> dict:
             == ("furniture", "designer", "request_design_change"),
             "foreign historical role",
         )
+        yield path, ref["sha"], row
+
+
+def history_counts(root: Path, manifest: Path, sha256: str) -> dict:
+    """Check grouping only, without inventing HTTP turns or adopted states."""
+    counts = Counter()
+    for _, _, row in historical_records(root, manifest, sha256):
         counts["invocations"] += 1
         counts["missing_decision_id"] += int(not row.get("decision_id"))
         try:
@@ -196,7 +208,8 @@ def recover_turns(
         actions = calls[n - 1]["actions"] if n else []
         ids = [a["id"] for a in actions]
         _require(
-            Counter(ids) == Counter(cut["completed"]), "outstanding or foreign tool"
+            len(ids) == len(set(ids)) and ids == cut["completed"],
+            "outstanding or foreign tool, duplicate or reordered execution",
         )
         writes = [e for e in edits if e["action"]["id"] in ids]
         _require(
@@ -208,7 +221,14 @@ def recover_turns(
             _require(after == frame, "unobserved state change")
         if n:
             turns.append(
-                dict(call=calls[n - 1], before=frame, runner=after, edits=writes)
+                dict(
+                    call=calls[n - 1],
+                    before=frame,
+                    runner=after,
+                    edits=writes,
+                    completed=cut["completed"],
+                    overlap=cut["overlap"],
+                )
             )
         frame = after
     _require(frame == {k: runner[k] for k in frame}, "runner drift")

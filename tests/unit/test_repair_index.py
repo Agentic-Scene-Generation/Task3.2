@@ -654,6 +654,9 @@ def test_native_four_walls(tmp_path):
                 assert credit["status"] == "retained_tool_change" and len(reports) == 2
                 _late_subject_controls(p, ev, labels, cid, pair)
                 assert len(asyncio.run(rf.replay_move(ev, cfg))) == 64
+                from tests.unit.test_repair_group import check_native_credit
+
+                check_native_credit(ev, cfg, labels, cid, pair)
                 pos = trial.objects["stool_0"].transform.translation()
                 block = _object("obstacle", "table", tuple(pos), (0.35, 0.35, 0.45))
                 trial.objects[block.object_id] = block

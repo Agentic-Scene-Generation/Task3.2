@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,6 +30,17 @@ def _json_object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _move_frame(scene):
+    """Keep observation failures out of the live tool's control flow."""
+    from .repair_index import snapshot
+
+    try:
+        return snapshot(scene, Path(scene.scene_dir))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("No move frame (%s)", type(exc).__name__)
+        return None
+
+
 def journal_edits(agent, scene, directory: Path, decision: str):
     """Observe native tool execution on a per-invocation agent with unchanged tool schemas."""
     active = set()
@@ -50,6 +62,11 @@ def journal_edits(agent, scene, directory: Path, decision: str):
                 if tool.name not in MUTATIONS:
                     return await tool.on_invoke_tool(ctx, arguments)
                 before = _objects(scene)
+                track = (indexed and tool.name == "move_furniture_tool"
+                         and not observer.initial and bool(observer.requests))
+                if track:
+                    rid, ordinal = observer.requests[-1], len(observer.done)
+                    start = _move_frame(scene)
                 output = await tool.on_invoke_tool(ctx, arguments)
                 after = _objects(scene)
                 args, reply = _json_object(arguments), _json_object(output)
@@ -60,6 +77,15 @@ def journal_edits(agent, scene, directory: Path, decision: str):
                            before=before.get(obj) if before is not None else None,
                            after=after.get(obj) if after is not None else None,
                            scene_changed=before != after)
+                if track and start is not None:
+                    from .repair_index import delta
+                    end = _move_frame(scene)
+                    if end is not None:
+                        row["step"] = dict(
+                            request_id=rid, ordinal=ordinal, patch=delta(start, end),
+                            input_sha256=_digest([call_id, tool.name, args]),
+                            result_sha256=_digest(reply),
+                        )
                 publish_once(directory / f"{decision}.{_digest(call_id)}.edit.json", row)
                 return output
             finally:

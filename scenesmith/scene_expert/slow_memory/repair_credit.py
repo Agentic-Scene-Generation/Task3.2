@@ -12,6 +12,7 @@ from scenesmith.scene_expert.prospective_sources import verified_bytes
 
 from .repair_edits import _digest
 from .repair_event import read_event, _require
+from .repair_group import supported_group
 
 PHASES = ("before", "runner", "adopted", "returned", "keep")
 
@@ -268,6 +269,10 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
     edits = event["edits"]
     single = (
         len(edits) == 1
+        and (
+            not event.get("turns")
+            or (len(event["calls"]) == 1 and len(event["calls"][0]["actions"]) == 1)
+        )
         and edits[0]["status"] == "verified_edit"
         and edits[0]["action"]["name"] == "move_furniture_tool"
         and edits[0]["action"]["arguments"]["object_id"] in (subject, anchor)
@@ -288,7 +293,9 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
         status = "already_good" if start else "keep_passes"
     elif not model:
         status = "controller_only" if adopted else "no_tool_gain"
-    elif not single:
+    elif not single and not (
+        len(edits) > 1 and supported_group(event, (subject, anchor))
+    ):
         status = "unresolved_group"
     else:
         status = "retained_tool_change"
@@ -397,6 +404,8 @@ def reply_event(event: dict, ordinal: int) -> dict:
         subsequent=later + event.get("subsequent", []),
         prior=prior,
         edits=turn["edits"],
+        completed=turn.get("completed"),
+        overlap=turn.get("overlap"),
         calls=[turn["call"]],
         event_id=_digest([event["event_id"], ordinal, turn["call"]["request_id"]]),
     )
@@ -490,7 +499,7 @@ def inspect(
                 summary["replies"].append(dict(request_id=rid, relations=measures))
                 if (
                     event["source"] == "natural"
-                    and len(sample["edits"]) == 1
+                    and sample["edits"]
                     and all(
                         not m["protection_failures"]
                         and min(m["tool_delta"], m["total_delta"], m["delivery_delta"])
@@ -498,6 +507,7 @@ def inspect(
                         for m in measures.values()
                     )
                 ):
+                    eligible = {}
                     for cid, m in measures.items():
                         if m["status"] != "retained_tool_change":
                             continue
@@ -505,6 +515,9 @@ def inspect(
                         if veto:
                             m["net_credit_veto"] = veto
                             continue
+                        eligible[cid] = m["measurements"]
+                    if eligible:
+                        cid = min(eligible)
                         summary["review_candidates"].append(
                             dict(
                                 event_id=sample["event_id"],
@@ -514,7 +527,8 @@ def inspect(
                                 constraint_id=cid,
                                 review_sha256=review_sha256,
                                 execution_sha256=_digest(sample["edits"]),
-                                reports=m["measurements"],
+                                reports=eligible[cid],
+                                constraint_reports=eligible,
                                 wire=summary["requests"][i],
                                 bank_status="requires_writer_and_certification",
                                 fast_text=None,
