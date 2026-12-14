@@ -119,18 +119,9 @@ def _json(client: httpx.Client, route: str):
     return response.json()
 
 
-@contextmanager
-def owned_service(
-    log: Path, port: int, session: dict
-) -> Iterator[tuple[httpx.Client, Callable]]:
-    """The process remains bound to the launch, listener, files and live profile."""
-    import psutil
-
-    spec = bundle()
-    files = check_files(ROOT, spec)
-    libraries = dependencies()
-    stamps = {**files, **libraries}
-    argv = [
+def service_command(spec: dict, port: int) -> list[str]:
+    """The launch and the offline reader must agree on the exact Q8 invocation."""
+    return [
         str(SERVER),
         "-m",
         str(ROOT / spec["entry"]),
@@ -144,6 +135,43 @@ def owned_service(
         str(port),
         *ARGS,
     ]
+
+
+def validate_receipt(receipt: dict, session: dict, port: int) -> None:
+    """Check the sealed observations of the owned process without restarting it."""
+    spec = bundle()
+    stamps = receipt["stamps"]
+    parts = {str(ROOT / p["name"]): p["size"] for p in spec["parts"]}
+    require(
+        receipt["identity"] == session
+        and type(receipt["pid"]) is int
+        and receipt["pid"] > 0
+        and receipt["created"] > 0
+        and receipt["cold_seconds"] >= 0
+        and receipt["argv"] == service_command(spec, port)
+        and str(SERVER) in stamps
+        and all(
+            len(stamps[path]) == 5 and stamps[path][2] == size
+            for path, size in parts.items()
+        )
+        and (set(parts) - {str(ROOT / spec["entry"])}) <= set(receipt["observed"])
+        and not receipt.get("fixture"),
+        "incomplete or foreign Q8 service receipt",
+    )
+
+
+@contextmanager
+def owned_service(
+    log: Path, port: int, session: dict
+) -> Iterator[tuple[httpx.Client, Callable]]:
+    """The process remains bound to the launch, listener, files and live profile."""
+    import psutil
+
+    spec = bundle()
+    files = check_files(ROOT, spec)
+    libraries = dependencies()
+    stamps = {**files, **libraries}
+    argv = service_command(spec, port)
     started = time.monotonic()
     with (
         (log / "model.log").open("xb") as out,

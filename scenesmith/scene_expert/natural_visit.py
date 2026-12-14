@@ -61,20 +61,8 @@ def campaign_membership(root: Path, official: dict) -> tuple[dict, dict]:
     return folds, campaigns
 
 
-def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
-    """Reconstruct the draw from frozen registries and the all-fold lineage roster."""
-    from .qwen4.use import development
-    if development(plan):
-        from .qwen4.launch import development_case
-        _, _, case = development_case(root, plan)
-        return plan["target"], case
-    if (
-        plan["schema_version"] != SCHEMA
-        or plan["arm_order"] != ["base"]
-        or plan["dataset_namespace"] != "sceneeval500"
-        or not _safe_id(plan["pair_id"])
-    ):
-        raise ValueError("expected one natural SceneEval TRAIN base visit")
+def _reviewed_frame(root: Path, plan: dict) -> tuple:
+    """Reopen the original campaigns, family decisions, consumed layouts and donors."""
     rows = official_rows(root / SOURCE)
     official = {r["ID"]: r for r in rows}
     cohort = bound_json(root, plan["cohort_manifest"], "pre-outcome assignment frame")
@@ -185,6 +173,37 @@ def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
         raise ValueError(
             "frozen family-first frame differs from reconstructed candidates"
         )
+    return rows, cohort, lineage, parents
+
+
+def historical_protection(root: Path, baseline: dict) -> list[str]:
+    """Reproduce a frozen natural frame without selecting a new training visit."""
+    if baseline["schema_version"] != SCHEMA or baseline["purpose"] != "natural_first_visit":
+        raise ValueError("expected a frozen natural baseline")
+    *_, parents = _reviewed_frame(root, baseline)
+    if sorted(parents) != baseline["target"]["protected_geometry_sha256"]:
+        raise ValueError("inconsistent historical protection")
+    return sorted(parents)
+
+
+def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
+    """Reconstruct the draw from frozen registries and the all-fold lineage roster."""
+    from .qwen4.use import development
+    if development(plan):
+        from .qwen4.launch import development_case
+        _, _, case = development_case(root, plan)
+        return plan["target"], case
+    if (
+        plan["schema_version"] != SCHEMA
+        or plan["arm_order"] != ["base"]
+        or plan["dataset_namespace"] != "sceneeval500"
+        or not _safe_id(plan["pair_id"])
+    ):
+        raise ValueError("expected one natural SceneEval TRAIN base visit")
+    rows, cohort, lineage, parents = _reviewed_frame(root, plan)
+    official = {r["ID"]: r for r in rows}
+    frame = cohort["eligible_by_family"]
+    formal = plan["purpose"] == "natural_first_visit"
     rng = random.Random(cohort["seed"])
     family = rng.choice(sorted(frame))
     key = rng.choice(frame[family])
@@ -307,6 +326,40 @@ def assignment_for(plan: dict, sha: str, target: dict) -> dict:
     )
 
 
+def visit_command(root: Path, plan: dict, sha: str, bank: Path, policy: dict,
+                  admission: bytes, use: bool) -> tuple:
+    """Compose the five-stage argv and environment without activating the service."""
+    if not admission:
+        raise ValueError("missing bank admission for visit command")
+    port = plan["service"]["port"]
+    if type(port) is not int or not 0 < port < 65536:
+        raise ValueError("invalid backend port")
+    runtime = dict(
+        base_endpoint=f"http://127.0.0.1:{port}/v1",
+        base_model_alias=policy["base_model"],
+    )
+    frozen = dict(
+        pair_id=plan["pair_id"],
+        runtime=runtime,
+        case_ids=[plan["target"]["case_id"]],
+        memory=bank / "manifest.json",
+        registry=root / SOURCE,
+        scene_rsi_release=True,
+        arm_order=["base"],
+        start_mode="text",
+        dimension=Q8_INFERENCE if use else NATURAL_VISIT,
+        base=None,
+        bank_admission=admission,
+    )
+    cmd, env, output = _command(root, frozen, "base", sha)
+    # scene_rsi_community appends ablation_4c to the configured memory root.
+    env["SCENEEXPERT_MEMORY_DIR"] = str(bank.parent)
+    env["SCENEEXPERT_MODEL_ID"] = policy["base_model"]
+    env["SCENEEXPERT_CHAT_COMPLETIONS_STREAM"] = "false"
+    env["SCENEEXPERT_NATURAL_VISIT_ROOT"] = str(output)
+    return cmd, env, output
+
+
 def dispatch(root, args, plan, sha):
     from scenesmith.scene_expert.bank_admission import (
         certified_plan_bytes,
@@ -374,7 +427,9 @@ def dispatch(root, args, plan, sha):
     if use:
         required.add("scenesmith/scene_expert/qwen4/use.py")
     if dev:
-        required.add("scenesmith/scene_expert/qwen4/preview.py")
+        required.update({"scenesmith/scene_expert/qwen4/preview.py",
+                         "scenesmith/scene_expert/qwen4/q8.json",
+                         "scenesmith/scene_expert/qwen4/protection.py"})
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
     for ref in plan["source_files"]:
@@ -401,32 +456,7 @@ def dispatch(root, args, plan, sha):
     admission = certified_plan_bytes(root, plan, assigned)
     if policy["fast_sha256"] != digest(plan["memory_sha256"]):
         raise ValueError("base policy and frozen fast bank differ")
-    port = plan["service"]["port"]
-    if type(port) is not int or not 0 < port < 65536:
-        raise ValueError("invalid backend port")
-    runtime = dict(
-        base_endpoint=f"http://127.0.0.1:{port}/v1",
-        base_model_alias=policy["base_model"],
-    )
-    frozen = dict(
-        pair_id=plan["pair_id"],
-        runtime=runtime,
-        case_ids=list(assigned),
-        memory=bank / "manifest.json",
-        registry=root / SOURCE,
-        scene_rsi_release=True,
-        arm_order=["base"],
-        start_mode="text",
-        dimension=Q8_INFERENCE if use else NATURAL_VISIT,
-        base=None,
-        bank_admission=admission,
-    )
-    cmd, env, output = _command(root, frozen, "base", sha)
-    # scene_rsi_community appends ablation_4c to the configured memory root.
-    env["SCENEEXPERT_MEMORY_DIR"] = str(bank.parent)
-    env["SCENEEXPERT_MODEL_ID"] = policy["base_model"]
-    env["SCENEEXPERT_CHAT_COMPLETIONS_STREAM"] = "false"
-    env["SCENEEXPERT_NATURAL_VISIT_ROOT"] = str(output)
+    cmd, env, output = visit_command(root, plan, sha, bank, policy, admission, bool(use))
     if (
         type(plan["minimum_free_bytes"]) is not int
         or plan["minimum_free_bytes"] <= 0

@@ -158,6 +158,10 @@ def seal_paths(output: Path) -> dict:
             "q4_bank_after.json",
             "q4_delivery.json",
             "policy_run_receipt.json",
+            # These exist even when no repair boundary was entered.
+            "worker_states/returned.json",
+            "bank_admission.json",
+            "worker_inventory.json",
             "worker_states/final.json",
             "q4_service/service.json",
             "allocation.json",
@@ -381,7 +385,7 @@ def seal_bank(
     )
 
 
-def finish(output: Path, launch: dict) -> None:
+def finish(output: Path, launch: dict, *, root: Path | None = None) -> None:
     """Close the Worker index and pin the actual furniture and final room assets."""
     from .audit import reconcile
     from ..slow_memory.repair_boundaries import asset_hashes
@@ -398,6 +402,14 @@ def finish(output: Path, launch: dict) -> None:
         require(set(blends) == set(SUFFIX), "missing native blend inputs")
     room = (output / _json(output / "worker_states/returned.json")["path"]).parents[2]
     house = _json(output / _json(output / "worker_states/final.json")["path"])
+    if launch["source"] == "development":
+        from .protection import check_delivery
+
+        require(root is not None, "missing development source root")
+        plan = _json(output / "visit_plan.json")
+        require(file_sha(output / "visit_plan.json") == launch["plan_sha256"]
+                and launch["target"] == plan["target"], "changed development plan")
+        check_delivery(root, plan, house)
     (state,) = house["rooms"].values()
     record(
         output / "q4_delivery.json",
@@ -611,7 +623,7 @@ def execute(
             all(paths[k].is_file() for k in ("status", "trace", "render")),
             "incomplete final evidence",
         )
-        finish(output, launch)
+        finish(output, launch, root=root)
         error = None
     except Exception as exc:
         error = type(exc).__name__

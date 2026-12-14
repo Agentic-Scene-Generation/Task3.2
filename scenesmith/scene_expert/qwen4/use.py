@@ -33,6 +33,7 @@ def scope(plan: dict) -> str:
 def development_target(root: Path, plan: dict) -> tuple:
     """Verify the independent roster, then rerun the frozen historical collision check."""
     from .preview import preview
+    from .protection import reviewed
 
     roster = bound_json(root, plan["cohort_manifest"], "paired development roster")
     require(
@@ -77,14 +78,10 @@ def development_target(root: Path, plan: dict) -> tuple:
         geometry_source="fresh_text",
         prompt_sha256=entry["prompt_sha256"],
         raw_row_sha256=row_sha256(row),
-        protected_geometry_sha256=roster["protected_geometry_sha256"],
+        protected_geometry_sha256=reviewed(root, roster),
     )
     require(
-        target == plan["target"]
-        and isinstance(target["protected_geometry_sha256"], list)
-        and all(
-            re.fullmatch("[0-9a-f]{64}", x) for x in target["protected_geometry_sha256"]
-        ),
+        target == plan["target"],
         "wrong development target",
     )
     return root / SOURCE, key, AssignedCase(index, row["Description"])

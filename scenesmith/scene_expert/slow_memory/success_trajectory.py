@@ -365,8 +365,30 @@ def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
             "execution evidence differs from reviewed calls",
         )
     require(file_sha(run / "policy_exit.json") == ref["sha256"], "changed terminal")
+    if launch["source"] == "development":
+        from ..qwen4.protection import check_delivery
+        from ..qwen4.service import validate_receipt
+        from .visit_receipts import checkpoint_evidence, SUFFIX
+
+        require(use and use["use"]["source"] == "development"
+                and inventory["offline"] is False and inventory["missing"] == []
+                and inventory["service_sha256"] == seals["q4_service/service.json"],
+                "missing development service evidence")
+        service = json.loads(verified_bytes(run / "q4_service/service.json",
+                                            inventory["service_sha256"]))
+        validate_receipt(service, launch["identity"], plan["service"]["port"])
+        require(service["identity"] == launch["identity"] == inventory["identity"],
+                "foreign development service")
+        states, blends = checkpoint_evidence(root, run, launch)
+        require(set(states) == set(blends) == set(SUFFIX), "missing development checkpoints")
+        fingerprint = check_delivery(root, plan, original(root, states["final"]))
+        seal = json.loads(verified_bytes(run / "worker_states/final.json",
+                                        seals["worker_states/final.json"]))
+        require(seal["geometry_version"] == SHELL_VERSION
+                and seal["generated_geometry_sha256"] == fingerprint,
+                "unverified development geometry")
     return dict(
-        complete=inventory["offline"] is False and launch["source"] == "natural",
+        complete=inventory["offline"] is False and launch["source"] in {"natural", "development"},
         stage_counts=counts,
         splits=splits,
         trainable=False,
@@ -460,13 +482,15 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                         evidence = visit_evidence(root, run, launch, item, decision, inventory, calls, closed)
                         evidence["trainable"] = evidence["trainable"] and _training_permitted(plan, review, item, behavior, decision, launch, inventory)
                         stage_counts = evidence["stage_counts"]
-                        inventory_complete = evidence["complete"]
-                        if closed and (inventory_complete or "q4_visit" in launch):
+                        if closed and (evidence["complete"] or "q4_visit" in launch):
                             from scenesmith.scene_expert.slow_memory.repair_edits import trajectory_edits
                             seals = json.loads((run / "policy_exit.json").read_bytes())["application_artifact_sha256"][case]
                             edit_outcome = trajectory_edits(calls, results, run, case, seals)
+                        inventory_complete = evidence["complete"]
                     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
                         errors.append(str(exc))
+                if item["split"] == "development" and not inventory_complete:
+                    raise ValueError("incomplete development execution")
                 if reach == "no" and (errors or not inventory_complete):
                     reach = "unknown"
                 measured = (
@@ -504,6 +528,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 )
         except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
             errors.append(str(exc))
+        if item["split"] == "development" and not inventory_complete:
+            state = reach = edit_outcome = "unknown"
+            reason = "missing or unverified development execution"
         if eligible:
             examples.append(
                 dict(
@@ -563,6 +590,10 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         if aid in overlaps:
             row["integrity_errors"].append("generated geometry overlaps another allocation or protected source")
             row.update(sft_eligible=False, calls=0)
+            if row["split"] == "development":
+                row.update(delivery="unknown", reason="protected geometry overlap")
+        if row["split"] == "development":
+            row["execution"] = "complete" if row["inventory_complete"] else "unknown"
         if row["assignment_id"] in repeated:
             row["integrity_errors"].append("duplicated original response")
             row.update(sft_eligible=False, calls=0)

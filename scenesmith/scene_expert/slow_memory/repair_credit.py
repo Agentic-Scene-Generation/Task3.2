@@ -183,8 +183,8 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
     identities = set()
     values = {}
     damage = []
-    natural = event["source"] == "natural"
-    if natural:
+    native = event["source"] in {"natural", "development"}
+    if native:
         _require(
             event.get("pairs", {}).get(cid) == (subject, anchor),
             "missing or changed bound instance",
@@ -241,7 +241,7 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
         identities.add(tuple(ids))
         stamp = _stamp(event, frame, cid, (subject, anchor))
         if stamp not in cache:
-            cache[stamp] = native_report(event, key) if natural else m["report"]
+            cache[stamp] = native_report(event, key) if native else m["report"]
         report = cache[stamp]
         actual = _report_hash(report)
         supplied = _report_hash(m["report"])
@@ -303,7 +303,7 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
         status=status,
         values=values,
         measurements=references,
-        measurer=MEASURER if natural else "fixture",
+        measurer=MEASURER if native else "fixture",
         tool_delta=model - start,
         controller_delta=adopted - model,
         total_delta=adopted - start,
@@ -366,7 +366,7 @@ def _absent_at_start(event: dict) -> None:
     """Only a provably later first appearance permits a noncomparable invocation."""
     constraints = event["spec"]["constraints"]
     _require(
-        len(constraints) == 1 and event["source"] == "natural", "ambiguous absence"
+        len(constraints) == 1 and event["source"] in {"natural", "development"}, "ambiguous absence"
     )
     (cid,) = constraints
     subject, anchor = event["pairs"][cid]
@@ -457,7 +457,7 @@ def inspect(
         verdict = json.loads(verified_bytes(review, review_sha256))
         summary["review_sha256"] = review_sha256
         constraints = event["spec"]["constraints"]
-        if event["source"] == "natural":
+        if event["source"] in {"natural", "development"}:
             _require(
                 constraints
                 and len(constraints) == len(event["bindings"])

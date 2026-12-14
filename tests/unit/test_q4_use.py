@@ -192,6 +192,10 @@ def test_development_route(tmp_path, monkeypatch):
     root = Path(os.environ.get("Q4_HISTORY_ROOT", Path(__file__).resolve().parents[2]))
     with pytest.raises(ValueError):
         launch.development_case(root, plan)
+    # This isolated routing vector has no signed history. Real files are exercised
+    # separately in test_q4_protection without replacing the reader.
+    from scenesmith.scene_expert.qwen4 import protection
+    monkeypatch.setattr(protection, "reviewed", lambda root, r: r["protected_geometry_sha256"])
     inputs["fixture"] = roster
     if "Q4_HISTORY_ROOT" not in os.environ:
         from scenesmith.scene_expert.qwen4 import preview

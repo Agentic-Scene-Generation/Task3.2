@@ -304,7 +304,13 @@ def check_native_credit(original, cfg, labels, cid, pair):
         measurements=labels,
     )
     cache = {}
-    assert cr._measure(ev, row, cid, cache)["status"] == "retained_tool_change"
+    natural = cr._measure(ev, row, cid, cache)
+    assert natural["status"] == "retained_tool_change"
+    development = dict(ev, source="development")
+    assert cr._measure(development, row, cid) == natural
+    assert natural["measurer"] == cr.MEASURER
+    with pytest.raises(ValueError, match="bound instance"):
+        cr._measure(dict(development, pairs={}), row, cid)
     report = asyncio.run(
         group.replay_reply_group(
             ev, ev["calls"][0]["actions"], ev["edits"], furniture_cfg=cfg
