@@ -128,7 +128,22 @@ class Runtime:
         self.closed = False
         self.sync = self.aio = None
 
-    def attach_repair(self, branch: dict) -> None:
+    def record_receiver(self, identity: dict) -> None:
+        """Enable ephemeral recording for a dedicated offline receiver."""
+        from .joint import ordered_digest
+
+        require(
+            self.arm == "H"
+            and self.run == identity["session"]
+            and not self.closed
+            and self.sync is None,
+            "receiver session",
+        )
+        self.receiver_pin = ordered_digest(identity)
+        self.turns = []
+        self.filters = []
+
+    def attach_repair(self, branch: dict, batch) -> None:
         """Bind a read-only arm before the first repair request, never to the planner."""
         from pathlib import Path
 
@@ -161,6 +176,8 @@ class Runtime:
                 slot=digest(branch["slot"]),
                 rejections=branch["rejections"],
             )
+        batch.attach(self, branch)
+        self.batch = batch
         self.repair = dict(branch)
         self.slot = branch["slot"]
         self.repair_seen = False
@@ -185,10 +202,13 @@ class Runtime:
             and os.getenv("SCENERSI_B_WORKER") == self.run,
             "unapproved network",
         )
+        self.mock = transport is not None
         options = dict(base_url=BASE, api_key=key, max_retries=0, timeout=90)
         http = dict(trust_env=False, follow_redirects=False, transport=transport)
 
         async def before(req: Any) -> None:
+            if hasattr(self, "batch"):
+                await self.batch.stage(self, req)
             self.before(req)
 
         async def after(resp: Any) -> None:
@@ -255,7 +275,7 @@ class Runtime:
         finally:
             _decision.reset(token)
 
-    def before(self, req: Any) -> None:
+    def before(self, req: Any, *, check_only: bool = False) -> None:
         reject_overlap()
         ident = _decision.get()
         require(ident and current() is self and not self.closed, "unbound request")
@@ -290,7 +310,8 @@ class Runtime:
                 and ordered_digest(body.get("tools", [])) == self.repair["tools"],
                 "changed repair input",
             )
-            self.repair_seen = True
+            require(check_only or self.batch.ready.is_set(), "unstaged branch")
+            self.repair_seen = not check_only
         if self.mode == "joint":
             require(
                 not body.get("tools")
@@ -332,6 +353,7 @@ class Runtime:
                 delivery_sha=digest(self.delivery) if delivered else None,
                 slot_sha=digest(self.slot) if visible else None,
             ),
+            check_only=check_only,
         )
         req.extensions["astra_seq"] = seq
 
@@ -341,6 +363,8 @@ class Runtime:
         require(resp.status_code == 200, "http " + str(resp.status_code))
         body = parse(resp.request.content)
         reply = parse(resp.content)
+        if hasattr(self, "turns") and self.mock:
+            self.turns.append((resp.request.content.decode(), reply))
         _, calls, usage = decode(body, reply)
         self.ledger.settle(seq, reply, usage, resp.headers.get("x-request-id"), calls)
         ident = _decision.get()
@@ -498,7 +522,12 @@ def filter_history(runtime: Runtime, filterer: Any, data: Any) -> Any:
     result = filterer(data)
     for item in result.input:
         if isinstance(item, dict) and item.get("type") == "function_call_output":
-            runtime.filtered[item["call_id"]] = digest(item["output"])
+            cid = item["call_id"]
+            runtime.filtered[cid] = digest(item["output"])
+            if hasattr(runtime, "filters"):
+                runtime.filters.append(
+                    [cid, runtime.results[cid], runtime.filtered[cid]]
+                )
     return result
 
 

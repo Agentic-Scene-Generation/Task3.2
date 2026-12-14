@@ -425,7 +425,11 @@ def _read_only(root, agent, tools):
     ):
         obs["front_gap"] = gap
         history[0]["content"][-1]["text"] = json.dumps(obs, sort_keys=True)
-        plan = bank.design("misaligned_front", "MPH", size, control)
+        binding = "Subject %s, anchor %s. " % bank.endpoints(spec)
+        plan = bank.design("misaligned_front", "MPH", size, control, binding)
+        branch_budget = dict(
+            limits(), input=200000, per_input=100000, cost=1000000, context=110000
+        )
         r = dict(
             allocation([obs]),
             task="467",
@@ -444,7 +448,7 @@ def _read_only(root, agent, tools):
                 images=list(map(ordered_digest, images)),
                 tools=tools,
                 directory=str(root.parent / (trial + k)),
-                budget=limits(),
+                budget=branch_budget,
             )
         bad = deepcopy(r)
         bad["points"]["H"]["images"].reverse()
@@ -466,11 +470,15 @@ def _read_only(root, agent, tools):
             fork["reached"] and fork["read_only"] and list(fork["arms"]) == list("MPH")
         )
         received = {}
-        for k, branch in fork["arms"].items():
+        from scenesmith.scene_expert.astra.fork import Batch
+
+        batch = Batch(fork, len)
+
+        async def dispatch(k, branch):
             path = Path(branch["directory"])
             path.mkdir()
-            rt = Runtime(Ledger(path / "wire.db", limits()), k, k)
-            rt.attach_repair(branch)
+            rt = Runtime(Ledger(path / "wire.db", branch_budget), k, k)
+            rt.attach_repair(branch, batch)
 
             def receive(req):
                 received[k] = json.loads(req.content)
@@ -483,16 +491,16 @@ def _read_only(root, agent, tools):
                     ),
                     tracing_disabled=True,
                 )
-                asyncio.run(
-                    Runner.run(
-                        agent.clone(instructions="Use only visible information."),
-                        input=deepcopy(history),
-                        run_config=config,
-                        max_turns=1,
-                    )
+                await Runner.run(
+                    agent.clone(instructions="Use only visible information."),
+                    input=deepcopy(history),
+                    run_config=config,
+                    max_turns=1,
                 )
-                asyncio.run(rt.aio.close())
+                await rt.aio.close()
             assert rt.repair_seen
+
+        asyncio.run(batch.run(dispatch))
         assert received["H"]["input"] == history
         for k in "PM":
             ref = deepcopy(received["H"])

@@ -351,6 +351,7 @@ def main() -> None:
             class Checks:
                 def __init__(self):
                     self.passed = []
+                    self.fork_audit = None
                     self.skipped = []
                     self.failed = []
 
@@ -361,6 +362,10 @@ def main() -> None:
                         self.failed.append(report.nodeid)
                     elif report.when == "call":
                         self.passed.append(report.nodeid)
+                        if report.nodeid.endswith("test_astra_fork.py::test_receivers"):
+                            self.fork_audit = parse(
+                                dict(report.user_properties)["fork_audit"]
+                            )
 
             checks = Checks()
             rc = pytest.main(
@@ -380,6 +385,7 @@ def main() -> None:
             )
             require(
                 rc == 0
+                and checks.fork_audit is not None
                 and not checks.skipped
                 and not checks.failed
                 and any(

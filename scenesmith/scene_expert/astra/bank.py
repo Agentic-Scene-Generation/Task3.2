@@ -282,21 +282,31 @@ def branch_points(points: dict) -> str:
 
 
 def design(
-    condition: str, order: str, slot_bytes: int, control: str = "generic"
+    condition: str,
+    order: str,
+    slot_bytes: int,
+    control: str = "generic",
+    binding: str = "",
 ) -> dict:
     """Pin this common intervention policy before allocating independent branches."""
     require(
         condition in ("misaligned_front", "peer_visible", "support_pending")
+        and (
+            condition != "misaligned_front"
+            or (isinstance(binding, str) and binding.strip())
+        )
         and sorted(order) == sorted("HPM")
         and type(slot_bytes) is int
-        and slot_bytes >= len(PROGRAM.encode())
+        and slot_bytes >= len((binding + PROGRAM).encode())
         and (
             control == "generic"
             or (
                 control == "geometry"
                 and condition == "misaligned_front"
                 and slot_bytes
-                >= max(len((m + " " + GUIDE).encode()) for m in (EXTEND, REDUCE))
+                >= max(
+                    len((binding + m + " " + GUIDE).encode()) for m in (EXTEND, REDUCE)
+                )
             )
         ),
         "invalid allocation",
@@ -306,6 +316,10 @@ def design(
         order=order,
         slot_bytes=slot_bytes,
         control=control,
+        binding=binding,
+        longest=max(
+            len((binding + m + " " + GUIDE).encode()) for m in (EXTEND, REDUCE)
+        ),
         program=digest([PROGRAM, EXTEND, REDUCE, GUIDE]),
         schema=VERSION,
         trigger="first_public_observation",
@@ -318,7 +332,11 @@ def trigger(plan: dict, pin: str, points: dict, observations: list) -> dict:
         digest(plan) == pin
         and plan
         == design(
-            plan["condition"], plan["order"], plan["slot_bytes"], plan["control"]
+            plan["condition"],
+            plan["order"],
+            plan["slot_bytes"],
+            plan["control"],
+            plan["binding"],
         ),
         "changed allocation",
     )
@@ -483,6 +501,7 @@ def repair_fork(root: Path, version: str, receiver: dict) -> dict:
     )
     subject, anchor = endpoints(receiver["spec"])
     binding = f"Subject {subject}, anchor {anchor}. "
+    require(binding == plan["binding"], "unbound control")
     trigger_info = trigger(
         plan, receiver["plan_pin"], receiver["points"], receiver["observations"]
     )

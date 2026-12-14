@@ -535,7 +535,9 @@ def test_publish_reload(tmp_path, simulated_move):
 
 
 def allocation(observations):
-    plan = bank.design("misaligned_front", "MPH", 350)
+    plan = bank.design(
+        "misaligned_front", "MPH", 350, binding="Subject laundry_cart, anchor dryer. "
+    )
     points = {
         k: dict(
             dict.fromkeys(bank.FIELDS, "shared"),

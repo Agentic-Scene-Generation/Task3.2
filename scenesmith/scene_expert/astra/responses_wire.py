@@ -225,6 +225,7 @@ class Ledger:
     """One arm, including child processes. Prices are integer micro-units per token."""
 
     def __init__(self, path: Path, limits: dict):
+        self.prior = []
         self.path = path
         self.limits = limits
         require(
@@ -292,11 +293,11 @@ class Ledger:
             + p["extras"]
         )
 
-    def reserve(self, body: dict, identity: dict) -> int:
+    def reserve(self, body: dict, identity: dict, *, check_only: bool = False) -> int:
         p = self.limits
         validate_body(body, p["per_output"])
         with self.transaction() as db:
-            rows = self.records(db)
+            rows = self.prior + self.records(db)
             sent = [r for r in rows if r["kind"] == "sent"]
             done = [r for r in rows if r["kind"] == "settled"]
             require(
@@ -318,6 +319,8 @@ class Ledger:
                 "role budget",
             )
             seq = len(sent) + 1
+            if check_only:
+                return seq
             self.log(
                 db,
                 "sent",
@@ -335,7 +338,7 @@ class Ledger:
     ) -> None:
         i, o, c = usage
         with self.transaction() as db:
-            rows = self.records(db)
+            rows = self.prior + self.records(db)
             sent = next(r for r in rows if r.get("seq") == seq and r["kind"] == "sent")
             require(
                 not any(
