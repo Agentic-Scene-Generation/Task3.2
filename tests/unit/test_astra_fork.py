@@ -321,30 +321,32 @@ def test_receivers(tmp_path, room, monkeypatch, record_property):
     assert plan(missing)["rank"] == empty["rank"]
 
 
-async def _paired(room, dx=0.15):
+async def _paired(room, dx=0.15, future=0.65):
     """Two independent native source replays with one fixed synthetic continuation."""
     from scenesmith.furniture_agents.tools.scene_tools import SceneTools
     from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
 
     build, cfg = room
-    pair = {}
-    start = None
+    paths = {}
+    initial = None
     for label in ("near", "far"):
-        scene = build("source" + str(dx) + label, dx)
+        scene = build("source" + str(dx) + label + str(future), dx)
 
         def read():
             return SceneTools(scene, cfg)._get_current_scene_impl()
 
-        initial = read()
-        if start is None:
-            start = initial
-        assert initial == start
+        start = read()
         hist = [
             dict(
                 role="user",
                 content=[dict(type="input_text", text=json.dumps(public(dx)))],
             ),
-            dict(type="function_call", name="get_current_scene_state", call_id="q"),
+            dict(
+                type="function_call",
+                name="get_current_scene_state",
+                call_id="q",
+                arguments="{}",
+            ),
             dict(type="function_call_output", call_id="q", output=start),
         ]
         v = shadow.observe(hist, ROLES)
@@ -353,51 +355,239 @@ async def _paired(room, dx=0.15):
             "move_furniture_tool"
         ]
 
-        async def move(oid, x, y):
-            out = json.loads(
+        def frame():
+            world = {}
+            for key in ("subject", "anchor", "peer"):
+                obj = scene.objects[key]
+                world[key] = [v.tolist() for v in obj.compute_world_bounds()]
+            return dict(unit="m", state=read(), world=world)
+
+        if initial is None:
+            initial = frame()
+        assert initial["state"] == start and frame() == initial
+        steps = paths[label] = []
+        for actor, oid, x, y in (
+            ("program_fixture", "subject", pt["x"], pt["y"]),
+            ("script_fixture", "peer", dx + 0.56, future),
+        ):
+            cid = f"{future}-{label}-{oid}"
+            args = dict(object_id=oid, x=x, y=y, yaw=0.0)
+            pre = digest(frame())
+            reply = json.loads(
                 await tool.on_invoke_tool(
-                    SimpleNamespace(context=None, tool_call_id=oid),
-                    json.dumps(dict(object_id=oid, x=x, y=y, yaw=0.0)),
+                    SimpleNamespace(context=None, tool_call_id=cid), json.dumps(args)
                 )
             )
-            assert out["success"] and out["object_id"] == oid
-            rows = {
-                o["object_id"]: shadow._rect(o) for o in json.loads(read())["objects"]
-            }
-            assert rows[oid][:2] == pytest.approx((x, y))
-            return rows, digest(out)
+            steps.append(
+                dict(
+                    id=cid,
+                    pre=pre,
+                    tool=tool.name,
+                    actor=actor,
+                    args=args,
+                    reply=reply,
+                    post=frame(),
+                )
+            )
+    from scenesmith.scene_expert.astra.continuation import rebuild
 
-        placed, receipt = await move("subject", pt["x"], pt["y"])
-        assert all(placed[k] == v["boxes"][k] for k in v["preserve"])
-        assert shadow._distance(placed["subject"], placed["anchor"]) == pytest.approx(
-            pt["gap"]
-        )
-        later, follow = await move("peer", dx + 0.56, 0.55)
-        assert (
-            later["subject"] == placed["subject"]
-            and later["anchor"] == placed["anchor"]
-        )
-        clearance = shadow._distance(later["peer"], later["subject"])
-        assert clearance >= 0
-        pair[label] = dict(
-            accepted=True,
-            damage=False,
-            writer="fixture",
-            immediate=pt["cost"],
-            normalized_gap=pt["gap"] / 0.6,
-            branch="program" if label == "near" else "alternative",
-            pre=digest(start),
-            receipt=receipt,
-            follow=follow,
-            clearance=clearance,
-            adopted=None,
-            delivered=None,
-            future_loss=int(clearance < public()["passage"]),
-        )
+    witness = dict(contract=public(dx), initial=initial, paths=paths)
     return dict(
-        fixture=True,
-        family="source",
-        geometry="room1",
-        pair=pair,
-        signature=v["signature"],
+        fixture=True, family="source", geometry="room1", **witness, **rebuild(**witness)
+    )
+
+
+def test_continuations(tmp_path, room, record_property):
+    """Only public text and state returns are available at the decision point."""
+    import csv
+    from scenesmith.furniture_agents.tools.scene_tools import SceneTools
+    from scenesmith.furniture_agents.tools.vision_tools import VisionTools
+    from scenesmith.scene_expert.astra import run
+    from scenesmith.scene_expert.astra.visible import coverage
+    from scenesmith.scene_expert.astra.continuation import verified
+
+    build, cfg = room
+    with run.CSV.open(encoding="utf-8-sig", newline="") as f:
+        prompts = {
+            r["ID"]: r["Description"]
+            for r in csv.DictReader(f)
+            if r["ID"] in run.SOURCES
+        }
+    reports = {}
+    for case, terms in run.SOURCES.items():
+        scene = build("public" + case)
+        for key, term in zip(("subject", "anchor"), terms[:2]):
+            scene.objects[key].description = term
+        tool = SceneTools(scene, cfg).tools["get_current_scene_state"]
+        allowed = {tool.name}
+        hist = [dict(role="user", content=prompts[case])]
+        assert coverage(hist, terms, allowed)["action"] == "observe"
+        for cid in ("first", "latest"):
+            state = asyncio.run(
+                tool.on_invoke_tool(
+                    SimpleNamespace(context=None, tool_call_id=cid), "{}"
+                )
+            )
+            hist.extend(
+                [
+                    dict(
+                        type="function_call",
+                        name=tool.name,
+                        call_id=cid,
+                        arguments="{}",
+                    ),
+                    dict(type="function_call_output", call_id=cid, output=state),
+                ]
+            )
+        auxiliary = VisionTools(scene, None, cfg, None).tools["check_reachability"]
+        enhanced = allowed | {auxiliary.name}
+        assert coverage(hist, terms, enhanced)["next_observations"] == [auxiliary.name]
+        summary = asyncio.run(
+            auxiliary.on_invoke_tool(
+                SimpleNamespace(context=None, tool_call_id="access"), "{}"
+            )
+        )
+        assert isinstance(summary, str) and summary.startswith("Room ")
+        enriched = hist + [
+            dict(
+                type="function_call",
+                name=auxiliary.name,
+                call_id="access",
+                arguments="{}",
+            ),
+            dict(type="function_call_output", call_id="access", output=summary),
+        ]
+        record = reports[case] = coverage(enriched, terms, enhanced)
+        assert record["auxiliary_returns"][auxiliary.name] == summary
+        assert record["unverified_proposal"]["executable"] is False
+        assert record["unverified_proposal"]["move_lateral_m"] == pytest.approx(-0.8)
+        assert record["bindings"] == ROLES and record["direction"] == [0, 1], record
+        assert record["state"]["call"] == "latest" and record["action"] == "abstain"
+        assert not record["choices"] and record["interval"] is None
+        assert coverage(hist[:-1], terms, allowed)["missing"] == [
+            "invalid_public_prefix"
+        ]
+        assert coverage(hist + hist[-2:], terms, allowed)["missing"] == [
+            "invalid_public_prefix"
+        ]
+        dirty = hist + [
+            dict(type="function_call", name="move_furniture_tool", call_id="edit"),
+            dict(type="function_call_output", call_id="edit", output="ok"),
+        ]
+        assert "fresh_state" in coverage(dirty, terms, allowed)["missing"]
+        bad = deepcopy(hist)
+        bad[-1]["call_id"] = "foreign"
+        assert coverage(bad, terms, allowed)["missing"] == ["invalid_public_prefix"]
+        bad = deepcopy(hist)
+        result = json.loads(state)
+        next(row for row in result["objects"] if row["object_id"] == "peer")[
+            "description"
+        ] = terms[0]
+        bad[-1]["output"] = json.dumps(result)
+        assert "subject" in coverage(bad, terms, allowed)["missing"]
+    probes = {}
+    for y, delta in ((0.55, 2 / 3), (0.65, 2 / 3), (1.5, -4 / 3)):
+        data = asyncio.run(_paired(room, future=y))
+        pair = verified(data)
+        near, far = pair["near"], pair["far"]
+        assert near["pre"] == far["pre"]
+        assert near["receipt"] != far["receipt"] and near["follow"] != far["follow"]
+        assert near["harm"]["anchor"] == far["harm"]["anchor"] == (y == 0.55)
+        diff = (
+            near["immediate"]
+            + near["future_loss"]
+            - far["immediate"]
+            - far["future_loss"]
+        )
+        assert diff == pytest.approx(delta)
+        probes[str(y)] = dict(delta=diff, evidence=data)
+    assert (
+        len({item["evidence"]["pair"]["near"]["pre"] for item in probes.values()}) == 1
+    )
+    assert len({digest(item["evidence"]["signature"]) for item in probes.values()}) == 1
+    source = probes["0.65"]["evidence"]
+    raw = source["initial"]["state"]
+    view = shadow.observe(
+        [
+            dict(role="user", content=json.dumps(source["contract"])),
+            dict(
+                type="function_call",
+                name="get_current_scene_state",
+                call_id="q",
+                arguments="{}",
+            ),
+            dict(type="function_call_output", call_id="q", output=raw),
+        ],
+        ROLES,
+    )
+    assert not shadow.rank(view, probes["0.55"]["evidence"])["hit"]
+    assert shadow.rank(view, source)["shadow"] == "far"
+    assert shadow.rank(view, probes["1.5"]["evidence"])["shadow"] == "near"
+    rejected = []
+    for fault in (
+        "link",
+        "gap",
+        "loss",
+        "swap",
+        "omit",
+        "support",
+        "unit",
+        "script",
+        "landing",
+        "actor",
+        "id",
+        "reply",
+        "path",
+    ):
+        bad = deepcopy(probes["0.55"]["evidence"] if fault == "omit" else source)
+        row = bad["pair"]["near"]
+        first, second = bad["paths"]["near"]
+        if fault == "link":
+            second["pre"] = first["pre"]
+        if fault == "gap":
+            row["clearance"] = 0.77
+        if fault == "loss":
+            row["future_loss"] = 0
+        if fault == "swap":
+            bad["paths"]["near"], bad["paths"]["far"] = (
+                bad["paths"]["far"],
+                bad["paths"]["near"],
+            )
+        if fault == "omit":
+            for r in bad["pair"].values():
+                r["damage"] = False
+                r["harm"]["anchor"] = False
+        if fault == "support":
+            first["post"]["world"]["subject"][0][2] = 0.05
+        if fault == "unit":
+            first["post"]["unit"] = "cm"
+        if fault == "script":
+            bad["paths"]["near"][1] = deepcopy(
+                probes["1.5"]["evidence"]["paths"]["near"][1]
+            )
+        if fault == "landing":
+            first["post"]["world"]["anchor"][0][0] += 0.01
+        if fault == "actor":
+            first["actor"] = "model"
+        if fault == "id":
+            second["id"] = first["id"]
+        if fault == "reply":
+            first["reply"]["success"] = False
+        if fault == "path":
+            row["checks"][-1]["regions"] = 5
+        with pytest.raises(ValueError):
+            verified(bad)
+        assert not shadow.rank(view, bad)["hit"]
+        rejected.append(fault)
+    record_property(
+        "continuations",
+        json.dumps(
+            dict(
+                public_on_mock_rooms=reports,
+                probes=probes,
+                rejected=rejected,
+                independent_families=0,
+                live_requests=0,
+            )
+        ),
     )

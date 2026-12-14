@@ -120,6 +120,35 @@ def verify(target: Path) -> None:
         require(sorted(paths) == sorted(archive.namelist()), "unlisted member")
 
 
+def development_assignment(packet: dict) -> dict:
+    """Bind an independently reviewed B slot to the complete frozen cold plan."""
+    roster = packet["development"]
+    require(
+        packet["split"] == "development"
+        and roster["phase"] == "development"
+        and roster["owner"] == "B"
+        and roster["execution_order"] == ["A", "B"]
+        and roster["approved"] is True
+        and roster["reviewer"].strip().casefold() not in ("", "a", "b")
+        and roster["isolated"] is True
+        and roster["training"] is False
+        and roster["official_test"] is False
+        and roster["family"] == packet["family"]
+        and roster["source"] == packet["source"]
+        and roster["run"] == packet["run"]
+        and roster["budget"] == digest(packet["limits"])
+        and re.fullmatch("[a-f0-9]{64}", roster["a_terminal_sha256"])
+        and packet["pins"]["assignment"] == digest(roster),
+        "independent development assignment required",
+    )
+    return dict(
+        split=packet["split"],
+        assignment=digest(roster),
+        training=False,
+        official_test=False,
+    )
+
+
 def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
     """B's only supported research launch is one cold source after a separate PI pin."""
     from scenesmith.scene_expert.config_utils import resolve_component_flags
@@ -138,7 +167,7 @@ def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
     require(
         packet["arm"] == "X"
         and packet["run"] == path.name
-        and packet["split"] == "TRAIN"
+        and packet["split"] == "development"
         and packet["parent"] == EMPTY,
         "not a cold source",
     )
@@ -251,6 +280,7 @@ def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
         run=path.name,
         arm="X",
         dir=str(path.resolve()),
+        use=development_assignment(packet),
         limits=packet["limits"],
         spec=spec,
         slot="",
@@ -307,6 +337,7 @@ def cold(packet_path: Path, path: Path, rev: dict) -> None:
         report["house_pins"] = [r["sha256"] for r in rows if r["kind"] == "house"]
         report["frames"] = [r["phase"] for r in rows if r["kind"] == "frame"]
         report["plan_sha256"] = sha(raw)
+        report["use"] = scope["use"]
         write(path / "accounting.json", report)
     require(
         report["clean"]
@@ -318,7 +349,9 @@ def cold(packet_path: Path, path: Path, rev: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["offline", "cold", "package", "verify"])
+    parser.add_argument(
+        "command", choices=["offline", "fork-only", "cold", "package", "verify"]
+    )
     parser.add_argument("tag")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--processor", type=Path)
@@ -342,7 +375,8 @@ def main() -> None:
             path / "sources.json",
             {i: source(CSV, i, *roles)[1] for i, roles in SOURCES.items()},
         )
-        if args.command == "offline":
+        if args.command in ("offline", "fork-only"):
+            focused = args.command == "fork-only"
             require(not args.plan, "offline takes no plan")
             if args.failure_fixture:
                 raise ValueError("intentional offline failure")
@@ -352,16 +386,26 @@ def main() -> None:
                 def __init__(self):
                     self.passed = []
                     self.fork_audit = None
+                    self.continuations = None
+                    self.durations = {}
                     self.skipped = []
                     self.failed = []
 
                 def pytest_runtest_logreport(self, report):
+                    if report.when == "call":
+                        self.durations[report.nodeid] = report.duration
                     if report.skipped:
                         self.skipped.append(report.nodeid)
                     elif report.failed:
                         self.failed.append(report.nodeid)
                     elif report.when == "call":
                         self.passed.append(report.nodeid)
+                        if report.nodeid.endswith(
+                            "test_astra_fork.py::test_continuations"
+                        ):
+                            self.continuations = parse(
+                                dict(report.user_properties)["continuations"]
+                            )
                         if report.nodeid.endswith("test_astra_fork.py::test_receivers"):
                             self.fork_audit = parse(
                                 dict(report.user_properties)["fork_audit"]
@@ -375,7 +419,16 @@ def main() -> None:
                     "-p",
                     "no:cacheprovider",
                     "--tb=short",
-                    *map(str, sorted(Path("tests/unit").glob("test_astra_*.py"))),
+                    *(
+                        [
+                            "tests/unit/test_astra_fork.py",
+                            "tests/unit/test_astra_serial.py",
+                        ]
+                        if focused
+                        else sorted(
+                            map(str, Path("tests/unit").glob("test_astra_*.py"))
+                        )
+                    ),
                 ],
                 plugins=[checks],
             )
@@ -388,9 +441,14 @@ def main() -> None:
                 and checks.fork_audit is not None
                 and not checks.skipped
                 and not checks.failed
-                and any(
-                    x.endswith("::test_handoff_through_native_group_replay")
-                    for x in checks.passed
+                and checks.continuations is not None
+                and any(x.endswith("::test_development_only") for x in checks.passed)
+                and (
+                    focused
+                    or any(
+                        x.endswith("::test_handoff_through_native_group_replay")
+                        for x in checks.passed
+                    )
                 )
                 and all(
                     any(
@@ -401,6 +459,9 @@ def main() -> None:
                 ),
                 "offline regression incomplete",
             )
+            if focused:
+                status = "offline_only"
+                return
             from .fixture import handshake
 
             require(

@@ -10,6 +10,7 @@ from pathlib import Path
 from .responses_wire import parse, digest, require
 from .joint import ordered_digest
 from .fork import reconstruct
+from .visible import observations, objects_of, coverage
 
 
 def _rect(obj: dict) -> tuple:
@@ -33,14 +34,9 @@ def _distance(a: tuple, b: tuple) -> float:
 def observe(history: list, roles: dict) -> dict | None:
     """Use only a public task clause and its actual scene-state tool response."""
     try:
-        (clause,) = [
-            (i, parse(m["content"][0]["text"]))
-            for i, m in enumerate(history)
-            if m.get("role") == "user"
-            and isinstance(m["content"], list)
-            and m["content"][0].get("type") == "input_text"
-        ]
-        index, c = clause
+        (index, text), state, _ = observations(history)
+        c = parse(text)
+        ref, result = state
         require(
             c["relation"] == "in_front_of"
             and c["roles"] == roles
@@ -49,25 +45,7 @@ def observe(history: list, roles: dict) -> dict | None:
             and c["repaired"] is False,
             "unsupported contract",
         )
-        (call,) = [
-            (i, m) for i, m in enumerate(history) if m.get("type") == "function_call"
-        ]
-        i, action = call
-        ret = history[i + 1]
-        require(
-            index < i
-            and action["name"] == "get_current_scene_state"
-            and ret["type"] == "function_call_output"
-            and ret["call_id"] == action["call_id"],
-            "unbound state",
-        )
-        result = parse(ret["output"])
-        objects = {o["object_id"]: o for o in result["objects"]}
-        require(
-            result["success"] is True
-            and len(objects) == len(result["objects"]) == result["furniture_count"],
-            "ambiguous state",
-        )
+        objects = objects_of(result)
         s, a = roles["subject"], roles["anchor"]
         require(
             s != a
@@ -105,7 +83,7 @@ def observe(history: list, roles: dict) -> dict | None:
             access = min(
                 [edge] + [_distance(box, rects[k]) for k in c["preserve"] if k != a]
             )
-            if access < passage:
+            if min(access, g) < passage:
                 continue
             scale = 2 * d
             move = math.hypot(ax - sx, y - sy) / scale
@@ -120,12 +98,7 @@ def observe(history: list, roles: dict) -> dict | None:
         if not choices:
             return None
         return dict(
-            source_refs=dict(
-                task=index,
-                call=action["call_id"],
-                result=i + 1,
-                output=digest(ret["output"]),
-            ),
+            source_refs=dict(task=index, **ref),
             relation=c["relation"],
             gap=gap,
             depth=2 * d,
@@ -137,10 +110,16 @@ def observe(history: list, roles: dict) -> dict | None:
                 c["relation"],
                 c["support"],
                 len(c["protected"]),
+                round(passage / d, 6),
+                sorted(
+                    [round(v / d, 6) for v in (x - ax, y - ay, w0, d0)]
+                    for k, (x, y, w0, d0) in rects.items()
+                    if k not in (s, a)
+                ),
                 *[round(v / d, 6) for v in (w, aw, ad, lo, hi)],
             ],
         )
-    except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+    except (AttributeError, KeyError, TypeError, IndexError, ValueError, OverflowError):
         return None
 
 
@@ -151,27 +130,21 @@ def rank(view: dict, source: dict | None) -> dict:
     out = dict(
         program=p, shadow=p, selected=p, calibrated=False, hit=False, advantage=None
     )
-    if not source or source["signature"] != view["signature"] or len(costs) < 2:
-        return out
-    pair = source["pair"]
-    if (
-        set(pair) != set(costs)
-        or not pair[p].get("pre")
-        or any(
-            r.get("accepted") is not True
-            or r.get("damage") is not False
-            or r.get("writer") != "fixture"
-            or not all(r.get(k) for k in ("receipt", "follow"))
-            or r.get("pre") != pair[p]["pre"]
-            or type(r.get("future_loss")) is not int
-            or r["future_loss"] not in (0, 1)
-            or r.get("normalized_gap") is None
+    from .continuation import verified
+
+    try:
+        if not source or source["signature"] != view["signature"] or len(costs) < 2:
+            return out
+        pair = verified(source)
+        if any(
+            r["damage"]
             or not math.isclose(
-                r["normalized_gap"], view["choices"][label]["gap"] / view["depth"]
+                r["normalized_gap"], view["choices"][k]["gap"] / view["depth"]
             )
-            for label, r in pair.items()
-        )
-    ):
+            for k, r in pair.items()
+        ):
+            return out
+    except (KeyError, AttributeError, ValueError, TypeError, IndexError, OverflowError):
         return out
     total = {k: costs[k] + pair[k]["future_loss"] for k in costs}
     alternative = min(total, key=total.get)
@@ -212,7 +185,10 @@ def prepare(
     *_, history = reconstruct(data, receiver, manifest["prefix_pin"])
     view = observe(history, receiver["roles"])
     if view is None:
-        return dict(reached=False, arms={}, allocation=3)
+        body = parse(data["turns"][-1][0])
+        allowed = {t["name"] for t in body["tools"] if t.get("type") == "function"}
+        report = coverage(history, receiver.get("terms", ()), allowed)
+        return dict(reached=False, arms={}, allocation=3, public=report)
     result = rank(view, source)
     # Both branches get the same public choices. An uncalibrated rank never changes the request.
     slots = {}

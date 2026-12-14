@@ -42,12 +42,12 @@ def _packet(root, rev, prompt, spec):
     )
     roles = run.SOURCES["461"]
     gates = "assignment family_audit geometry_audit outbound_media retention reuse protocol billing runtime".split()
-    return dict(
+    packet = dict(
         roles=roles,
         spec=spec,
         source=o.source(CSV, "461", *roles)[1],
         revision=rev,
-        split="TRAIN",
+        split="development",
         run=root.name,
         arm="X",
         parent=bank.EMPTY,
@@ -61,6 +61,47 @@ def _packet(root, rev, prompt, spec):
         limits=dict(limits(), currency="mock", returned_model="deployment-version"),
         resolved_config=cfg,
     )
+
+    roster = dict(
+        owner="B",
+        phase="development",
+        execution_order=["A", "B"],
+        approved=True,
+        reviewer="mock_PI",
+        isolated=True,
+        training=False,
+        official_test=False,
+        family=packet["family"],
+        source=packet["source"],
+        run=root.name,
+        budget=digest(packet["limits"]),
+        a_terminal_sha256=digest("mock_A_terminal"),
+    )
+    packet["development"] = roster
+    packet["pins"]["assignment"] = digest(roster)
+    return packet
+
+
+def test_development_only(tmp_path):
+    packet = _packet(tmp_path, {}, None, {})
+    assert run.development_assignment(packet)["training"] is False
+    for key, value in (("split", "TRAIN"), ("run", "different"), ("limits", {})):
+        with pytest.raises(ValueError):
+            run.development_assignment(dict(packet, **{key: value}))
+    for key, value in (
+        ("training", True),
+        ("official_test", True),
+        ("approved", False),
+        ("execution_order", ["B", "A"]),
+        ("a_terminal_sha256", ""),
+    ):
+        bad = deepcopy(packet)
+        bad["development"][key] = value
+        bad["pins"]["assignment"] = digest(bad["development"])
+        with pytest.raises(ValueError):
+            run.development_assignment(bad)
+    with pytest.raises(ValueError):
+        bank.publish(tmp_path, bank.EMPTY, packet, {}, approved_review_sha="")
 
 
 def _trial(tmp_path, mode, monkeypatch):
@@ -260,6 +301,7 @@ def _trial(tmp_path, mode, monkeypatch):
             guards=sorted(o.PROTECTIONS),
             review=dict(adopted=True, final=True, damage=False),
             actor="designer",
+            # Historical mock-bank regression only. The development plan cannot publish.
             task="461",
             event_id=str(seq),
             family="fixture",
