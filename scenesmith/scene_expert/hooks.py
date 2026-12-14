@@ -39,6 +39,7 @@ from scenesmith.scene_expert.evaluation_inputs import FrozenCompiledInputStore
 from scenesmith.scene_expert.experiment_identity import (
     FURNITURE_INITIAL_ADAPTER_DIMENSION,
     NATURAL_VISIT,
+    Q8_INFERENCE,
     natural_controls,
     MEMORY_RETRIEVAL_EVALUATION_DIMENSION,
     MEMORY_SELECTION_EVALUATION_DIMENSION,
@@ -3310,8 +3311,8 @@ def build_hook_runner(
     )
 
     mode = se_cfg.get("mode", "disabled")
-    if evaluation_dimension == NATURAL_VISIT:
-        natural_controls(cfg_dict)
+    if evaluation_dimension in (NATURAL_VISIT, Q8_INFERENCE):
+        natural_controls(cfg_dict, protocol=evaluation_dimension)
     if not se_cfg.get("enabled", False) or not any(component_flags.values()):
         _compile_intent_contract_if_enabled(
             prompt=prompt,
@@ -3352,7 +3353,7 @@ def build_hook_runner(
             if selection_mode != SELECTION_ARMS.get(evaluation_arm):
                 raise ValueError("Selection evaluation arm and selection mode disagree")
             retrieval_expected = True
-        elif evaluation_dimension == NATURAL_VISIT:
+        elif evaluation_dimension in (NATURAL_VISIT, Q8_INFERENCE):
             retrieval_expected = True
         elif evaluation_dimension == FURNITURE_INITIAL_ADAPTER_DIMENSION:
             if (

@@ -1,0 +1,45 @@
+{
+  "assets": {
+    "/mnt/afs/task3_2/L202500276_lwz/data/artvip_sdf/embeddings/clip_embeddings.npy": {
+      "bytes": 807040,
+      "sha256": "8fb35deca14beae78e45524035949d5baacb367e425a280f06f5091c026a054e"
+    },
+    "/mnt/afs/task3_2/L202500276_lwz/data/materials/embeddings/clip_embeddings.npy": {
+      "bytes": 8106112,
+      "sha256": "9abed91913044d86114118e71130268caa9d2f9d2abe954e8921741ea2c34103"
+    },
+    "/mnt/afs/task3_2/L202500276_lwz/data/openclip/DFN5B-CLIP-ViT-H-14-378/open_clip_pytorch_model.bin": {
+      "bytes": 3947081637,
+      "sha256": "c07a17b547d461c60a3cce5062b26bf8545b13de602c4c59d8490361eb716033"
+    },
+    "/mnt/afs/task3_2/L202500276_lwz/projects/Task3.2-dev_lwz_pre_merge_v2/tmp/hssd_runtime_qwen38/preprocessed/clip_hssd_embeddings.npy": {
+      "bytes": 57749632,
+      "sha256": "8004050b7408eb5cb808f906440479062d6ec04384c9c7033bd7c23260ab06a0"
+    },
+    "/mnt/afs/task3_2/L202500276_lwz/projects/Task3.2-dev_lwz_pre_merge_v2/tmp/hssd_runtime_qwen38/preprocessed/clip_hssd_embeddings_index.yaml": {
+      "bytes": 577863,
+      "sha256": "24926cb70d4e7b4739259836cf383bc86ca48f0b58ddaf997dd338ac5da7ab19"
+    },
+    "/mnt/afs/task3_2/share_model/Memory/bge-m3/config.json": {
+      "bytes": 687,
+      "sha256": "26159e7ad065073448460117eb24b7a4572f6f4e78eadff65dc0a11c052449fa"
+    }
+  },
+  "dependencies": {
+    "libgomp.so.1": "92da9020425dac4bac9737cc8f5f74d9df382e349a4514415e897e5f6740da9c",
+    "libcudart.so.13": "96c42e418cec19054186b9429c321603cc190bf26a18104e19408117a2a817b0",
+    "libcublas.so.13": "e70f38efabe986acd5eb683497c62f0f1730a6176ee291d9d24c6e339d1fbf86",
+    "libcuda.so.1": "f27223c58d4c0d2ead3c2d747eb30a530c449f89c42e16b23e9bef04f3e6dc2e",
+    "libnccl.so.2": "9429e7f8bd83508fd1dc7d94945bb9a1ac68ad1bc41cf0d222f45ba3e3658da2",
+    "libssl.so.3": "091d763cd9b90610062aa6bad6350922d1e97886e5ee242aca617140bf3db631",
+    "libcrypto.so.3": "801de193ceab2e1a7ee297cfbe3405052a17ad063a7fa6dfa059e43a9678df1d",
+    "libstdc++.so.6": "41c4cd10be11160dec736958a59eb0553357ad77008e9ba56250d4fd8698b8ec",
+    "libm.so.6": "ac249473c77a5144617e1d3124bf4db5464eaf997be752eb75848cba6fc31bef",
+    "libgcc_s.so.1": "39c9bb846d8491ec41e89b7d34b824e7b6e7ff37d7b9de549305a15c2f7a6cf7",
+    "libc.so.6": "bc1a1b62cb2b8d8c8d73e62848016d5c1caa22208081f07a4f639533efee1e4a",
+    "libdl.so.2": "ca43dbefb5f6c5d8ff88e5cbc9e37f290dc450d757ff0984ae9a9b32c6c418a9",
+    "libpthread.so.0": "fdfd7d83a335ba12bd73e857f95a798dae0355f37935231966fd088647978e23",
+    "librt.so.1": "d1754cc6d9aabb21770c13635917378ff38e4a7591740e0930b578f23ab90914",
+    "libcublasLt.so.13": "656298c804f5adbb0df930545c17911b9584ab4e5101c0eeb65d1fe881d880f8"
+  }
+}

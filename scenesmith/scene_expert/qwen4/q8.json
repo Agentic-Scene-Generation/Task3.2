@@ -1,0 +1,22 @@
+{
+  "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+  "files": {
+    "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf": [
+      10948032,
+      "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+    ],
+    "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf": [
+      42619392576,
+      "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+    ],
+    "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": [
+      6373625248,
+      "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+    ],
+    "mmproj-Qwen4-35B-A3B-Q8_0.gguf": [
+      614194208,
+      "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+    ]
+  }
+}

@@ -1,12 +1,5 @@
 import unittest
 
-import sys
-import types
-
-sys.modules.setdefault(
-    "openai", types.SimpleNamespace(OpenAI=object, AsyncOpenAI=object)
-)
-
 from scenesmith.agent_utils.thinking import (
     chat_api_reasoning_effort,
     chat_template_kwargs_from_effort,
@@ -59,6 +52,24 @@ class ThinkingDirectivesTest(unittest.TestCase):
             {"chat_template_kwargs": {"enable_thinking": False}},
             chat_template_kwargs_from_effort("none", model),
         )
+
+    def test_qwen4_uses_structured_controls(self) -> None:
+        alias = "SceneRSI-Qwen4-35B-A3B-Q8_0"
+        for effort in ("none", "off", "low", "high", "xhigh"):
+            with self.subTest(effort=effort):
+                self.assertEqual(thinking_directive_from_effort(effort, alias), "")
+                self.assertEqual(
+                    chat_template_kwargs_from_effort(effort, alias),
+                    {"chat_template_kwargs": {
+                        "reasoning_effort": "off" if effort == "none" else effort,
+                        "preserve_thinking": True,
+                    }},
+                )
+
+    def test_qwen4_rejects_unspecified_or_unsupported_effort(self) -> None:
+        for effort in (None, "", "medium", "minimal", "auto"):
+            with self.subTest(effort=effort), self.assertRaises(ValueError):
+                chat_template_kwargs_from_effort(effort, "SceneRSI-Qwen4-35B-A3B-Q8_0")
 
     def test_qwen36_keeps_enable_thinking_contract(self) -> None:
         model = "unsloth/Qwen3.6-27B-GGUF"

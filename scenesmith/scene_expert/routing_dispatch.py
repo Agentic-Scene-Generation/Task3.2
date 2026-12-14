@@ -98,13 +98,20 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
         "request_id": request_id,
         "request_sha256": hashlib.sha256(request.content).hexdigest(),
     }
-    if launch.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+    if launch.get("schema_version") in {"sceneexpert.natural_train_visit.v1", "scenersi.qwen4.inference.v1"}:
         from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT
         # SDK per-role options have already resolved at this HTTP boundary.
         timeout = dict(request.extensions.get("timeout", {}))
         timeout["read"] = FIRST_VISIT_TRANSPORT["read_timeout_sec"]
         request.extensions["timeout"] = timeout
         row["http_read_timeout_sec"] = timeout["read"]
+    if launch.get("schema_version") == "scenersi.qwen4.inference.v1":
+        from scenesmith.scene_expert.qwen4.contract import check_request, require
+
+        require(str(request.url) == launch["endpoint"] + "/chat/completions",
+                "Q8 client escaped the observed gateway")
+        check_request(json.loads(request.content), row["stage"], row["role"])
+        request.extensions["q8_receipt"] = True
     if "repair_policy" in launch:
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)
@@ -124,6 +131,9 @@ def _respond(root: Path, response: Any) -> None:
         case_id, request_id = receipt
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_response
         extra = capture_response(root, case_id, request_id, response)
+        if response.request.extensions.get("q8_receipt"):
+            response.read()
+            extra["response_sha256"] = hashlib.sha256(response.content).hexdigest()
         _write(
             root,
             case_id,
@@ -150,7 +160,7 @@ def async_dispatch_hooks() -> dict:
 
     async def response(value: Any) -> None:
         from scenesmith.scene_expert.slow_memory.repair_policy import SCHEMA
-        if SCHEMA in value.request.extensions:
+        if SCHEMA in value.request.extensions or value.request.extensions.get("q8_receipt"):
             await value.aread()
         _respond(root, value)
 

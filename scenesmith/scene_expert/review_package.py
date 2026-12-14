@@ -90,7 +90,7 @@ def _policy(path: Path, relative: Path) -> tuple[int | None, str]:
         pair_parts = parts[parts.index("paired_initial") + 1 :]
         if any(part in {"input_scene", "raw_scene", "scene"} for part in pair_parts):
             return None, "replay_assets_retained_on_server"
-    if "repair_wire" in parts:
+    if "repair_wire" in parts or "q8_private" in parts:
         return None, "original_wire_bytes_retained_on_worker"
     if path.name == "candidate_payload.json":
         return None, "redundant_raw_payload_use_trajectory_and_first_request"
@@ -361,6 +361,14 @@ def _assigned_visual(
 
     data = plan_path.read_bytes()
     plan = json.loads(data)
+    if plan.get("schema_version") == "scenersi.qwen4.inference.v1":
+        from scenesmith.scene_expert.qwen4.launch import development_case
+        _, case_id, case = development_case(root, plan)
+        if run_id != plan["pair_id"] + "_base" or result_root != root / "outputs/critic_probe" / run_id:
+            raise ValueError("different Q8 assignment")
+        scene = case.artifacts(result_root)["status"].parent.relative_to(root)
+        return dict(plan_sha256=hashlib.sha256(data).hexdigest(), arm="base",
+                    case_id=case_id, scene=scene.as_posix(), run_id=run_id)
     if plan.get("schema_version") == "sceneexpert.group_trial.v1" and plan.get("kind") in {"source","decision","checkpoint"}:
         if (run_id not in {plan["pair_id"] + "_" + a for a in plan["arm_order"]}
                 or result_root != root / "outputs/slow_memory" / run_id):

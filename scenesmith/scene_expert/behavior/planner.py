@@ -581,7 +581,7 @@ class TemplateBehaviorPlanner:
                 temperature=0.1,
                 max_tokens=128,
                 extra_body=openrouter_extra_body(
-                    chat_template_kwargs_from_effort("none")
+                    chat_template_kwargs_from_effort("none", model=self._model)
                 ),
             )
             message = response.choices[0].message
@@ -632,7 +632,7 @@ class TemplateBehaviorPlanner:
                 temperature=0.1,
                 max_tokens=512,
                 extra_body=openrouter_extra_body(
-                    chat_template_kwargs_from_effort("none")
+                    chat_template_kwargs_from_effort("none", model=self._model)
                 ),
             )
             message = response.choices[0].message

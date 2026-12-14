@@ -44,10 +44,11 @@ MEMORY_RETRIEVAL_EVALUATION_DIMENSION = "fast_memory_retrieval"
 MEMORY_SELECTION_EVALUATION_DIMENSION = "fast_memory_selection"
 FURNITURE_INITIAL_ADAPTER_DIMENSION = "furniture_initial_adapter"
 NATURAL_VISIT = "natural_repair_visit"
+Q8_INFERENCE = "scenersi.qwen4.inference.v1"
 FIRST_VISIT_TRANSPORT = {"stream": False, "worker_timeout_sec": 600, "read_timeout_sec": 630}
 
 
-def natural_controls(cfg: dict) -> dict:
+def natural_controls(cfg: dict, *, protocol: str = NATURAL_VISIT) -> dict:
     """Validate the single-arm contract against the effective generation configuration."""
     from scenesmith.scene_expert.config_utils import resolve_component_flags, resolve_scene_expert_config
 
@@ -59,7 +60,8 @@ def natural_controls(cfg: dict) -> dict:
     truth = lambda x: str(x).lower() == "true"
     if not (
         se["mode"] == "full" and flags["fast_memory_retrieval"] and not flags["memory_writer"]
-        and evaluation["controlled_dimension"] == NATURAL_VISIT and evaluation["arm"] == "base"
+        and protocol in (NATURAL_VISIT, Q8_INFERENCE)
+        and evaluation["controlled_dimension"] == protocol and evaluation["arm"] == "base"
         and evaluation["start_mode"] == "text" and truth(evaluation["require_frozen_memory"])
         and truth(memory["read_only"]) and memory["injection_budget"]["selection_mode"] == "coverage_exact"
         and pipeline["start_stage"] == "floor_plan" and pipeline["stop_stage"] == "manipuland"
@@ -71,7 +73,10 @@ def natural_controls(cfg: dict) -> dict:
         and not os.getenv("SHARED_BASE_ROOT") and not os.getenv("REPLAY_FROM_PATH")
     ):
         raise ValueError("natural visit requires frozen single-base text controls")
-    return {"protocol": NATURAL_VISIT, "transport": FIRST_VISIT_TRANSPORT,
+    if protocol == Q8_INFERENCE:
+        from scenesmith.scene_expert.qwen4.audit import resolved_roles
+        resolved_roles(cfg, se, flags)
+    return {"protocol": protocol, "transport": FIRST_VISIT_TRANSPORT,
             "bank_admission_sha256": os.environ["SCENEEXPERT_BANK_ADMISSION_SHA256"]}
 
 
@@ -185,8 +190,8 @@ def stable_control_signature(
     non-treatment semantics match.
     """
     dimension = str(controlled_dimension or "").strip().casefold()
-    if dimension == NATURAL_VISIT:
-        payload = _sanitize_experiment_config(dict(cfg_dict, natural_visit=natural_controls(cfg_dict)))
+    if dimension in (NATURAL_VISIT, Q8_INFERENCE):
+        payload = _sanitize_experiment_config(dict(cfg_dict, natural_visit=natural_controls(cfg_dict, protocol=dimension)))
         return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
     if dimension not in _SUPPORTED_CONTROLLED_DIMENSIONS:
         raise ValueError(f"Unsupported controlled dimension: {controlled_dimension!r}")

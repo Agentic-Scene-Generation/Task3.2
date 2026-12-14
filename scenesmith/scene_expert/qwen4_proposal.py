@@ -17,6 +17,12 @@ ALIAS = "pi-q4-transport"
 def inventory() -> dict:
     """Authenticate the pinned processor, local code and all FP8 shards before use."""
     manifest = MODEL / "MODEL_DOWNLOAD_MANIFEST.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f"Historical FP8 proposal inventory unavailable at {MODEL}. "
+            "Restore the verified FP8 bundle and receipt to replay this policy. "
+            "The SceneRSI Q8_0 inference profile cannot substitute for it."
+        )
     raw = manifest.read_bytes()
     if manifest.resolve() != manifest or hashlib.sha256(raw).hexdigest() != MANIFEST:
         raise ValueError("unreviewed Qwen4 revision")

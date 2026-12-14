@@ -39,11 +39,16 @@ def is_qwen38_model(model: Any) -> bool:
     return "qwen38" in normalized
 
 
+QWEN4_Q8_ALIAS = "SceneRSI-Qwen4-35B-A3B-Q8_0"
+
+
 def thinking_directive_from_effort(effort: Any, model: Any = None) -> str:
     """Map config reasoning effort to a Qwen thinking directive."""
     from scenesmith.scene_expert.astra.provider import current
     runtime = current()
     if runtime and runtime.mode == "astra":
+        return ""
+    if model == QWEN4_Q8_ALIAS:
         return ""
     if is_qwen38_model(model):
         # Qwen3.8 uses the structured reasoning_effort template argument and
@@ -64,6 +69,18 @@ def chat_template_kwargs_from_effort(
     reasoning depth with the structured ``reasoning_effort`` template argument.
     The model name determines which contract is sent.
     """
+    if model == QWEN4_Q8_ALIAS:
+        value = str(effort or "").strip().lower()
+        if value == "none":
+            value = "off"
+        if value not in {"off", "low", "high", "xhigh"}:
+            raise ValueError(f"Qwen4 requires an explicit supported effort: {effort!r}")
+        return {
+            "chat_template_kwargs": {
+                "reasoning_effort": value,
+                "preserve_thinking": True,
+            }
+        }
     if is_qwen38_model(model):
         value = str(effort or "").strip().lower()
         if value in NO_THINK_VALUES:

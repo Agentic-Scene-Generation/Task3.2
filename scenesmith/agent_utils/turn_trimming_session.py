@@ -427,10 +427,27 @@ class TurnTrimmingSession:
 
         try:
             with routed_invocation(self._scene_path, stage=self._stage, role="session_summary", event=event):
-                response = await self._get_openai_client().responses.create(
-                    model=model, instructions=summarization_prompt, input=text, reasoning=reasoning,
+                from scenesmith.agent_utils.thinking import (
+                    QWEN4_Q8_ALIAS, chat_template_kwargs_from_effort,
                 )
-                summary = response.output_text
+
+                if model == QWEN4_Q8_ALIAS:
+                    response = await self._get_openai_client().chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": summarization_prompt},
+                            {"role": "user", "content": text},
+                        ],
+                        extra_body=chat_template_kwargs_from_effort(
+                            self._summarization_thinking, model=model
+                        ),
+                    )
+                    summary = response.choices[0].message.content
+                else:
+                    response = await self._get_openai_client().responses.create(
+                        model=model, instructions=summarization_prompt, input=text, reasoning=reasoning,
+                    )
+                    summary = response.output_text
                 if not summary or not summary.strip():
                     raise ValueError("summary service returned empty text")
         except Exception as exc:
