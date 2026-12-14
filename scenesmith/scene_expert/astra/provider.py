@@ -113,7 +113,8 @@ class Runtime:
             slot,
         )
         self.groups, self.calls, self.results = {}, {}, {}
-        self.identity = None
+        self.delivery = ""
+        self.filtered = {}
         self.closed = False
         self.sync = self.aio = None
 
@@ -219,12 +220,31 @@ class Runtime:
             _history(
                 body["input"],
                 self.groups,
-                self.results,
+                {**self.results, **self.filtered},
                 (ident["stage"], ident["role"]),
             )
-        visible = bool(self.slot and self.slot in str(body["input"]))
+        import json
+
+        text = json.dumps([body.get("instructions"), body["input"]], ensure_ascii=False)
+        visible = bool(self.slot and self.slot in text)
+        delivered = bool(
+            self.delivery
+            and json.dumps(self.delivery, ensure_ascii=False)[1:-1] in text
+        )
+        if visible or delivered:
+            with self.ledger.transaction() as db:
+                require(
+                    any(r["kind"] == "retrieval" for r in self.ledger.records(db))
+                    or not hasattr(self, "scope"),
+                    "premature exposure",
+                )
         seq = self.ledger.reserve(
-            body, dict(**ident, slot_sha=digest(self.slot) if visible else None)
+            body,
+            dict(
+                **ident,
+                delivery_sha=digest(self.delivery) if delivered else None,
+                slot_sha=digest(self.slot) if visible else None,
+            ),
         )
         req.extensions["astra_seq"] = seq
 
@@ -296,7 +316,24 @@ class Runtime:
                         arguments_sha=params,
                         pre=digest(pre),
                     )
+                from .capture import witness
+
+                record = (
+                    hasattr(scene, "to_state_dict")
+                    and getattr(self, "scope", None) is not None
+                )
+                if record:
+                    witness(
+                        self,
+                        "before",
+                        scene,
+                        call_id=cid,
+                        proposal=parse(arguments),
+                        name=tool.name,
+                    )
                 output = await tool.on_invoke_tool(ctx, arguments)
+                if record:
+                    witness(self, "runner", scene, call_id=cid)
                 post = state()
                 from agents.items import ItemHelpers
 
@@ -317,6 +354,23 @@ class Runtime:
             return replace(tool, on_invoke_tool=invoke)
 
         return agent.clone(model=MODEL, tools=[wrap(t) for t in agent.tools])
+
+
+def filter_history(runtime: Runtime, filterer: Any, data: Any) -> Any:
+    """Permit exactly the image reductions produced by the configured native filter."""
+    raw = data.model_data.input
+    runtime.filtered.clear()
+    for item in raw:
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            require(
+                runtime.results.get(item["call_id"]) == digest(item["output"]),
+                "changed pre-filter return",
+            )
+    result = filterer(data)
+    for item in result.input:
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            runtime.filtered[item["call_id"]] = digest(item["output"])
+    return result
 
 
 def _settings(old: Any, cap: int) -> Any:
@@ -460,6 +514,36 @@ def agent_class(original: type) -> type:
     from agents import RunConfig, SQLiteSession
 
     class ScopedAgent(original):
+        def _end_furniture_design_transaction(self, *args: Any, **kw: Any) -> Any:
+            from .capture import witness
+
+            result = super()._end_furniture_design_transaction(*args, **kw)
+            witness(runtime, "adopted", self.scene)
+            return result
+
+        def _restore_furniture_scene_state(self, *args: Any, **kw: Any) -> Any:
+            from .capture import witness
+
+            result = super()._restore_furniture_scene_state(*args, **kw)
+            witness(runtime, "rollback", self.scene)
+            return result
+
+        async def _request_initial_design_impl(self, *args: Any, **kw: Any) -> Any:
+            from .capture import witness
+
+            result = await super()._request_initial_design_impl(*args, **kw)
+            if self.agent_type.value == "furniture":
+                witness(runtime, "returned", self.scene)
+            return result
+
+        async def _request_design_change_impl(self, *args: Any, **kw: Any) -> Any:
+            from .capture import witness
+
+            result = await super()._request_design_change_impl(*args, **kw)
+            if self.agent_type.value == "furniture":
+                witness(runtime, "returned", self.scene)
+            return result
+
         def _create_run_config(self, *, role: str = "", event: str = "") -> Any:
             cfg = self.cfg.session_memory.intra_turn_observation_stripping
             filtering = None
@@ -468,7 +552,11 @@ def agent_class(original: type) -> type:
                     IntraTurnImageFilter,
                 )
 
-                filtering = IntraTurnImageFilter(cfg=self.cfg)
+                def filtering(data: Any) -> Any:
+                    # No cross-prefix cache reuse after edits or rollback.
+                    session_filter = IntraTurnImageFilter(cfg=self.cfg)
+                    return filter_history(runtime, session_filter, data)
+
             return RunConfig(
                 tracing_disabled=True,
                 model=model_for(runtime, self.agent_type.value, role, event),

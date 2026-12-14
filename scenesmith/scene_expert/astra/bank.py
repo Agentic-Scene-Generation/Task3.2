@@ -1,0 +1,393 @@
+"""Read-only arm views and reviewed, append-only relation memory. No student export."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from scenesmith.scene_expert.memory.schemas import PlacementExperience, SuccessCase
+from scenesmith.scene_expert.schemas import MemoryPack, RetrievedMemorySelection
+from .oriented import VERSION, assess, bind, endpoints
+from .responses_wire import digest, parse, require
+
+EMPTY = digest({"schema": VERSION, "records": []})
+PROGRAM = "Observe the anchor front. Plan for clearance and lateral alignment. Recheck nearby objects, support, access and doors. If the front is unclear, observe again or abstain."
+FIELDS = (
+    "state",
+    "geometry",
+    "assets",
+    "tools",
+    "visible_history",
+    "images",
+    "rng",
+    "budget",
+    "config",
+    "revisions",
+)
+GUIDE = "Use only visible geometry. Recompute distances for current sizes. Preserve support, other relations, boundaries, collisions and access. Observe or abstain if uncertain."
+
+
+def procedure(event: dict, reading: dict) -> str:
+    """Only fixed vocabulary derived from a reviewed action can leave the audit view."""
+    if reading["credit"] == "first_placement":
+        # Source-specific ordering must have been observed, including another binding.
+        order = event.get("observed_order", [])
+        if order not in (
+            ["anchor", "subject", "dependent"],
+            ["anchor", "peer", "subject"],
+        ):
+            return ""
+        return (
+            "Place the subject after its anchor and before adding its supported items."
+            if order[-1] == "dependent"
+            else "Observe both the anchor and its constrained neighbor before placing the subject."
+        )
+    if reading["credit"] != "net_repair":
+        return ""
+    x, y = reading["previous"]
+    u, v = reading["offset"]
+    if abs(v) < abs(y) and u > x:
+        return "Correct the lateral offset toward the anchor centerline while increasing front clearance in the same move."
+    if abs(v) < abs(y) and u < x:
+        return "Move toward the anchor centerline while reducing forward reach and rechecking front clearance."
+    return ""
+
+
+def _record(event: dict, reading: dict, step: str, review: str) -> SuccessCase:
+    refs = [
+        digest(event),
+        review,
+        reading["execution"],
+        reading["proposal"],
+        *reading["checks"],
+    ]
+    return SuccessCase(
+        case_id=digest(refs),
+        source="deterministic",
+        promotion_scope="relation",
+        source_scene_passed=event["scene_passed"],
+        source_task_id=event["task"],
+        source_run_id=event["run"],
+        prompt_fingerprint=event["spec"]["prompt_sha256"],
+        room_type="indoor",
+        stage="furniture",
+        evidence_refs=refs,
+        task_signature=["in_front_of"],
+        spatial_relations=[reading["relation"]],
+        placement_experience=PlacementExperience(
+            procedure=[step],
+            applicability=[event["condition"]],
+            method_steps=[
+                dict(
+                    instruction=step,
+                    episode_ids=[event["event_id"]],
+                    evidence_kinds=["source_observation"],
+                )
+            ],
+        ),
+    )
+
+
+def _verify(record: dict) -> SuccessCase:
+    case = SuccessCase.model_validate(record)
+    require(
+        case.promotion_scope == "relation"
+        and len(case.spatial_relations) == 1
+        and case.spatial_relations[0].has_verified_geometry
+        and case.case_id == digest(case.evidence_refs),
+        "unverified claim",
+    )
+    return case
+
+
+def load(root: Path, version: str | None = None) -> tuple[str, list]:
+    """Walk immutable parent links. A requested ancestor stays pinned during reads."""
+    current = EMPTY
+    rows = []
+    while current != version and (root / current).exists():
+        path = root / current
+        require(
+            not path.is_symlink() and not (path / "record.json").is_symlink(),
+            "bank link",
+        )
+        entry = parse((path / "record.json").read_bytes())
+        require(
+            entry["parent"] == current and entry["purpose"] == "fast_only",
+            "bank lineage",
+        )
+        _verify(entry["record"])
+        current = digest(entry)
+        require((path / "complete").read_text() == current, "bank tamper")
+        rows.append(entry)
+    require(version is None or current == version, "missing version")
+    return current, rows
+
+
+def publish(
+    root: Path, parent: str, event: dict, review: dict, *, approved_review_sha: str
+) -> tuple[str, str]:
+    """Caller provides the independent PI pin. Never called from a generating arm."""
+    require(
+        event["split"] == "TRAIN"
+        and event["arm"] == ("X" if parent == EMPTY else "M")
+        and event["frozen_bank"] == parent
+        and event["purpose"] == "fast_only",
+        "ineligible arm",
+    )
+    require(
+        digest(review) == approved_review_sha
+        and review["event_sha"] == digest(event)
+        and review["scope"] == "fast_only"
+        and review["parent"] == parent,
+        "review pin",
+    )
+    readers = review["readings"]
+    require(
+        len(readers) >= 2
+        and len(
+            {r["reviewer"].strip().casefold() for r in readers if r["reviewer"].strip()}
+        )
+        == len(readers)
+        and all(r["blind"] is True and r["states"] == event["review"] for r in readers),
+        "blind mismatch",
+    )
+    reading = assess(event)
+    step = procedure(event, reading)
+    current, rows = load(root)
+    if (
+        not step
+        or review["novel_over_program"] is not True
+        or not review["evidence_confirmed"]
+    ):
+        return "NOOP", current
+    require(
+        review["step_sha"] == digest(step) and review["credit"] == reading["credit"],
+        "unreviewed procedure",
+    )
+    condition = {
+        "first_placement": {"support_pending", "peer_visible"},
+        "net_repair": {"misaligned_front"},
+    }[reading["credit"]]
+    require(event["condition"] in condition, "unknown precondition")
+    if reading["credit"] == "first_placement":
+        require(
+            event["condition"]
+            == (
+                "support_pending"
+                if event["observed_order"][-1] == "dependent"
+                else "peer_visible"
+            ),
+            "ordering mismatch",
+        )
+    record = _record(event, reading, step, approved_review_sha)
+    row = record.model_dump(mode="json")
+    _verify(row)
+    key = digest(
+        [parent, event["event_id"], record.spatial_relations[0].claim_hash, "fast_only"]
+    )
+    for existing in rows:
+        if existing["event"] == event["event_id"]:
+            require(
+                existing["key"] == key and existing["record"] == row, "reused event"
+            )
+            return "NOOP", current
+        if existing["record"]["placement_experience"]["procedure"] == [step]:
+            return "NOOP", current
+    require(current == parent, "stale parent")
+    entry = dict(
+        parent=parent,
+        purpose="fast_only",
+        key=key,
+        event=event["event_id"],
+        family=event["family"],
+        geometry=event["geometry"],
+        record=row,
+    )
+    version = digest(entry)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=root))
+    for name, text in (
+        ("record.json", json.dumps(entry, allow_nan=False)),
+        ("complete", version),
+    ):
+        with (tmp / name).open("x", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    require(
+        digest(parse((tmp / "record.json").read_bytes())) == version, "write mismatch"
+    )
+    # One non-empty directory per predecessor. rename cannot replace an occupied slot.
+    try:
+        tmp.rename(root / parent)
+    except OSError:
+        require(load(root, version)[0] == version, "concurrent publication")
+        return "NOOP", version
+    return "published", load(root, version)[0]
+
+
+def branch_points(points: dict) -> str:
+    """All three roots must be cold at the earliest memory consumer."""
+    require(set(points) == set("HPM"), "incomplete branches")
+    dirs = set()
+    sessions = set()
+    views = set()
+    for arm, point in points.items():
+        require(
+            point["consumer"] == "before_global_planner"
+            and point["exposures"] == []
+            and point["arm"] == arm,
+            "contaminated prefix",
+        )
+        dirs.add(str(Path(point["directory"]).resolve()))
+        sessions.add(point["session"])
+        require(all(point.get(k) is not None for k in FIELDS), "incomplete prefix")
+        pending = []
+        called = set()
+        for item in point["visible_history"]:
+            if item.get("type") == "function_call":
+                cid = item["call_id"]
+                require(cid and cid not in called, "duplicate tool")
+                called.add(cid)
+                pending.append(cid)
+            elif item.get("type") == "function_call_output":
+                require(
+                    pending and item["call_id"] == pending.pop(0), "wrong tool group"
+                )
+            else:
+                require(not pending, "broken tool group")
+        require(not pending, "unanswered tool")
+        views.add(digest({k: point[k] for k in FIELDS}))
+    require(
+        len(views) == 1 and len(dirs) == len(sessions) == 3,
+        "nonidentical or shared arms",
+    )
+    return views.pop()
+
+
+def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, list]:
+    """Do not copy source prose, coordinates, observation IDs or diagnostics into prompts."""
+    require(arm in ("X", "H", "P", "M"), "unknown arm")
+    if arm == "X":
+        require(version == EMPTY, "warm source")
+        return "", []
+    require(
+        version != EMPTY and receiver["split"] == "TRAIN", "missing reviewed source"
+    )
+    _, rows = load(root, version)
+    rejected = []
+    for row in reversed(rows):
+        case = _verify(row["record"])
+        if (
+            row["family"] == receiver["family"]
+            or row["geometry"] == receiver["geometry"]
+            or case.source_task_id == receiver["task"]
+        ):
+            raise ValueError("source overlap")
+        if case.placement_experience.applicability[0] not in receiver["conditions"]:
+            rejected.append([row["key"], "condition not met"])
+            continue
+        if arm == "M":
+            return case.placement_experience.procedure[0] + " " + GUIDE, rejected
+    return (PROGRAM if arm == "P" else ""), rejected
+
+
+def planner_pack(
+    runtime, stage: str, prompt: str, contract: dict, state: dict
+) -> MemoryPack:
+    """Use one role-bound skill in the normal Planner acceptance workflow."""
+    scope = runtime.scope
+    pack = MemoryPack(current_scene_state=state)
+    if stage != "furniture":
+        return pack
+    spec = scope["spec"]
+    cid = bind(spec, prompt, contract)
+    with runtime.ledger.transaction() as db:
+        require(
+            not any(r["kind"] == "retrieval" for r in runtime.ledger.records(db)),
+            "repeat exposure",
+        )
+        runtime.ledger.log(
+            db,
+            "retrieval",
+            target=digest(cid),
+            slot=digest(runtime.slot),
+            rejections=scope["rejections"],
+        )
+    if runtime.slot:
+        subject, target = endpoints(spec)
+        text = f"Subject {subject}, anchor {target}. " + runtime.slot
+        key = digest(text)
+        pack.selections = [
+            RetrievedMemorySelection(
+                memory_id=key,
+                memory_type="skill",
+                rank=1,
+                injected_text=text,
+                content_hash=key,
+                spatial_relations=[
+                    dict(
+                        relation_type="in_front_of",
+                        subject_role=subject,
+                        target_role=target,
+                    )
+                ],
+            )
+        ]
+        pack.skill_texts = [text]
+        pack.skill_names = [key]
+    return pack
+
+
+def accepted(runtime, bundle) -> None:
+    """Correlate adaptation with the final filtered wire, keeping zero hits."""
+    require(len(bundle.accepted_items) <= 1, "multiple memory items")
+    runtime.delivery = bundle.memory_text
+    with runtime.ledger.transaction() as db:
+        runtime.ledger.log(
+            db,
+            "adaptation",
+            accepted=len(bundle.accepted_items),
+            block=digest(runtime.delivery),
+            decisions=digest(bundle.adaptation_decisions),
+        )
+
+
+def comparison(arms: dict) -> dict:
+    """Intent-to-treat delivery, keeping failed infrastructure and abstentions."""
+    require(set(arms) == set("HPM"), "missing arm")
+    prefix = branch_points({k: r["prefix"] for k, r in arms.items()})
+    y = {}
+    for k, r in arms.items():
+        y[k] = int(
+            r["complete"] is True
+            and r["adopted"] is True
+            and r["final"] is True
+            and r["damage"] is False
+        )
+
+    def divergence(k: str) -> int | None:
+        from itertools import zip_longest
+
+        return next(
+            (
+                n
+                for n, (a, b) in enumerate(
+                    zip_longest(arms["M"]["replies"], arms[k]["replies"])
+                )
+                if digest(a) != digest(b)
+            ),
+            None,
+        )
+
+    return dict(
+        prefix=prefix,
+        Y=y,
+        primary=y["M"] - y["P"],
+        secondary=y["M"] - y["H"],
+        first_difference={k: divergence(k) for k in "PH"},
+        infrastructure=[k for k, r in arms.items() if r["complete"] is not True],
+        freeze=arms["M"]["damage"] is True,
+    )

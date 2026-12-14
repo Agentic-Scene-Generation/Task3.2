@@ -3655,6 +3655,8 @@ class IndoorSceneGenerationExperiment(BaseExperiment):
 
                     if snapshot_count == len(snapshots):
                         seal_native_state("final", checkpoint)
+                        from scenesmith.scene_expert.astra.capture import delivery
+                        delivery(checkpoint)
 
                     if os.getenv("SCENEEXPERT_GROUP_DEPLOY") == "1" and snapshot_count == len(snapshots):
                         from scenesmith.scene_expert.group_scene import measure_final_group

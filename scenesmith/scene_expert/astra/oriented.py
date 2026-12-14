@@ -1,0 +1,389 @@
+"""B-only oriented furniture semantics. Never reinterpret an opening-distance plan."""
+
+from __future__ import annotations
+
+import csv
+import math
+import re
+from pathlib import Path
+
+from scenesmith.scene_expert.memory.evidence import (
+    constraint_observation,
+    selected_pair,
+)
+from scenesmith.scene_expert.memory.schemas import SpatialRelationMemory
+from scenesmith.scene_expert.slow_memory import repair_index
+from scenesmith.scenebenchmark_critic.intent_schema import (
+    canonical_selector_category as category,
+)
+from scenesmith.scenebenchmark_critic.relation_registry import relation_spec
+from .responses_wire import digest, require, sha
+
+VERSION = "oriented_furniture.v1"
+PROTECTIONS = {"collision", "door", "inside", "passage", "support", "group"}
+
+
+def _has(name: str, term: str) -> bool:
+    # The category normalizer can collapse a complete sentence to its final noun.
+    # Match lexical boundaries first and canonicalize the noun phrase alone.
+    tokens = re.findall(r"[^\W_]+", name.casefold())
+    words = category(term).split("_")
+    return any(tokens[i : i + len(words)] == words for i in range(len(tokens)))
+
+
+def register(prompt: str, subject: str, target: str, anchor_phrase: str) -> dict:
+    """Resolve a single ordered phrase against the real compiler sentence catalog."""
+    from scenesmith.scenebenchmark_critic.intent_compiler import prompt_catalog
+
+    registry = relation_spec("in_front_of")
+    require(
+        (registry.earliest_stage, registry.target_arity) == ("furniture", 1),
+        "registry drift",
+    )
+    s, t = category(subject), category(target)
+    require(s and t and s != t and not {s, t} & {"door", "window"}, "invalid roles")
+    catalog, _, normalized = prompt_catalog(prompt)
+    matches = []
+    for key, sentence in catalog.items():
+        before, sep, after = sentence.lower().partition("in front of")
+        if sep and _has(before, s) and _has(after, anchor_phrase):
+            require(
+                "in front of" not in after
+                and not _has(after, s)
+                and not _has(before, anchor_phrase),
+                "ambiguous phrase",
+            )
+            matches.append((key, sentence))
+    aliases = {"workbench": {"bench"}}
+    require(
+        len(matches) == 1
+        and _has(prompt, t)
+        and category(anchor_phrase) in {t, *aliases.get(t, set())},
+        "unbound ordered phrase",
+    )
+    key, sentence = matches[0]
+
+    def role(c: str) -> dict:
+        return dict(category=c, count=1, quantifier="exactly")
+
+    predicate = dict(
+        stage="furniture",
+        strength="hard",
+        source="explicit_prompt",
+        relation="in_front_of",
+        subjects=role(s),
+        targets=role(t),
+        groups=[],
+    )
+    rule = dict(
+        predicate=predicate,
+        spans=[sentence],
+        grounding=dict(
+            source_id=key,
+            normalized_sha256=normalized,
+            predicate_sha256=digest(predicate),
+        ),
+    )
+    return dict(
+        version=VERSION,
+        prompt_sha256=sha(prompt.encode()),
+        anchor_phrase=anchor_phrase,
+        semantics={"primary": rule},
+        constraints={"primary": "furniture"},
+    )
+
+
+def source(
+    path: Path, case: str, subject: str, target: str, anchor_phrase: str
+) -> tuple[dict, dict]:
+    """Audit actual CSV clause direction and cardinality without passing labels to the model."""
+    data = path.read_bytes()
+    lines = data.splitlines(keepends=True)
+    import io
+
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""))
+    found = []
+    start = 1
+    for row in reader:
+        if row["ID"] == case:
+            found.append((row, b"".join(lines[start : reader.line_num])))
+        start = reader.line_num
+    require(len(found) == 1, "missing or duplicate row")
+    row, raw = found[0]
+    require(
+        row["Difficulty"] == "hard"
+        and row["SceneScope"] == "single_room"
+        and int(case) > 100,
+        "source scope",
+    )
+
+    def clauses(name: str) -> list:
+        return [c.strip().split(",") for c in row[name].split(";") if c.strip()]
+
+    for term in (subject, target):
+        require(
+            [r[:2] for r in clauses("ObjCount") if category(r[2]) == category(term)]
+            == [["eq", "1"]],
+            "not unique",
+        )
+    require(
+        sum(
+            len(r) == 6
+            and r[:2] == ["eq", "1"]
+            and r[2] in ("front", "in_front", "in_front_of")
+            and r[3] == "0"
+            and category(r[4]) == category(target)
+            and category(r[5]) == category(subject)
+            for r in clauses("OORel")
+        )
+        == 1,
+        "ordered label",
+    )
+    spec = register(row["Description"], subject, target, anchor_phrase)
+    return spec, dict(
+        namespace="sceneeval500",
+        case_id=case,
+        dataset_sha256=sha(data),
+        raw_row_sha256=sha(raw),
+        row_sha256=digest(row),
+        prompt_sha256=spec["prompt_sha256"],
+        counts={
+            name: len(clauses(name))
+            for name in ("ObjCount", "ObjAttr", "OORel", "OARel")
+        },
+    )
+
+
+def endpoints(spec: dict) -> tuple:
+    row = spec["semantics"]["primary"]["predicate"]
+    return row["subjects"]["category"], row["targets"]["category"]
+
+
+def bind(spec: dict, prompt: str, contract: dict) -> str:
+    """Require an exact, unique compilation. Empty deterministic compilation abstains."""
+    require(
+        spec == register(prompt, *endpoints(spec), spec["anchor_phrase"]),
+        "changed registration",
+    )
+    cid = repair_index.bind(spec, contract)["primary"]
+    require(cid, "absent or ambiguous compiled predicate")
+    row = next(c for c in contract["constraints"] if c["constraint_id"] == cid)
+    for side in ("subjects", "targets"):
+        require(type(row[side]["count"]) is int, "invalid count")
+    return cid
+
+
+def candidates(spec: dict, state: dict) -> dict:
+    """Match trusted category first. Otherwise use whole canonical noun phrases."""
+    require(spec["version"] == VERSION, "unknown observation version")
+
+    def match(term: str) -> list:
+        result = []
+        for oid, obj in state["objects"].items():
+            if obj.get("object_type") != "furniture":
+                continue
+            known = obj.get("verified_category")
+            if category(known) == term if known else _has(obj.get("name", ""), term):
+                result.append(oid)
+        return sorted(result)
+
+    return {"primary": [match(t) for t in endpoints(spec)]}
+
+
+def relative(subject: list, anchor: list, front: list) -> tuple[float, float]:
+    """Public frame coordinates for action description only."""
+    require(
+        all(
+            isinstance(p, (tuple, list))
+            and len(p) == 2
+            and all(type(v) in (int, float) and math.isfinite(v) for v in p)
+            for p in (subject, anchor, front)
+        ),
+        "missing pose",
+    )
+    require(math.isclose(math.hypot(*front), 1, abs_tol=1e-6), "untrusted axis")
+    x, y = (a - b for a, b in zip(subject, anchor))
+    u, v = front
+    return x * u + y * v, y * u - x * v
+
+
+def native(
+    report: dict, spec: dict, prompt: str, pair: tuple, public_front: list
+) -> dict:
+    """Join all core results for the signed constraint and reject contrary readings."""
+    contract = report["case_pack"]["intent_contract"]
+    cid = bind(spec, prompt, contract)
+    rule = next(c for c in contract["constraints"] if c["constraint_id"] == cid)
+    rows = [
+        r
+        for r in report["results"]
+        if r.get("evidence", {}).get("intent_constraint", {}).get("constraint_id")
+        == cid
+        and r.get("scoring_tier") == "core"
+        and not str(r.get("check_id", "")).startswith("intent_execution__")
+    ]
+    require(len(rows) == 1, "ambiguous core checks")
+    r = rows[0]
+    check = constraint_observation(r, rule, "furniture")
+    require(
+        r["evidence"]["intent_constraint"] == rule
+        and r["relation_type"] == "front_axis_alignment"
+        and r["metric"] == "functional_dependency"
+        and r["evaluation_source"] == "scenesmith_intent_contract"
+        and check["evaluation_state"] == "evaluated"
+        and selected_pair(check) == pair,
+        "unverified native pair",
+    )
+    diag = r["diagnostics"]
+    require(diag["target_id"] == pair[1], "mismatched anchor")
+    axis = diag["target_front_xy"]
+    relative([0, 0], [0, 0], axis)
+    relative([0, 0], [0, 0], public_front)
+    require(
+        all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(axis, public_front)),
+        "public axis mismatch",
+    )
+    relation = SpatialRelationMemory(
+        relation_type="in_front_of",
+        subject_role=endpoints(spec)[0],
+        target_role=endpoints(spec)[1],
+        evidence_source="critic",
+        evidence_ref=cid,
+        verification_status="verified_" + check["label"],
+        verification_evidence=[check],
+    )
+    relation.claim_hash = relation.current_claim_hash()
+    require(
+        relation.has_verified_geometry or relation.has_verified_failure,
+        "inconclusive relation",
+    )
+    return relation.model_dump(mode="json")
+
+
+def assess(event: dict) -> dict:
+    """Classify a complete observed reply without selecting an intermediate tool winner."""
+    try:
+        return _assess(event)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return {"credit": "unknown", "Y": 0}
+
+
+def _assess(e: dict) -> dict:
+    spec = e["spec"]
+    frames = e["frames"]
+    phases = [f["phase"] for f in frames]
+    idx = phases.index("before")
+    require(
+        phases
+        == ["prior"] * idx
+        + ["before", "runner", "adopted", "returned"]
+        + ["subsequent"] * (len(frames) - idx - 6)
+        + ["furniture", "final"],
+        "incomplete timeline",
+    )
+    require(
+        e["complete"] is True
+        and type(e["scene_passed"]) is bool
+        and e["prior_complete"] is True
+        and e["guards"]
+        and PROTECTIONS <= set(e["guards"]),
+        "incomplete review",
+    )
+    ids = [candidates(spec, r["state"]) for r in frames]
+    pair = repair_index.first_pair(ids, "primary")
+    require(ids[idx]["primary"][1] == [pair[1]], "anchor not yet visible")
+    checks = []
+    protections = set()
+    damaged = False
+    for n, frame in enumerate(frames):
+        flags = frame["protected"]
+        require(
+            set(flags) == set(e["guards"])
+            and all(type(v) is bool for v in flags.values()),
+            "unknown protection",
+        )
+        passed = {k for k, v in flags.items() if v}
+        if n > idx:
+            damaged |= not protections <= passed
+        protections |= passed
+        if any(not role for role in ids[n]["primary"]):
+            require(n <= idx, "missing endpoint")
+            checks.append(None)
+            continue
+        require(frame["front_visible"] is True, "unobservable anchor")
+        checks.append(native(frame["report"], spec, e["prompt"], pair, frame["front"]))
+    ok = [c and c["verification_status"] == "verified_pass" for c in checks]
+    require(
+        all(checks[idx + 1 :]) and frames[idx]["front_visible"] is True,
+        "missing evidence",
+    )
+    require(
+        e["review"]["adopted"] is ok[idx + 2]
+        and e["review"]["final"] is ok[-1]
+        and e["review"]["damage"] is damaged,
+        "unresolved blind review",
+    )
+    y = int(ok[idx + 2] and ok[-1] and not damaged)
+    actions = e["calls"]
+    require(
+        actions
+        and len({c["call_id"] for c in actions}) == len(actions)
+        and all(c["call_id"] and c["returned"] is True for c in actions),
+        "missing tool result",
+    )
+    before = frames[idx]["state"]["objects"]
+    after = frames[idx + 1]["state"]["objects"]
+
+    def location(objects: dict, key: str) -> list:
+        return objects[key]["center_xy"]
+
+    offset = relative(
+        location(after, pair[0]), location(after, pair[1]), frames[idx]["front"]
+    )
+    require(
+        before[pair[1]] == after[pair[1]]
+        and frames[idx]["front"] == frames[idx + 1]["front"],
+        "changed anchor",
+    )
+    previous = (
+        relative(
+            location(before, pair[0]), location(before, pair[1]), frames[idx]["front"]
+        )
+        if pair[0] in before
+        else None
+    )
+    if damaged:
+        return dict(credit="damage", Y=0)
+    if (
+        e["rollback"] is not False
+        or e["controller"] is not False
+        or e["actor"] != "designer"
+        or previous == offset
+    ):
+        return dict(credit="non_model", Y=y)
+    require(
+        e["action_replay"]
+        == digest([actions, frames[idx]["state"], frames[idx + 1]["state"]])
+        and e["proposal_matches_execution"] is True,
+        "proposal/transform mismatch",
+    )
+    if ok[idx]:
+        return dict(credit="maintained" if all(ok[idx:]) else "lost", Y=y)
+    if not ok[idx + 1]:
+        return dict(credit="non_model" if any(ok[idx + 2 :]) else "failure", Y=y)
+    if not all(ok[idx + 1 :]):
+        return dict(credit="lost", Y=y)
+    if any(ok[:idx]):
+        return dict(credit="restored", Y=y)
+    label = "first_placement" if previous is None else "net_repair"
+    return dict(
+        credit=label,
+        Y=y,
+        relation=checks[-1],
+        pair=pair,
+        previous=previous,
+        offset=offset,
+        checks=[digest(c) for c in checks],
+        proposal=digest(actions),
+        execution=e["action_replay"],
+    )

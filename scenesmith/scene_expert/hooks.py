@@ -2084,7 +2084,18 @@ class SceneExpertHookRunner:
         current_memory_state = build_memory_scene_state(scene)
 
         # --- Step 1: Memory retrieval (skip in harness_only mode) ---
-        if self._retriever is not None and self._component_enabled(
+        from scenesmith.scene_expert.astra.provider import current as astra_current
+        astra = astra_current()
+        if astra and astra.mode == "astra":
+            from scenesmith.scene_expert.astra.bank import planner_pack
+            from scenesmith.scene_expert.astra.capture import witness
+            if stage == "furniture":
+                witness(astra, "prefix", scene, contract=self._intent_contract)
+
+            self._current_memory_pack = planner_pack(
+                astra, stage, self._prompt, self._intent_contract, current_memory_state
+            )
+        elif self._retriever is not None and self._component_enabled(
             "fast_memory_retrieval"
         ):
             try:
@@ -2175,6 +2186,10 @@ class SceneExpertHookRunner:
             task_spec=self._task_spec,
             relation_context=self._current_relation_context,
         )
+        if astra and astra.mode == "astra" and stage == "furniture":
+            from scenesmith.scene_expert.astra.bank import accepted
+
+            accepted(astra, self._current_injection_bundle)
         self._current_stage_brief = self._current_injection_bundle.enriched_stage_brief
         # Only task-derived guidance stays in the scene description. Cross-task
         # advice is delivered at native Designer request boundaries by the
@@ -2268,6 +2283,12 @@ class SceneExpertHookRunner:
             room_dir: Room output directory (for finding scores.yaml).
         """
         console_logger.info(f"[SceneExpert/{self._mode}] post_stage: {stage}")
+
+        from scenesmith.scene_expert.astra.provider import current as astra_current
+        runtime = astra_current()
+        if runtime and runtime.mode == "astra":
+            from scenesmith.scene_expert.astra.capture import witness
+            witness(runtime, stage, scene)
 
         # Restore original text_description (keep scene clean for next stage)
         if stage in self._original_text_descriptions:
