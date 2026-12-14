@@ -5,11 +5,13 @@ Only fixture policy, never a source of production recommendations or training ro
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from .responses_wire import parse, digest, require
 from .joint import ordered_digest
 from .fork import reconstruct
+from .geometry import GeometrySession
 from .visible import observations, objects_of, coverage
 
 
@@ -153,7 +155,13 @@ def rank(view: dict, source: dict | None) -> dict:
 
 
 def prepare(
-    data: dict, manifest: dict, approved_sha: str, source: dict | None, root: Path
+    data: dict,
+    manifest: dict,
+    approved_sha: str,
+    source: dict | None,
+    root: Path,
+    *,
+    session: GeometrySession | None = None,
 ) -> dict:
     """Read manifest-pinned roles, paired evidence and receiver history for a mock fork."""
     require(
@@ -187,9 +195,21 @@ def prepare(
     if view is None:
         body = parse(data["turns"][-1][0])
         allowed = {t["name"] for t in body["tools"] if t.get("type") == "function"}
-        report = coverage(history, receiver.get("terms", ()), allowed)
-        return dict(reached=False, arms={}, allocation=3, public=report)
-    result = rank(view, source)
+        report = coverage(history, receiver.get("terms", ()), allowed, session=session)
+        if report["action"] != "move":
+            return dict(reached=False, arms={}, allocation=3, public=report)
+        # This is an offline geometry control. No history changes the program.
+        result = dict(
+            program="projection",
+            selected="projection",
+            shadow="projection",
+            calibrated=False,
+            hit=False,
+            advantage=None,
+        )
+        view = report
+    else:
+        result = rank(view, source)
     # Both branches get the same public choices. An uncalibrated rank never changes the request.
     slots = {}
     choice = view["choices"]
@@ -198,16 +218,22 @@ def prepare(
         ("P", result["program"]),
         ("M", result["selected"]),
     ):
-        slots[arm] = (
-            ""
-            if not label
-            else "Preserve access and support. Observe or abstain if unsure. "
-            + str(receiver["roles"])
-            + " "
-            + str({k: v["gap"] for k, v in choice.items()})
-            + " Prefer "
-            + label
-        )
+        if not label:
+            slots[arm] = ""
+        elif label == "projection":
+            slots[arm] = (
+                "Preserve access and support. Observe or hold if uncertain. "
+                + json.dumps(choice[label]["args"], sort_keys=True)
+            )
+        else:
+            slots[arm] = (
+                "Preserve access and support. Observe or abstain if unsure. "
+                + str(receiver["roles"])
+                + " "
+                + str({k: v["gap"] for k, v in choice.items()})
+                + " Prefer "
+                + label
+            )
     require(
         max(len(x.encode()) for x in slots.values()) <= manifest["slot_bytes"],
         "control does not fit",

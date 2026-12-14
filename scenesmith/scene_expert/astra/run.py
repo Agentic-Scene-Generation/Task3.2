@@ -387,6 +387,7 @@ def main() -> None:
                     self.passed = []
                     self.fork_audit = None
                     self.continuations = None
+                    self.geometry = {}
                     self.durations = {}
                     self.skipped = []
                     self.failed = []
@@ -400,6 +401,11 @@ def main() -> None:
                         self.failed.append(report.nodeid)
                     elif report.when == "call":
                         self.passed.append(report.nodeid)
+                        if "test_astra_geometry.py::" in report.nodeid:
+                            props = dict(report.user_properties)
+                            self.geometry[report.nodeid] = parse(
+                                props.get("control") or props["offsets"]
+                            )
                         if report.nodeid.endswith(
                             "test_astra_fork.py::test_continuations"
                         ):
@@ -422,6 +428,7 @@ def main() -> None:
                     *(
                         [
                             "tests/unit/test_astra_fork.py",
+                            "tests/unit/test_astra_geometry.py",
                             "tests/unit/test_astra_serial.py",
                         ]
                         if focused
@@ -438,6 +445,7 @@ def main() -> None:
             )
             require(
                 rc == 0
+                and checks.geometry
                 and checks.fork_audit is not None
                 and not checks.skipped
                 and not checks.failed

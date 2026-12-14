@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+from .geometry import TOOL, INVALID, GeometrySession
 from .oriented import register, _has
 from .responses_wire import digest, parse, require
 
@@ -13,6 +14,7 @@ def observations(history: list) -> tuple:
     task, state, pending = None, None, []
     refs, seen = [], set()
     readonly = {
+        TOOL,
         "get_current_scene_state",
         "check_physics",
         "check_reachability",
@@ -43,6 +45,8 @@ def observations(history: list) -> tuple:
             if name not in readonly:
                 require(not pending, "parallel edit")
                 state, refs = None, []
+            if name == TOOL:
+                require(not pending, "concurrent geometry")
             if name == "get_current_scene_state":
                 require(parse(item["arguments"]) == {}, "unexpected state arguments")
             pending.append((cid, name, pos))
@@ -79,7 +83,13 @@ def objects_of(result: dict) -> dict:
     return objects
 
 
-def coverage(history: list, terms: tuple[str, str, str], allowed: set[str]) -> dict:
+def coverage(
+    history: list,
+    terms: tuple[str, str, str],
+    allowed: set[str],
+    *,
+    session: GeometrySession | None = None,
+) -> dict:
     """Audit raw prompts without reading annotations or injecting fixture limits.
 
     SE(2) controls expose a floor convention, but do not certify contact, bbox
@@ -158,6 +168,27 @@ def coverage(history: list, terms: tuple[str, str, str], allowed: set[str]) -> d
                     lateral_m=dx * fy - dy * fx,
                     dimensions_m=[s["dimensions"], a["dimensions"]],
                 )
+        geometry = [r for r in refs if r["tool"] == TOOL]
+        if not missing and geometry and session is not None:
+            obs = geometry[-1]
+            require(
+                TOOL in allowed
+                and obs["index"] > ref["result"]
+                and parse(history[obs["index"]]["arguments"]) == out["bindings"],
+                "out of order geometry",
+            )
+            packet = parse(history[obs["result"]]["output"])
+            decision = session.decide(packet, obs["call"], out, terms)
+            out.update(
+                geometry_ref=dict(
+                    pre=packet["pre"],
+                    call=obs["call"],
+                    version=packet["scene"]["version"],
+                ),
+                next_observations=[],
+            )
+            out.update(decision)
+            return out
         missing.extend(
             ["footprint_origins", "room_and_openings", "floor_contact", "safe_interval"]
         )
@@ -172,12 +203,12 @@ def coverage(history: list, terms: tuple[str, str, str], allowed: set[str]) -> d
         options = (
             ["get_current_scene_state"]
             if state is None
-            else ["observe_scene", "check_physics", "check_reachability"]
+            else [TOOL, "observe_scene", "check_physics", "check_reachability"]
         )
         out["next_observations"] = [k for k in options if k in allowed - tried]
         if out["next_observations"]:
             out["action"] = "observe"
-    except (KeyError, TypeError, IndexError, ValueError, OverflowError, AttributeError):
+    except INVALID:
         out.update(
             missing=["invalid_public_prefix"], next_observations=[], action="abstain"
         )
