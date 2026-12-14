@@ -90,9 +90,11 @@ def file_sha(path: Path) -> str:
 
 def bundle() -> dict:
     """Match the PI canonical ordered inventory, including the projector."""
-    raw = Path(__file__).with_name("q8.json").read_bytes()
+    # The PI handoff has CRLF. Git stores JSON as LF on both platforms.
+    raw = Path(__file__).with_name("q8.json").read_bytes().replace(b"\r\n", b"\n")
     require(
-        sha(raw) == "b3c6c005e1ec3b3a7c95c9863746551fbd3acbbc13303eab6fa5f8a84a1ccd7e",
+        sha(raw.replace(b"\n", b"\r\n"))
+        == "b3c6c005e1ec3b3a7c95c9863746551fbd3acbbc13303eab6fa5f8a84a1ccd7e",
         "Q8 transfer manifest drift",
     )
     spec = json.loads(raw)
