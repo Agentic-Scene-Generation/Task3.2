@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -233,6 +234,8 @@ def admit(plan: dict, plan_sha: str, approval: dict, allocation: dict) -> None:
     """A service receipt has no authority over a scene or another worker."""
     require(
         approval.get("approved") is True
+        and approval.get("training_authorized") is False
+        and approval.get("authorized_arms") == ["base"]
         and approval.get("scope") == SCOPE[plan["phase"]]
         and approval.get("reviewer")
         and approval["plan_sha256"] == plan_sha
@@ -305,6 +308,11 @@ def run(plan: dict, plan_sha: str, allocation: dict, output: Path, log: Path) ->
         else:
             case_id, scene = "calibration", "scene_000"
             urls, history, prompt = calibration_inputs(plan)
+            views = output / "q8_calibration_views"
+            views.mkdir()
+            for name, url in zip(("00_top.png", "01_side.png"), urls, strict=True):
+                with (views / name).open("xb") as stream:
+                    stream.write(base64.b64decode(url.split(",", 1)[1], validate=True))
         with (
             owned_service(log, PORT, session) as (client, verify),
             gateway(output, case_id, session, client, verify) as endpoint,
@@ -331,6 +339,22 @@ def run(plan: dict, plan_sha: str, allocation: dict, output: Path, log: Path) ->
                     asyncio.run(
                         sdk_loop(output, endpoint, urls, history, prompt, trial)
                     )
+                trials = [read(output / f"trial_{i}.json") for i in range(4)]
+                durations = [t["tool_loop_seconds"] for t in trials[1:]]
+                record(
+                    log / "run_metrics.json",
+                    {
+                        "warmup_seconds": trials[0]["tool_loop_seconds"],
+                        "measured_tool_loops": len(durations),
+                        "raw_seconds": durations,
+                        "median_seconds": sorted(durations)[1],
+                        "max_seconds": max(durations),
+                        "retries": sum(t["retries"] for t in trials),
+                        "ttft_seconds": None,
+                        "transport": "nonstreaming",
+                        "comparison": "unmeasured",
+                    },
+                )
             else:
                 env["OPENAI_BASE_URL"] = endpoint
                 _scene(cmd, env, log, started + plan["hard_limit_sec"] - 60)
@@ -345,6 +369,13 @@ def run(plan: dict, plan_sha: str, allocation: dict, output: Path, log: Path) ->
         terminal["status"] = "wire_verified_pending_review"
     finally:
         terminal["elapsed_seconds"] = time.monotonic() - started
+        terminal["attempted_requests"] = len(
+            list(output.glob("application_dispatch/*/*.dispatch.json"))
+        )
+        terminal["completed_loops"] = len(list(output.glob("trial_*.json")))
+        terminal["worker_failures"] = len(
+            list(output.glob("q8_private/*.failure.json"))
+        )
         record(log / "exit_status.json", terminal)
 
 

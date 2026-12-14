@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from pathlib import Path
 
 from .contract import ALIAS, require, sha
@@ -23,6 +24,10 @@ def images(folder: Path, render_sha: str, hashes: list[str]) -> list[str]:
         and manifest["engine"] == "eevee"
         and manifest["resolution"] == 1536
         and manifest["taa_samples"] == 4
+        and manifest["samples"] == 4
+        and manifest["side"] == "production_default_corner"
+        and manifest["render_sha256"]
+        == dict(zip(("00_top.png", "01_side.png"), hashes, strict=True))
         and len(hashes) == len(set(hashes)) == 2,
         "view provenance or quality mismatch",
     )
@@ -32,7 +37,7 @@ def images(folder: Path, render_sha: str, hashes: list[str]) -> list[str]:
         require(sha(data) == pin, "missing or reordered view")
         with Image.open(BytesIO(data)) as image:
             require(
-                image.format == "PNG" and max(image.size) == 1536,
+                image.format == "PNG" and image.size == (1536, 1536),
                 "wrong native resolution",
             )
             image.verify()
@@ -66,6 +71,7 @@ async def sdk_loop(
     )
     from scenesmith.utils.openai import ReasoningPersistenceAsyncOpenAIClient
 
+    started = time.monotonic()
     executed = []
     hashes = [
         sha(base64.b64decode(url.split(",", 1)[1], validate=True)) for url in urls
@@ -149,6 +155,8 @@ async def sdk_loop(
             )
     check_loop(exchanges, urls, executed[0], result.final_output)
     receipt = {
+        "tool_loop_seconds": time.monotonic() - started,
+        "retries": 0,
         "decision": decision,
         "trial": trial,
         "views": hashes,

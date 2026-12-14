@@ -119,6 +119,8 @@ def _policy(path: Path, relative: Path) -> tuple[int | None, str]:
             return (5 if "acp_logs" in parts else 30), "log"
         return 10, "structured_evidence"
     if suffix in IMAGE_SUFFIXES:
+        if "q8_calibration_views" in parts and path.name in {"00_top.png", "01_side.png"}:
+            return 2, "native_q8_calibration_view"
         # Include original model-input/tool media and exported DPO images.
         # Intermediate renders/textures remain on the server by default.
         if ("slow_memory" in parts and "media" in parts) or (

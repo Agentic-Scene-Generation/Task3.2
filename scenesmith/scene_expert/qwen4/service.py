@@ -307,7 +307,8 @@ def gateway(
                     ),
                 )
                 status = 200
-            except Exception as exc:  # noqa: BLE001 - close the gateway on any unverified attempt
+            # Close the gateway on any unverified attempt, including a lost PID.
+            except Exception as exc:  # noqa: BLE001
                 failed.set()
                 status = 502
                 data = b'{"error":"Q8 contract violation"}'

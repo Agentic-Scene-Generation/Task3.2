@@ -27,6 +27,78 @@ RENDER_PIN = "02e8598ec1b608e31d89d9b81b667bf56a4e3dffc3d6b7163154c6ef69a2cb16"
 
 
 class ContractTest(unittest.TestCase):
+    def test_native_hydra_role_resolutions(self):
+        from hydra import compose, initialize_config_dir
+        from omegaconf import OmegaConf
+
+        from scenesmith.scene_expert.config_utils import (
+            resolve_component_flags,
+            resolve_scene_expert_config,
+        )
+        from scenesmith.scene_expert.qwen4.audit import resolved_roles
+
+        path = Path(__file__).resolve().parents[2] / "configurations"
+        with (
+            patch.dict(os.environ, {"SCENEEXPERT_MODEL_ID": q.ALIAS}),
+            initialize_config_dir(config_dir=str(path), version_base=None),
+        ):
+            cfg = OmegaConf.to_container(
+                compose(
+                    config_name="config", overrides=["experiment=scene_rsi_community"]
+                ),
+                resolve=True,
+            )
+        se = resolve_scene_expert_config(cfg)
+        flags = resolve_component_flags(cfg)
+        resolved_roles(cfg, se, flags)
+        for stage in q.STAGES:
+            key = stage.removesuffix("_mounted") + "_agent"
+            for group, role in (
+                ("openai", "model"),
+                ("session_memory", "summarization_model"),
+            ):
+                with (
+                    patch.dict(cfg[key][group], {role: "unsloth/Qwen3.8-27B-GGUF"}),
+                    self.assertRaises(ValueError),
+                ):
+                    resolved_roles(cfg, se, flags)
+        with self.assertRaises(ValueError):
+            resolved_roles(cfg, se, dict(flags, memory_writer=True))
+
+    def test_old_approval_and_gpu_allocation_rejected(self):
+        from scenesmith.scene_expert.qwen4.launch import admit
+
+        resources = {
+            "gpu_count": 1,
+            "replicas": 1,
+            "restarts": 0,
+            "hard_limit_sec": 3600,
+        }
+        plan = dict(resources, phase="calibration", pair_id="q8_test")
+        approval = {
+            "scope": "q8_service_only",
+            "approved": True,
+            "training_authorized": False,
+            "authorized_arms": ["base"],
+            "reviewer": "offline",
+            "plan_sha256": "0" * 64,
+            "pair_id": "q8_test",
+        }
+        allocation = dict(
+            resources, job_uid="fixture", worker_uid="cpu", plan_sha256="0" * 64
+        )
+        admit(plan, "0" * 64, approval, allocation)
+        for change in (
+            {"scope": "one_natural_train_first_visit"},
+            {"approved": False},
+            {"training_authorized": True},
+            {"plan_sha256": "a" * 64},
+        ):
+            with self.assertRaises(ValueError):
+                admit(plan, "0" * 64, {**approval, **change}, allocation)
+        with self.assertRaises(ValueError):
+            admit(plan, "0" * 64, approval, dict(allocation, gpu_count=2))
+
     def test_canonical_manifest(self):
         bundle = q.bundle()
         self.assertEqual(sum(p["size"] for p in bundle["parts"]), 49618160064)
