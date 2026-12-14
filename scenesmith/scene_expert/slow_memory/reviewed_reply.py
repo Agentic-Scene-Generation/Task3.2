@@ -86,6 +86,7 @@ class ReviewedReply(Frozen):
     signed_by: tuple[Name, Name]
     idempotency_key: Hash
     fast: Literal["success", "failure", "diagnostic"]
+    q4_reference: dict | None = None
     slow_candidate: bool
     reason: Name
     training_authorized: Literal[False] = False
@@ -291,7 +292,13 @@ def recover_reviewed_reply(
     inventory = json.loads(
         verified_bytes(run / "worker_inventory.json", seals["worker_inventory.json"])
     )
-    _require(inventory["retrieved_splits"] in ([], ["train"]), "unapproved retrieval")
+    use = None
+    if "q4_visit" in launch:
+        from ..qwen4.candidates import collection_evidence
+
+        use = collection_evidence(root, run, terminal_sha, plan, launch, inventory, packet)
+    else:
+        _require(inventory["retrieved_splits"] in ([], ["train"]), "unapproved retrieval")
     event = credit.timeline(run, terminal_sha, event)
     (i,) = [i for i, c in enumerate(event["calls"]) if c["request_id"] == request_id]
     sample = credit.reply_event(event, i)
@@ -347,6 +354,22 @@ def recover_reviewed_reply(
         )
     else:
         replay = asyncio.run(replay_move(sample, cfg))
+    reference = None
+    if use:
+        from ..qwen4.candidates import reply_reference
+
+        registry = bound_json(root, packet["geometry_review"], "geometry deduplication")
+        _require(registry["approved"] is True and registry["reviewer"].strip()
+                 and registry["terminal_sha256"] == terminal_sha
+                 and registry["geometry_sha256"] == geom
+                 and registry["use_sha256"] == use["use_sha256"]
+                 and isinstance(registry["other_geometry_sha256"], list),
+                 "unbound geometry review")
+        reference = reply_reference(
+            use, inventory, sample, reviewers, findings, cid, replay, geom,
+            [*target["protected_geometry_sha256"], *registry["other_geometry_sha256"]],
+            terminal_sha,
+        )
     origin = Origin(
         source="natural",
         namespace=target["namespace"],
@@ -384,6 +407,7 @@ def recover_reviewed_reply(
     )
     return ReviewedReply(
         origin=origin,
+        q4_reference=reference,
         action=action,
         run=run.relative_to(root).as_posix(),
         event_id=sample["event_id"],
@@ -434,7 +458,11 @@ def approved_reply(root: Path, reference: dict, purpose: str) -> ReviewedReply:
         grant["review"],
     )
     _require(
-        row.idempotency_key == grant["idempotency_key"]
+        (row.q4_reference is None or (
+            purpose == "slow" and grant.get("q4_reference") == row.q4_reference
+            and grant["reviewer"].strip().casefold() not in {n.casefold() for n in row.signed_by}
+        ))
+        and row.idempotency_key == grant["idempotency_key"]
         and row.origin.source == "natural"
         and row.credit_sha256 == grant["credit_sha256"]
         and row.action.replay_sha256 == grant["replay_sha256"]

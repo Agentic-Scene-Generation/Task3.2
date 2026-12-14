@@ -23,6 +23,7 @@ from .contract import (
     sha,
 )
 from .service import gateway, record
+from .use import development, fields, scope
 from ..slow_memory.repair_policy import target
 from ..slow_memory.visit_receipts import (
     identity as visit_identity,
@@ -257,12 +258,11 @@ def reviewed_q4(
     require(
         expected == terminal["application_artifact_sha256"][case], "Q4 evidence changed"
     )
-    if launch["source"] == "natural":
+    if launch["source"] in {"natural", "development"}:
         require(
-            plan["purpose"] == "natural_first_visit"
-            and file_sha(run / "approval.json") == launch["approval_sha256"]
+            file_sha(run / "approval.json") == launch["approval_sha256"]
             and file_sha(run / "allocation.json") == launch["allocation_receipt_sha256"]
-            and _json(run / "assigned_first_visit.json")["split"] == "train",
+            and _json(run / "assigned_first_visit.json")["split"] == ("development" if development(plan) else "train"),
             "unsigned Q4 source",
         )
         _check_grant(
@@ -284,7 +284,7 @@ def reviewed_q4(
         states == delivery["states"] and blends == delivery["blends"],
         "inconsistent Q4 delivery",
     )
-    if launch["source"] == "natural":
+    if launch["source"] in {"natural", "development"}:
         require(set(blends) == set(SUFFIX), "missing native blends")
     for stage in SUFFIX:
         checkpoint = _json(run / f"worker_states/{stage}.json")
@@ -394,7 +394,7 @@ def finish(output: Path, launch: dict) -> None:
     )
     states, blends = checkpoint_evidence(output.parent, output, launch)
     require(set(states) == set(SUFFIX), "incomplete delivery")
-    if launch["source"] == "natural":
+    if launch["source"] in {"natural", "development"}:
         require(set(blends) == set(SUFFIX), "missing native blend inputs")
     room = (output / _json(output / "worker_states/returned.json")["path"]).parents[2]
     house = _json(output / _json(output / "worker_states/final.json")["path"])
@@ -416,13 +416,22 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
     validate_roots(output, env)
     validate_binding(plan, policy)
     q = plan["q4_visit"]
+    use = fields(plan)
+    require(use, "new execution requires a precommitted purpose")
+    receiver = use["use"]["purpose"] == "receiver"
+    if receiver:
+        from ..replay_provenance import inside
+        from ..bank_admission import BANK_FILES
+        parent = inside(root, plan["memory_dir"])
+        require(all(not (parent/name).stat().st_mode & 0o222 for name in BANK_FILES)
+                and not parent.stat().st_mode & 0o222,"receiver parent is writable")
     require(
         root.resolve() == TREE
-        and plan["purpose"] == "natural_first_visit"
+        and (development(plan) or plan["purpose"] == "natural_first_visit")
         and not plan.get("prior_assignment")
         and plan["target"]["case_id"] not in RESERVED
         and plan["target"]["geometry_source"] == "fresh_text"
-        and plan["fast_condition"] == "cold_empty"
+        and plan["fast_condition"] == ("certified_history" if receiver else "cold_empty")
         and plan["hard_limit_sec"] > 60
         and not Path(env["SCENEEXPERT_EVAL_COMPILED_INPUTS_DIR"]).exists()
         and digest(source()) == q["source_sha256"],
@@ -482,17 +491,25 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
 
 
 def _check_grant(plan, launch, assignment, approval, allocation):
-    """Reject a development approval, different attempt or changed allocation."""
+    """Check purpose, single-run approval and allocation against the same use digest."""
+    use = fields(plan)
+    dev = development(plan)
+    if use:
+        require(all(artifact["use_sha256"] == use["use_sha256"] for artifact in
+                    (approval,allocation,launch,assignment))
+                and launch["use"] == assignment["use"] == use["use"]
+                and approval["reviewer"].strip().casefold() == plan["use_review"]["reviewer"].strip().casefold()
+                and assignment["fast_condition"] == launch["fast_condition"] == plan["fast_condition"],
+                "foreign pre-execution permission")
     require(
         approval.get("q4_scope") == VERSION
         and approval.get("reviewer")
-        and approval.get("scope") == "one_natural_train_first_visit"
+        and approval.get("scope") == scope(plan)
         and approval.get("approved") is True
         and approval.get("authorized_arms") == ["base"]
-        and plan["purpose"] == "natural_first_visit"
-        and launch["source"] == "natural"
-        and assignment["split"] == "train"
-        and assignment["provenance"] == "natural"
+        and plan["purpose"] == ("paired_engineering_only" if dev else "natural_first_visit")
+        and launch["source"] == assignment["provenance"] == ("development" if dev else "natural")
+        and assignment["split"] == ("development" if dev else "train")
         and assignment["policy_sha256"] == plan["behavior_policy"]["sha256"]
         and all(assignment[k] == v for k, v in plan["target"].items())
         and all(
@@ -529,6 +546,7 @@ def execute(
     from ..policy_pair import _write_terminal
 
     validate_roots(output, env)
+    require(fields(plan), "missing Q4 execution use")
     approval = args.approval.read_bytes()
     allocation = args.allocation_receipt.read_bytes()
     _check_grant(plan, launch, assignment, json.loads(approval), json.loads(allocation))

@@ -11,7 +11,7 @@ import random
 import shutil
 import subprocess
 
-from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT, NATURAL_VISIT
+from scenesmith.scene_expert.experiment_identity import FIRST_VISIT_TRANSPORT, NATURAL_VISIT, Q8_INFERENCE
 from scenesmith.scene_expert.geometry_lineage import geometry_keys, verify_historical_inputs
 from scenesmith.scene_expert.group_census import EXPOSED, SOURCE, official_rows, row_sha256
 from scenesmith.scene_expert.policy_pair import (
@@ -63,6 +63,11 @@ def campaign_membership(root: Path, official: dict) -> tuple[dict, dict]:
 
 def selected_target(root: Path, plan: dict) -> tuple[dict, AssignedCase]:
     """Reconstruct the draw from frozen registries and the all-fold lineage roster."""
+    from .qwen4.use import development
+    if development(plan):
+        from .qwen4.launch import development_case
+        _, _, case = development_case(root, plan)
+        return plan["target"], case
     if (
         plan["schema_version"] != SCHEMA
         or plan["arm_order"] != ["base"]
@@ -234,7 +239,8 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
     if row_sha256(policy) != plan["policy_content_sha256"]:
         raise ValueError("policy content changed")
     condition = plan.get("fast_condition")
-    if plan.get("purpose") == "natural_first_visit":
+    from .qwen4.use import development, fields
+    if plan.get("purpose") == "natural_first_visit" or development(plan):
         active = admission["records"]
         has_experience = bool(active.get("success") or active.get("failure"))
         if not ((condition == "cold_empty" and not any(active.values()))
@@ -253,12 +259,13 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
         from .qwen4.visit import validate_binding
 
         validate_binding(plan, policy)
+        optional.update(fields(plan))
         optional.update(q4_visit=plan["q4_visit"], identity=identity(uuid4().hex, plan_sha))
     return dict(
         **optional,
         fast_condition=condition,
         schema_version=version,
-        source="engineering_control" if "q4_visit" in plan and plan.get("purpose") == "engineering_control" else "natural",
+        source="development" if development(plan) else ("engineering_control" if "q4_visit" in plan and plan.get("purpose") == "engineering_control" else "natural"),
         plan_sha256=plan_sha,
         assignment_id=plan["assignment_id"],
         attempt_id=plan["attempt_id"],
@@ -270,11 +277,33 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
         native_trace=case.artifacts(output)["trace"].relative_to(output).as_posix(),
         arm="base",
         repair_policy=policy,
-        protocol=NATURAL_VISIT,
+        protocol=Q8_INFERENCE if "use" in optional else NATURAL_VISIT,
         stage_budget=baseline_stage_budget(),
         transport=FIRST_VISIT_TRANSPORT,
         target=target,
         dispatch_capture=frozen_dispatch_capture({target["case_id"]: case}),
+    )
+
+
+def assignment_for(plan: dict, sha: str, target: dict) -> dict:
+    """Derive the sealed allocation from the same purpose used at dispatch."""
+    from .qwen4.use import development, fields
+    dev = development(plan)
+    use = fields(plan)
+    return dict(
+        target,
+        namespace="sceneeval500",
+        task_id=target["case_id"],
+        fast_condition=plan.get("fast_condition"),
+        split="development" if dev else "train",
+        **use,
+        attempt_id=plan["attempt_id"],
+        assignment_id=plan["assignment_id"],
+        launch_plan_sha256=sha,
+        provenance="development" if dev else ("natural" if plan["purpose"] == "natural_first_visit" else "engineering_control"),
+        policy_sha256=plan["behavior_policy"]["sha256"],
+        assessor_sha256=plan["assessor_sha256"],
+        checks=plan["checks"],
     )
 
 
@@ -302,7 +331,11 @@ def dispatch(root, args, plan, sha):
         "scenesmith/scene_expert/slow_memory/repair_policy.py",
         "configurations/experiment/scene_rsi_community.yaml",
     }
-    if plan.get("purpose") == "natural_first_visit":
+    from .qwen4.use import development, fields, scope
+
+    dev = development(plan)
+    use = fields(plan)
+    if dev or plan.get("purpose") == "natural_first_visit":
         required.update({
             "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
             "scenesmith/scene_expert/geometry_lineage.py", "scenesmith/scene_expert/slow_memory/success_trajectory.py",
@@ -338,6 +371,10 @@ def dispatch(root, args, plan, sha):
             f"scenesmith/scene_expert/qwen4/{name}"
             for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
         )
+    if use:
+        required.add("scenesmith/scene_expert/qwen4/use.py")
+    if dev:
+        required.add("scenesmith/scene_expert/qwen4/preview.py")
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
     for ref in plan["source_files"]:
@@ -349,9 +386,9 @@ def dispatch(root, args, plan, sha):
         preflight_semantics(plan["repair_observation"], case.prompt)
         if "q4_visit" not in plan and file_hash(model_path(root, plan["processor_path"]) / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
             raise ValueError("template differs from preregistration")
-    if plan["purpose"] not in {"natural_first_visit", "engineering_control"}:
+    if not dev and plan["purpose"] not in {"natural_first_visit", "engineering_control"}:
         raise ValueError("unknown visit purpose")
-    if args.run and plan["purpose"] != "natural_first_visit":
+    if args.run and not dev and plan["purpose"] != "natural_first_visit":
         raise ValueError("engineering controls are offline only")
     if any(not _safe_id(plan[k]) for k in ("assignment_id", "attempt_id")):
         raise ValueError("invalid visit identity")
@@ -380,7 +417,7 @@ def dispatch(root, args, plan, sha):
         scene_rsi_release=True,
         arm_order=["base"],
         start_mode="text",
-        dimension=NATURAL_VISIT,
+        dimension=Q8_INFERENCE if use else NATURAL_VISIT,
         base=None,
         bank_admission=admission,
     )
@@ -403,20 +440,7 @@ def dispatch(root, args, plan, sha):
         or not _sha(plan["assessor_sha256"])
     ):
         raise ValueError("visit lacks frozen delivery contract")
-    assignment = dict(
-        target,
-        namespace="sceneeval500",
-        task_id=target["case_id"],
-        fast_condition=plan.get("fast_condition"),
-        split="train",
-        attempt_id=plan["attempt_id"],
-        assignment_id=plan["assignment_id"],
-        launch_plan_sha256=sha,
-        provenance="natural" if plan["purpose"] == "natural_first_visit" else "engineering_control",
-        policy_sha256=plan["behavior_policy"]["sha256"],
-        assessor_sha256=plan["assessor_sha256"],
-        checks=plan["checks"],
-    )
+    assignment = assignment_for(plan, sha, target)
     if "q4_visit" in plan and not args.inspect:
         from .qwen4.visit import prepare
 
@@ -462,7 +486,8 @@ def dispatch(root, args, plan, sha):
             json.dumps(
                 dict(
                     scope="dry_run",
-                    launch_preview=dict(preview, source="engineering_dry_run"),
+                    launch_preview=dict(preview, source="development" if dev else "engineering_dry_run"),
+                    assignment=assignment,
                     plan_sha256=sha,
                     target=target,
                     command=cmd,
@@ -479,7 +504,7 @@ def dispatch(root, args, plan, sha):
     if (
         approval.get("approved") is not True
         or approval.get("authorized_arms") != ["base"]
-        or approval.get("scope") != "one_natural_train_first_visit"
+        or approval.get("scope") != scope(plan)
         or approval.get("plan_sha256") != sha
         or allocation.get("plan_sha256") != sha
         or allocation.get("arm") != "base"

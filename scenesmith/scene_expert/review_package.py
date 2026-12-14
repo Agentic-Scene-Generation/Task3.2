@@ -376,7 +376,7 @@ def _assigned_visual(
                 or result_root != root / "outputs/slow_memory" / run_id):
             raise ValueError("group delivery differs from the assigned arm")
         return None
-    if plan.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+    if plan.get("schema_version") in {"sceneexpert.natural_train_visit.v1", "scenersi.q4.paired_development.v1"}:
         from scenesmith.scene_expert.natural_visit import selected_target
         target, case = selected_target(root, plan)
         if run_id != plan["pair_id"] + "_base" or result_root != root / "outputs/critic_probe" / run_id:

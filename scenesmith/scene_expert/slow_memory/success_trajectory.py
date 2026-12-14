@@ -28,7 +28,7 @@ def partition(assignments: list[dict]) -> None:
     folds, ids = {}, set()
     for item in assignments:
         aid, fold = item["assignment_id"], item["split"]
-        if not aid or aid in ids or fold not in {"train", "validation", "test"}:
+        if not aid or aid in ids or fold not in {"train", "validation", "test", "development"}:
             raise ValueError("duplicate assignment or invalid fold")
         ids.add(aid)
         task = (item["namespace"], item["task_id"])
@@ -262,12 +262,22 @@ def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
         "unsealed Q4 execution",
     )
     plan = json.loads(verified_bytes(run / "visit_plan.json", launch["plan_sha256"]))
+    from ..qwen4.use import fields
+
+    use = fields(plan)
+    receiver = use.get("use", {}).get("purpose") == "receiver"
+    if use:
+        require(all(all(r[k] == v for k,v in use.items()) for r in (inventory, launch, item))
+                and item["split"] == use["use"]["split"]
+                and json.loads(verified_bytes(run / "assigned_first_visit.json",
+                                             seals["assigned_first_visit.json"])) == item,
+                "foreign use or changed assignment")
     policy = launch["repair_policy"]
     require(
         plan["fast_condition"]
         == launch["fast_condition"]
         == item["fast_condition"]
-        == "cold_empty"
+        == ("certified_history" if receiver else "cold_empty")
         and plan["policy_content_sha256"] == _policy_hash(policy)
         and item["provenance"] == launch["source"]
         and item["prompt_sha256"] == launch["target"]["prompt_sha256"],
@@ -289,7 +299,7 @@ def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
             for k in ("case_id", "prompt_sha256", "raw_row_sha256")
         )
         and isinstance(records, dict)
-        and all(v == {} for v in records.values()),
+        and (bool(records.get("success") or records.get("failure")) if receiver else all(v == {} for v in records.values())),
         "invalid cold bank admission",
     )
     for phase in ("before", "after"):
@@ -319,6 +329,8 @@ def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
     )
     counts, splits = retrieval_counts(trace["stages"], records)
     for stage in trace["stages"]:
+        if receiver:
+            continue
         pack = stage["memory_pack"]
         require(
             not any(
@@ -343,8 +355,7 @@ def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
         )
     require(
         [row["stage"] for row in counts] == list(STAGES)
-        and not splits
-        and all(row["selected"] == 0 for row in counts),
+        and (receiver or (not splits and all(row["selected"] == 0 for row in counts))),
         "incomplete or nonempty cold trace",
     )
     for did in dict.fromkeys(call["decision_id"] for call in calls):
@@ -397,7 +408,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         for key in geometry_keys(allocation):
             geometry_owners.setdefault(key, set()).add(owner)
     for aid, item in cases.items():
-        if item["split"] != "train":
+        if item["split"] not in {"train","development"}:
             continue
         decision = review["attempts"].get(aid) or {}
         state = reach = "unknown"
@@ -418,7 +429,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     raise ValueError("expected canonical launch receipt")
                 launch = original(root, ref)
                 if (
-                    (launch.get("source") != "natural" and not (
+                    (item["split"] == "development") != (launch.get("source") == "development")
+                    or (launch.get("source") == "development" and "q4_visit" not in launch)
+                    or (launch.get("source") not in {"natural","development"} and not (
                         launch.get("source") == "engineering_control" and item["provenance"] == "engineering_control"
                     ))
                     or launch.get("fast_condition") != item.get("fast_condition")
@@ -476,7 +489,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                         generated[aid] = fingerprint
                         geometry_owners.setdefault(fingerprint, set()).add(aid)
                 eligible = bool(
-                    evidence and evidence["splits"] in ([], ["train"])
+                    item["split"] == "train" and evidence and evidence["splits"] in ([], ["train"])
                     and evidence["trainable"]
                     and item.get("geometry_source") != "unknown"
                     and (item.get("geometry_source") != "fresh_text" or aid in generated)
@@ -507,6 +520,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 assignment_id=aid,
                 attempt_id=item["attempt_id"],
                 family=item["family"],
+                split=item["split"],
+                provenance=item["provenance"],
                 reach=reach,
                 delivery=state,
                 reason=reason,
@@ -557,8 +572,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         behavior_condition=behavior["condition"],
         trajectories=examples,
         ledger=outcomes,
-        cross_table=cross_table(outcomes),
-        recoverable_fraction=reach_interval(outcomes),
+        cross_table=cross_table([row for row in outcomes if row["split"] == "train"]),
+        recoverable_fraction=reach_interval([row for row in outcomes if row["split"] == "train"]),
         eligible_families=len({x["family"] for x in examples}),
         verified_edit_families=len({x["family"] for x in examples if x["edit_outcome"] == "verified_edit"}),
         eligible_edit_counts={label: sum(x["edit_outcome"] == label for x in examples)
@@ -570,7 +585,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         eligible_originals=len({x["raw_row_sha256"] for x in examples}),
         processor_sha256=behavior["processor_sha256"],
         behavior_policy_sha256=plan["behavior_policy"]["sha256"],
-        counts=dict(Counter(row["delivery"] for row in outcomes)),
+        counts=dict(Counter(row["delivery"] for row in outcomes if row["split"] == "train")),
     )
 
 

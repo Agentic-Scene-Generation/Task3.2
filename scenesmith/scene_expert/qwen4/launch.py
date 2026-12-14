@@ -72,6 +72,10 @@ def source() -> dict:
 
 def development_case(root: Path, plan: dict) -> tuple:
     """Reuse the approved four-family development cohort and native prompt registry."""
+    from .use import development, development_target
+
+    if development(plan):
+        return development_target(root, plan)
     require(
         plan["schema_version"] == SCHEMA
         and plan["phase"] == "scene"

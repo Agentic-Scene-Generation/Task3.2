@@ -305,6 +305,23 @@ def _collect(output: Path, case_id: str, session: dict) -> dict:
         "training_eligible": False,
         "index": index,
     }
+    if "fixture_use" in launch:
+        from .use import fixture_fields
+        require(launch["source"] == "engineering_control" and service is None
+                and sha((output / "visit_plan.json").read_bytes()) == launch["plan_sha256"],
+                "rehearsal cannot be a production receipt")
+        fixture = fixture_fields(_read(output / "visit_plan.json"))
+        require(launch["fixture_use"] == fixture, "unbound rehearsal")
+        report.update(fixture)
+    if "use_sha256" in launch:
+        from .use import permission
+        plan = _read(output / "visit_plan.json")
+        use = permission(plan)
+        require(sha((output / "visit_plan.json").read_bytes()) == launch["plan_sha256"]
+                and launch["use"] == use["use"] and launch["use_sha256"] == use["use_sha256"]
+                and launch["source"] == use["use"]["source"] and service is not None,
+                "missing or changed pre-execution use")
+        report.update(use)
     return report
 
 

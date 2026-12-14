@@ -1548,7 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(plan, dict):
             raise ValueError("pair plan must be a JSON object")
         plan_sha = hashlib.sha256(raw_plan).hexdigest()
-        if plan.get("schema_version") == "sceneexpert.natural_train_visit.v1":
+        if plan.get("schema_version") in {"sceneexpert.natural_train_visit.v1", "scenersi.q4.paired_development.v1"}:
             from scenesmith.scene_expert.natural_visit import dispatch as visit
             return visit(root, args, plan, plan_sha)
         if plan.get("schema_version") == "sceneexpert.group_trial.v1":

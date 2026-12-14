@@ -110,6 +110,8 @@ def _setup(output, mode):
             views=["top", "side"],
         ),
     )
+    if mode == "candidate_fixture":
+        plan["fixture_use"] = "candidate_collection"
     record(output / "visit_plan.json", plan)
     admission = dict(
         schema_version=ADMISSION_SCHEMA,
@@ -129,6 +131,9 @@ def _setup(output, mode):
         dict(job_uid="mock", worker_uid="mock"),
         admission,
     )
+    if mode == "candidate_fixture":
+        from scenesmith.scene_expert.qwen4.use import fixture_fields
+        launch["fixture_use"] = fixture_fields(plan)
     return launch, case, con
 
 
@@ -442,6 +447,9 @@ def test_q4_native(tmp_path, monkeypatch, mode):
             group.replay_reply_group(row, actions, row["edits"], furniture_cfg=cfg)
         )
         assert len(report["steps"]) == len(args)
+        if mode == "candidate_fixture":
+            from tests.unit.test_q4_use import check_reference
+            check_reference(tmp_path, launch, row, report, pin)
         assert control.to_state_dict() == before
 
 
