@@ -25,14 +25,14 @@ def fixture() -> tuple:
         description="Move existing furniture in meters, yaw in degrees.",
         parameters=dict(
             type="object",
-            additionalProperties=False,
-            required=["object_id", "x", "y", "yaw"],
             properties=dict(
                 object_id={"type": "string"},
                 x={"type": "number"},
                 y={"type": "number"},
                 yaw={"type": ["number", "null"]},
             ),
+            required=["object_id", "x", "y", "yaw"],
+            additionalProperties=False,
         ),
     )
     params = dict(object_id="mock_09", x=1.25, y=-0.5, yaw=None)
@@ -93,7 +93,7 @@ def fixture() -> tuple:
         credit="net_repair",
         failures=[],
         usage={},
-        tool_schema_sha256=digest([tool]),
+        tool_schema_sha256=j.ordered_digest([tool]),
     )
     skill = dict(
         memory_id="sample",
@@ -152,7 +152,7 @@ def handshake(dest: Path, processor_path: Path | None = None) -> dict:
             )
         return dict(
             **base,
-            observed_prefix_hash=digest(item["call"]["prompt"]),
+            observed_prefix_hash=j.prefix_digest(item["call"]),
             replay_status="not_run",
             decoded_calls_sha256="",
             token_boundary_verified=False,

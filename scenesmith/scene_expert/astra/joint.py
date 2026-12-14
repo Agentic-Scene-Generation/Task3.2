@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import base64
+from copy import deepcopy
 from io import BytesIO
 import json
 import re
@@ -21,7 +22,7 @@ from .responses_wire import (
     validate_args,
 )
 
-VERSION = "scenersi.joint.v1"
+VERSION = "scenersi.joint.v2"
 TABLES = ("skills", "decisions", "evidence")
 USES = ("joint_inference", "teacher_bc", "derived_rl", "redistribution")
 ID = r"[A-Za-z0-9_-]{1,100}"
@@ -161,12 +162,23 @@ def encode(rows: list) -> bytes:
             r,
             ensure_ascii=False,
             allow_nan=False,
-            sort_keys=True,
+            # Qwen renders nested tool schemas in insertion order.
+            sort_keys=False,
             separators=(",", ":"),
         ).encode()
         + b"\n"
         for r in rows
     )
+
+
+def ordered_digest(value: Any) -> str:
+    """Hash the actual JSON key order of a template-sensitive view."""
+    return sha(encode([value]))
+
+
+def prefix_digest(call: dict) -> str:
+    """Bind student-visible messages, tools and original image metadata before reply."""
+    return ordered_digest({key: call[key] for key in ("prompt", "tools", "images")})
 
 
 def inventory(files: dict[str, bytes]) -> list:
@@ -319,7 +331,7 @@ def _project(d: Decision, e: Evidence, files: dict, g: Authorization) -> dict:
         ),
         "incomplete or adverse evidence",
     )
-    require(e.tool_schema_sha256 == digest(d.tools), "tool drift")
+    require(e.tool_schema_sha256 == ordered_digest(d.tools), "tool drift")
     tools = tools_by_name(d.tools)
     prompt, media = _prefix(d, files, tools)
     calls = [_action(c, tools) for c in d.ordered_calls]
@@ -527,7 +539,7 @@ def receive(
             row["reject_reason"] = "duplicate"
         else:
             try:
-                receipt = inspect(kind, item)
+                receipt = inspect(kind, deepcopy(item))
                 require(
                     receipt["student_policy"] == g.student_policy
                     and receipt["template_hash"] == g.template_hash,
@@ -536,7 +548,7 @@ def receive(
                 observed = receipt["observed_prefix_hash"]
                 require(re.fullmatch(PIN, observed), "prefix missing")
                 expected = (
-                    digest(item["call"]["prompt"])
+                    prefix_digest(item["call"])
                     if kind == "event_id"
                     else receipt["expected_prefix_hash"]
                 )
@@ -549,7 +561,7 @@ def receive(
                     passed = (
                         passed
                         and receipt["decoded_calls_sha256"]
-                        == digest(item["call"]["assistant"]["tool_calls"])
+                        == ordered_digest(item["call"]["assistant"]["tool_calls"])
                         and receipt["token_boundary_verified"] is True
                     )
                 row.update(
@@ -668,7 +680,8 @@ def projection_check(processor: Any, view: dict, student_template: dict) -> dict
     return dict(
         sequence=int(labels.numel()),
         supervised=int(selected.numel()),
-        decoded_calls_sha256=digest(calls),
+        decoded_calls_sha256=ordered_digest(calls),
+        observed_prefix_hash=prefix_digest(call),
         token_boundary_verified=True,
     )
 

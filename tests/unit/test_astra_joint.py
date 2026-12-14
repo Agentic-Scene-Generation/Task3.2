@@ -202,3 +202,41 @@ def test_relative_receipt_root(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     assert handshake(Path("relative"))["real_rows"] == 0
+
+
+def test_tool_order_survives_wire_and_binds_receiver(tmp_path):
+    tables, media, g = fixture()
+    root = j.export(tmp_path, tables, media, g)
+    _, _, views = j.read_bundle(root, lambda *a: g)
+    call = views[0]["call"]
+    original = tables["decisions"][0]["tools"][0]["parameters"]
+    exported = call["tools"][0]["function"]["parameters"]
+    assert list(exported) == list(original)
+    before = j.prefix_digest(call)
+    reordered = json.loads(json.dumps(original, sort_keys=True))
+    assert original == reordered and j.ordered_digest(original) != j.ordered_digest(
+        reordered
+    )
+
+    def inspect(kind, item):
+        if kind == "memory_id":
+            raise ValueError("not under test")
+        changed = item["call"]
+        changed["tools"][0]["function"]["parameters"] = reordered
+        assert j.prefix_digest(changed) != before
+        return dict(
+            student_policy=g.student_policy,
+            template_hash=g.template_hash,
+            observed_prefix_hash=j.prefix_digest(changed),
+            visible_equivalent=True,
+            replay_status="matched",
+            token_boundary_verified=True,
+            decoded_calls_sha256=j.ordered_digest(changed["assistant"]["tool_calls"]),
+        )
+
+    counts = j.receive(root, lambda *a: g, tmp_path / "receipt", inspect, set())
+    assert counts["isolation"] == 1 and counts["accepted"] == 0
+    tables["decisions"][0]["tools"][0]["parameters"] = reordered
+    g.content_sha256 = digest(j.inventory(j.content(tables, media)))
+    with pytest.raises(ValueError, match="tool drift"):
+        j.export(tmp_path / "drift", tables, media, g)
