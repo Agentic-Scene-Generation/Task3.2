@@ -15,8 +15,19 @@ def witness(runtime: Any, phase: str, scene: Any, **data: Any) -> None:
         return
     root = Path(runtime.scope["dir"]) / "private"
     root.mkdir(exist_ok=True, mode=0o700)
-    state = scene.to_state_dict()
-    payload = {"state": state, **data}
+    from ..slow_memory.repair_index import snapshot
+
+    if phase == "prefix":
+        from .audit import checker
+
+        data["checker"] = checker()
+    payload = {
+        **snapshot(scene, Path(scene.scene_dir)),
+        "room": str(scene.room_id),
+        "room_type": getattr(scene, "room_type", None),
+        "phase": phase,
+        **data,
+    }
     raw = json.dumps(
         payload, sort_keys=True, allow_nan=False, separators=(",", ":")
     ).encode()
@@ -32,8 +43,9 @@ def witness(runtime: Any, phase: str, scene: Any, **data: Any) -> None:
             "frame",
             phase=phase,
             pin=pin,
-            state=digest(state),
+            state=digest(payload["state"]),
             call_id_ref=data.get("call_id"),
+            seq=data.get("seq"),
         )
 
 
@@ -44,4 +56,9 @@ def delivery(checkpoint: Path) -> None:
     rt = current()
     if rt and rt.mode == "astra":
         with rt.ledger.transaction() as db:
-            rt.ledger.log(db, "house", sha256=sha(checkpoint.read_bytes()))
+            rt.ledger.log(
+                db,
+                "house",
+                sha256=sha(checkpoint.read_bytes()),
+                path=str(checkpoint.resolve()),
+            )

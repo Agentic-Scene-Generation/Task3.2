@@ -361,6 +361,7 @@ class Ledger:
                 "settled",
                 seq=seq,
                 response=reply["id"],
+                response_sha=digest(reply),
                 server=server_id,
                 model=reply["model"],
                 input=i,

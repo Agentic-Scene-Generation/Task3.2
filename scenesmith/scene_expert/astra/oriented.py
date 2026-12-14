@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+import sqlite3
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.evidence import (
@@ -19,7 +20,7 @@ from scenesmith.scenebenchmark_critic.intent_schema import (
 from scenesmith.scenebenchmark_critic.relation_registry import relation_spec
 from .responses_wire import digest, require, sha
 
-VERSION = "oriented_furniture.v1"
+VERSION = "oriented_furniture.v2"
 PROTECTIONS = {"collision", "door", "inside", "passage", "support", "group"}
 
 
@@ -64,7 +65,11 @@ def register(prompt: str, subject: str, target: str, anchor_phrase: str) -> dict
     key, sentence = matches[0]
 
     def role(c: str) -> dict:
-        return dict(category=c, count=1, quantifier="exactly")
+        from scenesmith.scenebenchmark_critic.intent_schema import IntentSelector
+
+        return IntentSelector(category=c, count=1, quantifier="exactly").model_dump(
+            exclude_none=True
+        )
 
     predicate = dict(
         stage="furniture",
@@ -264,21 +269,34 @@ def assess(event: dict) -> dict:
     """Classify a complete observed reply without selecting an intermediate tool winner."""
     try:
         return _assess(event)
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        AttributeError,
+        OSError,
+        RuntimeError,
+        ArithmeticError,
+        sqlite3.Error,
+    ):
         return {"credit": "unknown", "Y": 0}
 
 
 def _assess(e: dict) -> dict:
+    from .audit import verify
+
+    verify(e)
     spec = e["spec"]
     frames = e["frames"]
     phases = [f["phase"] for f in frames]
     idx = phases.index("before")
+    runner = phases.index("runner")
+    adopted = phases.index("adopted")
     require(
-        phases
-        == ["prior"] * idx
-        + ["before", "runner", "adopted", "returned"]
-        + ["subsequent"] * (len(frames) - idx - 6)
-        + ["furniture", "final"],
+        [p for p in phases if p not in ("prior", "step", "subsequent")]
+        == ["before", "runner", "adopted", "returned", "furniture", "final"]
+        and runner - idx == len(e["calls"]),
         "incomplete timeline",
     )
     require(
@@ -307,23 +325,23 @@ def _assess(e: dict) -> dict:
             damaged |= not protections <= passed
         protections |= passed
         if any(not role for role in ids[n]["primary"]):
-            require(n <= idx, "missing endpoint")
+            require(n < runner, "missing endpoint")
             checks.append(None)
             continue
         require(frame["front_visible"] is True, "unobservable anchor")
         checks.append(native(frame["report"], spec, e["prompt"], pair, frame["front"]))
     ok = [c and c["verification_status"] == "verified_pass" for c in checks]
     require(
-        all(checks[idx + 1 :]) and frames[idx]["front_visible"] is True,
+        all(checks[runner:]) and frames[idx]["front_visible"] is True,
         "missing evidence",
     )
     require(
-        e["review"]["adopted"] is ok[idx + 2]
+        e["review"]["adopted"] is ok[adopted]
         and e["review"]["final"] is ok[-1]
         and e["review"]["damage"] is damaged,
         "unresolved blind review",
     )
-    y = int(ok[idx + 2] and ok[-1] and not damaged)
+    y = int(ok[adopted] and ok[-1] and not damaged)
     actions = e["calls"]
     require(
         actions
@@ -331,18 +349,25 @@ def _assess(e: dict) -> dict:
         and all(c["call_id"] and c["returned"] is True for c in actions),
         "missing tool result",
     )
-    before = frames[idx]["state"]["objects"]
-    after = frames[idx + 1]["state"]["objects"]
+
+    def positions(frame: dict) -> dict:
+        return {
+            obj["id"]: obj
+            for obj in frame["report"]["case_pack"]["scene_geometry"]["objects"]
+        }
+
+    before, after = positions(frames[idx]), positions(frames[runner])
 
     def location(objects: dict, key: str) -> list:
-        return objects[key]["center_xy"]
+        return objects[key]["bbox_world"]["center"][:2]
 
     offset = relative(
         location(after, pair[0]), location(after, pair[1]), frames[idx]["front"]
     )
     require(
-        before[pair[1]] == after[pair[1]]
-        and frames[idx]["front"] == frames[idx + 1]["front"],
+        frames[idx]["state"]["objects"][pair[1]]["transform"]
+        == frames[runner]["state"]["objects"][pair[1]]["transform"]
+        and frames[idx]["front"] == frames[runner]["front"],
         "changed anchor",
     )
     previous = (
@@ -363,15 +388,15 @@ def _assess(e: dict) -> dict:
         return dict(credit="non_model", Y=y)
     require(
         e["action_replay"]
-        == digest([actions, frames[idx]["state"], frames[idx + 1]["state"]])
+        == digest([actions, frames[idx]["state"], frames[runner]["state"]])
         and e["proposal_matches_execution"] is True,
         "proposal/transform mismatch",
     )
     if ok[idx]:
         return dict(credit="maintained" if all(ok[idx:]) else "lost", Y=y)
-    if not ok[idx + 1]:
-        return dict(credit="non_model" if any(ok[idx + 2 :]) else "failure", Y=y)
-    if not all(ok[idx + 1 :]):
+    if not ok[runner]:
+        return dict(credit="non_model" if any(ok[runner + 1 :]) else "failure", Y=y)
+    if not all(ok[runner:]):
         return dict(credit="lost", Y=y)
     if any(ok[:idx]):
         return dict(credit="restored", Y=y)

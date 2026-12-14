@@ -10,6 +10,7 @@ from pathlib import Path
 
 from scenesmith.scene_expert.memory.schemas import PlacementExperience, SuccessCase
 from scenesmith.scene_expert.schemas import MemoryPack, RetrievedMemorySelection
+from .audit import corroborated
 from .oriented import VERSION, assess, bind, endpoints
 from .responses_wire import digest, parse, require
 
@@ -178,6 +179,7 @@ def publish(
     current, rows = load(root)
     if (
         not step
+        or not corroborated(event, review)
         or review["novel_over_program"] is not True
         or review["evidence_confirmed"] is not True
     ):
@@ -256,7 +258,8 @@ def branch_points(points: dict) -> str:
     views = set()
     for arm, point in points.items():
         require(
-            point["consumer"] == "before_global_planner"
+            point["consumer"] in ("before_global_planner", "before_designer_repair")
+            and point["consumer"] == points["H"]["consumer"]
             and point["exposures"] == []
             and point["arm"] == arm,
             "contaminated prefix",
@@ -279,12 +282,85 @@ def branch_points(points: dict) -> str:
             else:
                 require(not pending, "broken tool group")
         require(not pending, "unanswered tool")
-        views.add(digest({k: point[k] for k in FIELDS}))
+        from .joint import ordered_digest
+
+        views.add(ordered_digest({k: point[k] for k in FIELDS}))
     require(
         len(views) == 1 and len(dirs) == len(sessions) == 3,
         "nonidentical or shared arms",
     )
     return views.pop()
+
+
+def design(condition: str, order: str, slot_bytes: int) -> dict:
+    """Pin this common intervention policy before allocating independent branches."""
+    require(
+        condition in ("misaligned_front", "peer_visible", "support_pending")
+        and sorted(order) == sorted("HPM")
+        and type(slot_bytes) is int
+        and slot_bytes >= len(PROGRAM.encode()),
+        "invalid allocation",
+    )
+    return dict(
+        condition=condition,
+        order=order,
+        slot_bytes=slot_bytes,
+        program=digest(PROGRAM),
+        schema=VERSION,
+        trigger="first_public_observation",
+    )
+
+
+def trigger(plan: dict, pin: str, points: dict, observations: list) -> dict:
+    """Use the first eligible public observation only, without access to outcomes."""
+    require(
+        digest(plan) == pin
+        and plan == design(plan["condition"], plan["order"], plan["slot_bytes"]),
+        "changed allocation",
+    )
+    prefix = branch_points(points)
+    condition = plan["condition"]
+    public = points["H"]["visible_history"]
+    require(
+        points["H"]["consumer"]
+        == (
+            "before_designer_repair"
+            if condition == "misaligned_front"
+            else "before_global_planner"
+        ),
+        "wrong trigger site",
+    )
+
+    def eligible(row: dict) -> bool:
+        if row.get("anchor_front_visible") is not True:
+            return False
+        if condition == "misaligned_front":
+            return (
+                row.get("subject_visible") is True
+                and row.get("misaligned_front") is True
+                and row.get("repaired") is False
+            )
+        return row.get("subject_visible") is False and row.get(condition) is True
+
+    # Observations are a frozen projection of the shared public history, never critic labels.
+    require(
+        observations
+        == [r["public_observation"] for r in public if "public_observation" in r],
+        "unbound observations",
+    )
+    first = next((i for i, row in enumerate(observations) if eligible(row)), None)
+    reached = (
+        first is not None
+        and first == len(observations) - 1
+        and public[-1].get("public_observation") == observations[first]
+    )
+    return dict(
+        prefix=prefix,
+        plan=pin,
+        first=first,
+        reached=reached,
+        conditions=[condition] if reached else [],
+    )
 
 
 def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, list]:
@@ -316,14 +392,21 @@ def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, lis
         ),
         "source overlap",
     )
+    plan = receiver["plan"]
+    observed = trigger(
+        plan, receiver["plan_pin"], receiver["points"], receiver["observations"]
+    )
     for row in reversed(rows):
         case = _verify(row["record"])
-        if case.placement_experience.applicability[0] not in receiver["conditions"]:
+        if case.placement_experience.applicability[0] not in observed["conditions"]:
             rejected.append([row["key"], "condition not met"])
             continue
         if arm == "M":
-            return case.placement_experience.procedure[0] + " " + GUIDE, rejected
-    return (PROGRAM if arm == "P" else ""), rejected
+            text = case.placement_experience.procedure[0] + " " + GUIDE
+            if len(text.encode()) <= plan["slot_bytes"]:
+                return text, rejected
+            rejected.append([row["key"], "slot budget"])
+    return (PROGRAM if arm in ("P", "M") else ""), rejected
 
 
 def planner_pack(
@@ -335,7 +418,19 @@ def planner_pack(
     if stage != "furniture":
         return pack
     spec = scope["spec"]
-    cid = bind(spec, prompt, contract)
+    try:
+        cid = bind(spec, prompt, contract)
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        with runtime.ledger.transaction() as db:
+            runtime.ledger.log(
+                db,
+                "binding_unknown",
+                stage=stage,
+                arm=runtime.arm,
+                run=runtime.run,
+                registration=digest(spec),
+            )
+        raise
     with runtime.ledger.transaction() as db:
         require(
             not any(r["kind"] == "retrieval" for r in runtime.ledger.records(db)),
@@ -418,15 +513,15 @@ def comparison(arms: dict) -> dict:
         return result
 
     def divergence(k: str) -> int | None:
-        from itertools import zip_longest
-
         return next(
             (
                 n
                 for n, (a, b) in enumerate(
-                    zip_longest(arms["M"]["replies"], arms[k]["replies"])
+                    zip(arms["M"]["replies"], arms[k]["replies"])
                 )
-                if digest(actions(a)) != digest(actions(b))
+                if a is not None
+                and b is not None
+                and digest(actions(a)) != digest(actions(b))
             ),
             None,
         )
@@ -435,6 +530,20 @@ def comparison(arms: dict) -> dict:
         prefix=prefix,
         Y=y,
         primary=y["M"] - y["P"],
+        program=y["P"] - y["H"],
+        allocation=len(arms),
+        exposure={
+            k: {key: r.get(key) for key in ("reached", "hit", "injected")}
+            for k, r in arms.items()
+        },
+        unknown=[
+            k
+            for k, r in arms.items()
+            if any(
+                type(r.get(key)) is not bool for key in ("adopted", "final", "damage")
+            )
+        ],
+        scene_passed={k: r.get("scene_passed") for k, r in arms.items()},
         secondary=y["M"] - y["H"],
         first_difference={k: divergence(k) for k in "PH"},
         infrastructure=[k for k, r in arms.items() if r["complete"] is not True],

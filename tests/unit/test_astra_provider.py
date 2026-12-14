@@ -80,7 +80,8 @@ def isolated(monkeypatch):
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
 
 
-def test_agent_and_direct(tmp_path):
+@pytest.mark.parametrize("case", ["461", "467"])
+def test_agent_and_direct(tmp_path, case):
     from agents import Agent, Runner, RunConfig, ModelSettings, function_tool
     from scenesmith.scene_expert.task_compiler import TaskCompiler
     from scenesmith.agent_utils.thinking import thinking_directive_from_effort
@@ -106,6 +107,10 @@ def test_agent_and_direct(tmp_path):
     def wire(req):
         b = parse(req.content)
         sent.append(b)
+        from scenesmith.scene_expert.astra.responses_wire import sha
+
+        with runtime.ledger.transaction() as db:
+            assert runtime.ledger.records(db)[-1]["wire_sha"] == sha(req.content)
         assert str(req.url) == BASE + "/responses"
         if len(sent) == 1:
             return httpx.Response(
@@ -132,9 +137,24 @@ def test_agent_and_direct(tmp_path):
             )
         return httpx.Response(200, json=response(len(sent)))
 
+    runtime = None
+
     async def run():
+        nonlocal runtime
         ledger = Ledger(tmp_path / "wire.db", limits())
-        runtime = Runtime(ledger, "synthetic", "M", slot="blue")
+        from tests.unit.test_astra_memory import compiled
+        from scenesmith.scene_expert.astra import bank
+
+        spec, prompt_text, contract = compiled(case)
+        runtime = Runtime(ledger, "synthetic", "X")
+        runtime.scope = dict(spec=spec, rejections=[], dir=str(tmp_path))
+        pack = bank.planner_pack(runtime, "furniture", prompt_text, contract, {})
+        assert not pack.selections and not pack.skill_texts
+        scene = SimpleNamespace(
+            scene_dir=tmp_path,
+            room_id="one",
+            to_state_dict=lambda: dict(objects={}, room_geometry=None),
+        )
         with runtime.bind("fake", httpx.MockTransport(wire)):
             agent = runtime.wrap_tools(
                 Agent(
@@ -147,7 +167,7 @@ def test_agent_and_direct(tmp_path):
                         max_tokens=2048,
                     ),
                 ),
-                None,
+                scene,
             )
             image = dict(
                 type="input_image",
@@ -194,6 +214,12 @@ def test_agent_and_direct(tmp_path):
             )
             assert got.choices[0].message.content == '{"ok":true}'
             assert sent[2]["text"]["format"]["type"] == "json_schema"
+            with ledger.transaction() as db:
+                steps = [r for r in ledger.records(db) if r["kind"] == "frame"]
+                assert [(r["phase"], r["seq"], r["call_id_ref"]) for r in steps] == [
+                    ("before", 1, "ticket"),
+                    ("runner", 1, "ticket"),
+                ]
             assert ledger.report()["clean"] and ledger.report()["cost"] == 75
             with pytest.raises(ValueError):
                 await agent.tools[0].on_invoke_tool(

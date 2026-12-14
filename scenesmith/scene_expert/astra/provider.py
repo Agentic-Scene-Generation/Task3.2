@@ -10,7 +10,17 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from uuid import uuid4
 
-from .responses_wire import BASE, INCLUDE, MODEL, Ledger, decode, digest, parse, require
+from .responses_wire import (
+    BASE,
+    INCLUDE,
+    MODEL,
+    Ledger,
+    decode,
+    digest,
+    parse,
+    require,
+    sha,
+)
 
 _active: ContextVar[Runtime | None] = ContextVar("astra_arm", default=None)
 _decision: ContextVar[dict | None] = ContextVar("astra_decision", default=None)
@@ -246,6 +256,7 @@ class Runtime:
             body,
             dict(
                 **ident,
+                wire_sha=sha(req.content),
                 delivery_sha=digest(self.delivery) if delivered else None,
                 slot_sha=digest(self.slot) if visible else None,
             ),
@@ -353,17 +364,38 @@ class Runtime:
                         "before",
                         scene,
                         call_id=cid,
+                        seq=seq,
                         proposal=parse(arguments),
                         name=tool.name,
                     )
                 output = await tool.on_invoke_tool(ctx, arguments)
-                if record:
-                    witness(self, "runner", scene, call_id=cid)
                 post = state()
                 from agents.items import ItemHelpers
 
                 value = ItemHelpers._convert_tool_output(output)
                 self.results[cid] = digest(value)
+                if record:
+                    # Keep native move feedback private for independent replay, never reasoning or imagery.
+                    native = None
+                    if name == "move_furniture_tool":
+                        from ..slow_memory.repair_edits import _json_object
+
+                        oid = parse(arguments).get("object_id")
+                        native = dict(
+                            output=_json_object(output),
+                            raw=value if isinstance(value, str) else None,
+                            before=(pre or {}).get(oid),
+                            after=(post or {}).get(oid),
+                        )
+                    witness(
+                        self,
+                        "runner",
+                        scene,
+                        call_id=cid,
+                        seq=seq,
+                        feedback_sha=self.results[cid],
+                        native=native,
+                    )
                 with self.ledger.transaction() as db:
                     self.ledger.log(
                         db,

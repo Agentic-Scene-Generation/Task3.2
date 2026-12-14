@@ -346,6 +346,21 @@ def main() -> None:
                 raise ValueError("intentional offline failure")
             import pytest
 
+            class Checks:
+                def __init__(self):
+                    self.passed = []
+                    self.skipped = []
+                    self.failed = []
+
+                def pytest_runtest_logreport(self, report):
+                    if report.skipped:
+                        self.skipped.append(report.nodeid)
+                    elif report.failed:
+                        self.failed.append(report.nodeid)
+                    elif report.when == "call":
+                        self.passed.append(report.nodeid)
+
+            checks = Checks()
             rc = pytest.main(
                 [
                     "-q",
@@ -354,10 +369,23 @@ def main() -> None:
                     "no:cacheprovider",
                     "--tb=short",
                     *map(str, sorted(Path("tests/unit").glob("test_astra_*.py"))),
-                ]
+                ],
+                plugins=[checks],
             )
-            write(path / "checks.json", dict(exit_code=int(rc), live_attempted=0))
-            require(rc == 0, "offline regression failure")
+            write(
+                path / "checks.json",
+                dict(exit_code=int(rc), live_attempted=0, **vars(checks)),
+            )
+            require(
+                rc == 0
+                and not checks.skipped
+                and not checks.failed
+                and any(
+                    x.endswith("::test_handoff_through_native_group_replay")
+                    for x in checks.passed
+                ),
+                "offline regression incomplete",
+            )
             from .fixture import handshake
 
             require(
