@@ -36,6 +36,9 @@ def _capture() -> tuple[Path, dict] | None:
     launch = json.loads((root / "policy_run_receipt.json").read_bytes())
     if (launch.get("dispatch_capture") or {}).get("schema_version") != CAPTURE_SCHEMA:
         raise ValueError("experimental request capture lacks a frozen launch")
+    if "q4_visit" in launch:
+        from scenesmith.scene_expert.qwen4.visit import validate_roots
+        validate_roots(root, os.environ)
     if launch.get("schema_version") == "sceneexpert.natural_train_visit.v1":
         from scenesmith.scene_expert.slow_memory.repair_policy import model_for
         model_for(launch["repair_policy"], "furniture", "designer", "request_design_change")
@@ -112,6 +115,8 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
                 "Q8 client escaped the observed gateway")
         check_request(json.loads(request.content), row["stage"], row["role"])
         request.extensions["q8_receipt"] = True
+        if "q4_visit" in launch:
+            request.extensions["q4_dispatch"] = row
     if "repair_policy" in launch:
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)
@@ -134,6 +139,10 @@ def _respond(root: Path, response: Any) -> None:
         if response.request.extensions.get("q8_receipt"):
             response.read()
             extra["response_sha256"] = hashlib.sha256(response.content).hexdigest()
+            if row := response.request.extensions.get("q4_dispatch"):
+                from .qwen4.visit import record_response
+
+                record_response(root, row, response)
         _write(
             root,
             case_id,
@@ -271,4 +280,7 @@ def capture_files(output: Path, case_id: str, scene: Path) -> dict[str, str]:
         digests[path.relative_to(output).as_posix()] = hashlib.sha256(
             path.read_bytes()
         ).hexdigest()
+    if (output / "q4_order.json").is_file():
+        from scenesmith.scene_expert.qwen4.visit import seal_paths
+        digests.update(seal_paths(output))
     return digests

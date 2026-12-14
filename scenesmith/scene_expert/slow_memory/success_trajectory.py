@@ -63,6 +63,9 @@ def reviewed_calls(
     """
     launch = original(root, decision["launch"])
     server = original(root, decision["worker_inventory"])
+    if "q4_visit" in launch or launch.get("schema_version") == "scenersi.qwen4.inference.v1":
+        from ..qwen4.visit import reviewed_q4
+        return reviewed_q4((root / decision["launch"]["path"]).parent, launch, server, allocation, policy)
     case = allocation["case_id"]
     cases = launch["dispatch_capture"]["cases_by_scene"]
     if (

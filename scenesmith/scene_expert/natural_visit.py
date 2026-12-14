@@ -246,11 +246,19 @@ def launch_receipt(plan, plan_sha, target, case, output, policy, allocation, adm
 
         check_spec(plan["repair_observation"])
         optional["repair_observation"] = plan["repair_observation"]
+    version = SCHEMA
+    if "q4_visit" in plan:
+        from uuid import uuid4
+        from .qwen4.contract import SCHEMA as version, identity
+        from .qwen4.visit import validate_binding
+
+        validate_binding(plan, policy)
+        optional.update(q4_visit=plan["q4_visit"], identity=identity(uuid4().hex, plan_sha))
     return dict(
         **optional,
         fast_condition=condition,
-        schema_version=SCHEMA,
-        source="natural",
+        schema_version=version,
+        source="engineering_control" if "q4_visit" in plan and plan.get("purpose") == "engineering_control" else "natural",
         plan_sha256=plan_sha,
         assignment_id=plan["assignment_id"],
         attempt_id=plan["attempt_id"],
@@ -325,6 +333,11 @@ def dispatch(root, args, plan, sha):
             "scenesmith/agent_utils/room.py",
             "scenesmith/agent_utils/house.py",
         })
+    if "q4_visit" in plan:
+        required.update(
+            f"scenesmith/scene_expert/qwen4/{name}"
+            for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "runtime.json")
+        )
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
     for ref in plan["source_files"]:
@@ -334,7 +347,7 @@ def dispatch(root, args, plan, sha):
         from scenesmith.scene_expert.slow_memory.repair_index import preflight_semantics
 
         preflight_semantics(plan["repair_observation"], case.prompt)
-        if file_hash(model_path(root, plan["processor_path"]) / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
+        if "q4_visit" not in plan and file_hash(model_path(root, plan["processor_path"]) / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
             raise ValueError("template differs from preregistration")
     if plan["purpose"] not in {"natural_first_visit", "engineering_control"}:
         raise ValueError("unknown visit purpose")
@@ -343,6 +356,9 @@ def dispatch(root, args, plan, sha):
     if any(not _safe_id(plan[k]) for k in ("assignment_id", "attempt_id")):
         raise ValueError("invalid visit identity")
     policy = bound_json(root, plan["behavior_policy"], "frozen base behavior policy")
+    from .qwen4.contract import ALIAS
+    if (policy["base_model"] == ALIAS) != ("q4_visit" in plan):
+        raise ValueError("unbound Q4 behavior policy")
     bank = inside(root, plan["memory_dir"])
     assigned = {target["case_id"]: case}
     admission = certified_plan_bytes(root, plan, assigned)
@@ -401,6 +417,10 @@ def dispatch(root, args, plan, sha):
         assessor_sha256=plan["assessor_sha256"],
         checks=plan["checks"],
     )
+    if "q4_visit" in plan and not args.inspect:
+        from .qwen4.visit import prepare
+
+        prepare(root, plan, policy, output, env)
     if args.inspect:
         from scenesmith.scene_expert.slow_memory.success_trajectory import export
 
@@ -474,6 +494,11 @@ def dispatch(root, args, plan, sha):
         )
     ):
         raise ValueError("approval or actual allocation differs from first visit")
+    if "q4_visit" in plan:
+        from .qwen4.visit import execute
+
+        launch = launch_receipt(plan, sha, target, case, output, policy, allocation, json.loads(admission))
+        return execute(root, args, plan, launch, assignment, case, cmd, env, output, admission, bank)
     from scripts.train_sceneexpert_repair_sft import processor_digest
 
     processor_root = model_path(root, plan["processor_path"])

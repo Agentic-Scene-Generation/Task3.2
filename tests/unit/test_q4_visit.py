@@ -1,0 +1,466 @@
+"""CPU only. A scripted backend, actual HTTP gateway, SDK, native tools and reader."""
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import httpx
+import pytest
+from scenesmith.scene_expert import (
+    natural_visit as nv,
+    policy_pair as pp,
+    routing_dispatch as routing,
+)
+from scenesmith.scene_expert.qwen4 import visit, contract as q
+from scenesmith.scene_expert.qwen4.service import record
+from scenesmith.scene_expert.slow_memory import (
+    repair_boundaries as rb,
+    repair_event as re,
+    repair_credit,
+    repair_group as group,
+    repair_policy,
+)
+from scenesmith.scene_expert.slow_memory.visit_receipts import SUFFIX, seal_native_state
+from tests.unit.test_repair_boundaries import SPEC
+from tests.unit.test_repair_index import _predicate
+
+PROMPT = "a folding red stool stands near the door"
+MOVES = [
+    dict(object_id="stool_0", x=-0.75, y=0.0, yaw=12.0),
+    dict(object_id="stool_1", x=0.3, y=0.5, yaw=0.0),
+]
+
+
+def _setup(output, mode):
+    from scenesmith.scenebenchmark_critic.intent_schema import validate_intent_contract
+    from scenesmith.scenebenchmark_critic.intent_contract import SCHEMA_VERSION
+
+    pin = q.sha(PROMPT.encode())
+    con = validate_intent_contract(
+        dict(
+            schema_version=SCHEMA_VERSION,
+            prompt_sha256=pin,
+            constraints=[
+                dict(
+                    relation="near",
+                    subjects=dict(category="stool", count=1),
+                    targets=dict(category="door", count=1),
+                    source="explicit_prompt",
+                    evidence_span=PROMPT,
+                )
+            ],
+        )
+    )
+    spec = dict(
+        SPEC,
+        template_sha256=q.TEMPLATE_SHA,
+        constraints={"primary": "opening"},
+        prompt_sha256=pin,
+        semantics=dict(
+            primary=dict(predicate=_predicate(con["constraints"][0]), spans=[PROMPT])
+        ),
+    )
+    case = pp.AssignedCase(0, PROMPT)
+    policy = dict(
+        schema=repair_policy.SCHEMA,
+        base_model=q.ALIAS,
+        base_sha256=q.BUNDLE_SHA,
+        processor_sha256="1" * 64,
+        fast_sha256="a" * 64,
+        condition="base",
+    )
+    plan = dict(
+        assignment_id="control",
+        attempt_id=mode,
+        behavior_policy=dict(sha256="a" * 64),
+        purpose="engineering_control",
+        policy_content_sha256=nv.row_sha256(policy),
+        target=dict(case_id="control", prompt_sha256=pin),
+        repair_observation=spec,
+        q4_visit=dict(
+            schema=visit.VERSION,
+            profile=q.profile(),
+            mapping=dict(
+                gguf_bundle_sha256=q.BUNDLE_SHA,
+                processor_sha256=policy["processor_sha256"],
+                template_sha256=q.TEMPLATE_SHA,
+                processor_template_sha256=q.TEMPLATE_SHA,
+                base_source_sha256="b" * 64,
+            ),
+            stage_budget=nv.baseline_stage_budget(),
+            training=False,
+            attempts=1,
+            render=dict(engine="EEVEE", pixels=1536, samples=4),
+            views=["top", "side"],
+        ),
+    )
+    record(output / "visit_plan.json", plan)
+    record(output / "bank_admission.json", dict(records={}))
+    launch = nv.launch_receipt(
+        plan,
+        q.file_sha(output / "visit_plan.json"),
+        plan["target"],
+        case,
+        output,
+        policy,
+        dict(job_uid="mock", worker_uid="mock"),
+        dict(records={}),
+    )
+    return launch, case, con
+
+
+def _native(p):
+    from tests.unit.test_furniture_relation_repair import _scene, _object
+    from hydra import compose, initialize_config_dir
+
+    with initialize_config_dir(
+        version_base=None,
+        config_dir=str(Path(__file__).resolve().parents[2] / "configurations"),
+    ):
+        cfg = compose(
+            config_name="config", overrides=["experiment=scene_rsi_community"]
+        ).furniture_agent
+    p.mkdir(parents=True)
+    (p / "room.sdf").write_text("<sdf/>")
+    items = []
+    for i in range(2):
+        o = _object(f"stool_{i}", "stool", (float(i), 0.0, 0.0), (0.4, 0.4, 0.55))
+        o.bbox_min[2] = 0.0
+        o.bbox_max[2] = 0.55
+        o.geometry_path = p / f"{i}.obj"
+        o.geometry_path.write_text(f"# fixture {i}")
+        items.append(o)
+    scene = _scene(p, *items, text=PROMPT)
+    for wall in scene.room_geometry.walls:
+        scene.objects[wall.object_id] = wall
+    return scene, cfg
+
+
+def _visible():
+    import base64, io
+    from PIL import Image
+
+    parts = [dict(type="input_text", text=PROMPT)]
+    for view, color in (("top", "blue"), ("side", "green")):
+        buf = io.BytesIO()
+        Image.new("RGB", (1536, 1536), color=color).save(buf, format="PNG")
+        parts.extend(
+            [
+                dict(type="input_text", text=view),
+                dict(
+                    type="input_image",
+                    image_url="data:image/png;base64,"
+                    + base64.b64encode(buf.getvalue()).decode(),
+                    detail="auto",
+                ),
+            ]
+        )
+    return [dict(role="user", content=parts)]
+
+
+async def _route(endpoint, p, s, cfg):
+    from agents import Agent, RunConfig, ModelSettings
+    from agents.models.openai_provider import OpenAIProvider
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+    from scenesmith.agent_utils.base_stateful_agent import _invoke_routed_agent
+    from scenesmith.agent_utils.stage_working_memory import StageWorkingMemory
+    from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
+
+    # Synthetic role probes exercise the frozen gateway contract, not scene generation.
+    roles = [(st, r) for st in q.STAGES for r in (*q.TEAM, "global_planner")] + [
+        ("task_compiler", "task_compiler"),
+        ("scene", "intent_compiler"),
+    ]
+    async with httpx.AsyncClient(
+        event_hooks=routing.async_dispatch_hooks(), trust_env=False
+    ) as http:
+        for st, r in roles:
+            if (st, r) == ("furniture", "designer"):
+                continue
+            with routing.routed_invocation(p.parent, stage=st, role=r, event="fixture"):
+                reply = await http.post(
+                    endpoint + "/chat/completions",
+                    json=dict(
+                        model=q.ALIAS,
+                        messages=[dict(role="user", content=f"fixture {st} {r}")],
+                        stream=False,
+                        **q.chat_template_kwargs_from_effort(q.effort(st, r), q.ALIAS),
+                    ),
+                )
+                reply.raise_for_status()
+    owner = SimpleNamespace(
+        scene=s,
+        agent_type=SimpleNamespace(value="furniture"),
+        logger=SimpleNamespace(output_dir=p.parent),
+        _end_furniture_design_transaction=lambda: None,
+        _restore_furniture_scene_state=lambda: None,
+    )
+    tools = [FurnitureTools(scene=s, asset_manager=None, cfg=cfg).tools[group.MOVE]]
+    async with AsyncOpenAI(
+        api_key="local",
+        base_url=endpoint,
+        max_retries=0,
+        http_client=DefaultAsyncHttpxClient(
+            event_hooks=routing.async_dispatch_hooks(), trust_env=False
+        ),
+    ) as client:
+
+        async def request():
+            event = "request_design_change"
+            result, did = await _invoke_routed_agent(
+                owner,
+                role="designer",
+                event=event,
+                run_config=RunConfig(
+                    model_provider=OpenAIProvider(
+                        openai_client=client, use_responses=False
+                    ),
+                    tracing_disabled=True,
+                ),
+                starting_agent=Agent(
+                    name="Designer",
+                    instructions="Move the stool.",
+                    tools=tools,
+                    model=q.ALIAS,
+                    model_settings=ModelSettings(
+                        extra_body=q.chat_template_kwargs_from_effort("low", q.ALIAS)
+                    ),
+                ),
+                input=_visible(),
+                max_turns=4,
+            )
+            StageWorkingMemory(p, stage="furniture").record_llm_call(
+                agent_role="designer",
+                event=event,
+                prompt=PROMPT,
+                output=result.final_output,
+                result=result,
+                tools=tools,
+                capture_replay=True,
+                decision_id=did,
+            )
+            owner._end_furniture_design_transaction()
+            return did
+
+        async def initial():
+            with routing.routed_invocation(
+                p.parent,
+                stage="furniture",
+                role="designer",
+                event="request_initial_design",
+            ):
+                async with httpx.AsyncClient(
+                    event_hooks=routing.async_dispatch_hooks(), trust_env=False
+                ) as http:
+                    reply = await http.post(
+                        endpoint + "/chat/completions",
+                        json=dict(
+                            model=q.ALIAS,
+                            messages=[dict(role="user", content="fixture initial")],
+                            stream=False,
+                            **q.chat_template_kwargs_from_effort("low", q.ALIAS),
+                        ),
+                    )
+                    reply.raise_for_status()
+
+        owner._request_initial_design_impl = initial
+        owner._request_design_change_impl = request
+        rb.install(owner)
+        await owner._request_initial_design_impl()
+        return await owner._request_design_change_impl()
+
+
+@pytest.mark.parametrize("mode", ["single", "multi", "sequential", "failed"])
+def test_q4_native(tmp_path, monkeypatch, mode):
+    pytest.importorskip("pydrake")
+    from scenesmith.scene_expert.slow_memory.repair_fork import replay_move, restore
+
+    launch, case, con = _setup(tmp_path, mode)
+    p = tmp_path / launch["native_scene"] / "room_0"
+    s, cfg = _native(p)
+    s.metadata["scenebenchmark_intent_contract"] = con
+    env = dict(
+        SCENEEXPERT_NATURAL_VISIT_ROOT=str(tmp_path),
+        SCENEEXPERT_ROUTING_CAPTURE_ROOT=str(tmp_path),
+    )
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    replies = {
+        "single": [MOVES[:1]],
+        "multi": [MOVES],
+        "sequential": [MOVES[:1], MOVES[1:]],
+        "failed": [[dict(MOVES[0], x=100.0)]],
+    }[mode]
+    wire = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        actions = []
+        if not body["messages"][0]["content"].startswith("fixture "):
+            wire.append(body)
+            if len(wire) <= len(replies):
+                actions = replies[len(wire) - 1]
+        msg = dict(role="assistant", content="stop")
+        if actions:
+            msg.update(
+                content=None,
+                tool_calls=[
+                    dict(
+                        id=f"move_{len(wire)}_{i}",
+                        type="function",
+                        function=dict(name=group.MOVE, arguments=json.dumps(a)),
+                    )
+                    for i, a in enumerate(actions)
+                ],
+            )
+        return httpx.Response(
+            200,
+            json=dict(
+                id="q" + q.sha(request.content),
+                object="chat.completion",
+                created=1,
+                model=q.ALIAS,
+                choices=[
+                    dict(
+                        index=0,
+                        message=msg,
+                        finish_reason="tool_calls" if actions else "stop",
+                    )
+                ],
+            ),
+        )
+
+    from scenesmith.scene_expert.qwen4.mock import mock_service
+
+    with (
+        mock_service(handler) as (client, verify),
+        visit.observe(tmp_path, launch, env, client, verify) as endpoint,
+    ):
+        rb.seal_contract(PROMPT, con)
+        did = asyncio.run(_route(endpoint, p, s, cfg))
+    for stage, path, row in [
+        ("returned", p / SUFFIX["returned"], s.to_state_dict()),
+        (
+            "final",
+            p.parent / SUFFIX["final"],
+            dict(rooms={str(s.room_id): s.to_state_dict()}),
+        ),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record(path, row)
+        seal_native_state(stage, path)
+    visit.finish(tmp_path, launch)
+    pp._write_terminal(tmp_path, launch, 0, assigned={"control": case})
+    pin = q.file_sha(tmp_path / "policy_exit.json")
+    event = re.read_event(tmp_path, pin, did)
+    assert len(event["turns"]) == len(wire) == len(replies) + 1
+    assert len(event["calls"][0]["images"]) == 2
+    assert event["calls"][0]["images"][0] != event["calls"][0]["images"][1]
+    assert all(c["images"] == event["calls"][0]["images"] for c in event["calls"])
+    assert not event["training_authorized"] and not event["bank_write"]
+    assert (
+        event["source"] == "engineering_control" and not event["calls"][-1]["actions"]
+    )
+    assert len(event["edits"]) == sum(map(len, replies))
+    assert [e["status"] for e in event["edits"]] == [
+        "no_edit" if mode == "failed" else "verified_edit"
+    ] * sum(map(len, replies))
+    if mode == "single":
+        _tamper(tmp_path, pin, did, event)
+    if mode == "failed":
+        assert event["hashes"]["before"] == event["hashes"]["runner"]
+        assert "position_out_of_bounds" in str(event["results"])
+        assert "position_out_of_bounds" in str(wire[-1])
+        return
+    for i, args in enumerate(replies):
+        row = repair_credit.reply_event(event, i)
+        actions = row["calls"][0]["actions"]
+        assert len(actions) == len(args)
+        assert group.supported_group(row, ("stool_0", "door_0")) == (len(args) > 1)
+        control = restore(row)
+        before = control.to_state_dict()
+        if len(args) == 1:
+            assert asyncio.run(replay_move(row, cfg))
+        report = asyncio.run(
+            group.replay_reply_group(row, actions, row["edits"], furniture_cfg=cfg)
+        )
+        assert len(report["steps"]) == len(args)
+        assert control.to_state_dict() == before
+
+
+def _tamper(root, pin, did, event):
+    """Each negative starts from a real sealed run; never generate a positive receipt by hand."""
+    rid = event["calls"][0]["request_id"]
+    app = root / "application_dispatch/control"
+    files = [
+        (app / f"{did}.decision_start.json", None),
+        (app / f"{rid}.dispatch.json", dict(role="critic")),
+        (root / f"repair_boundaries/control/{did}.runner.json", dict(state={})),
+        (root / "policy_run_receipt.json", dict(attempt_id="foreign")),
+        (root / "policy_exit.json", None),
+        (root / f"q8_private/{rid}.receipt.json", dict(served_model="old")),
+        (root / "q4_application.jsonl", None),
+        (root / "q4_order.json", dict(requests=[])),
+        (event["room"] / "0.obj", None),
+        (root / f"repair_wire/control/{rid}.response.json", dict(choices=[])),
+        (root / "worker_states/final.json", None),
+    ]
+    for path, patch in files:
+        data = path.read_bytes()
+        try:
+            if patch is None:
+                path.unlink()
+            else:
+                path.write_text(json.dumps({**json.loads(data), **patch}))
+            with pytest.raises((ValueError, KeyError, OSError, RuntimeError)):
+                re.read_event(root, pin, did)
+        finally:
+            path.write_bytes(data)
+    # Even if an application writer sealed a faulty call list, the Worker must disagree.
+    ledger = visit._ledger(root)
+    item = next(row for row in ledger if row["request_id"] == rid)
+    item["call_ids"] = []
+    from scenesmith.scene_expert.qwen4.audit import read_ordered
+
+    with pytest.raises(ValueError, match="ledger"):
+        read_ordered(
+            root,
+            "control",
+            visit._json(root / "policy_run_receipt.json")["identity"],
+            inventory_sha256=q.file_sha(root / "worker_inventory.json"),
+            ledger=ledger,
+            offline=True,
+        )
+    assert re.read_event(root, pin, did)["event_id"] == event["event_id"]
+
+
+def test_pre_service_rejection(tmp_path):
+    launch, case, con = _setup(tmp_path, "guard")
+    plan = visit._json(tmp_path / "visit_plan.json")
+    env = dict(
+        SCENEEXPERT_ROUTING_CAPTURE_ROOT=str(tmp_path),
+        SCENEEXPERT_NATURAL_VISIT_ROOT=str(tmp_path / "other"),
+    )
+    with pytest.raises(ValueError, match="roots"):
+        visit.validate_roots(tmp_path, env)
+    for field, value in [
+        ("attempts", True),
+        ("training", True),
+        ("views", ["side", "top"]),
+        ("stage_budget", {}),
+        ("profile", {}),
+    ]:
+        with pytest.raises(ValueError, match="binding"):
+            visit.validate_binding(
+                dict(plan, q4_visit=dict(plan["q4_visit"], **{field: value})),
+                launch["repair_policy"],
+            )
+
+    with pytest.raises(ValueError, match="execution grant"):
+        visit._check_grant(
+            plan,
+            launch,
+            {},
+            dict(approved=True, scope="one_natural_train_first_visit"),
+            {},
+        )

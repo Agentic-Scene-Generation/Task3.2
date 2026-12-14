@@ -1,0 +1,576 @@
+"""Q8 natural-visit adapter. Keep service order independent of the SDK and sorted inventory."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+
+from .contract import (
+    ALIAS,
+    BUNDLE_SHA,
+    SCHEMA,
+    TEMPLATE_SHA,
+    digest,
+    file_sha,
+    identity,
+    profile,
+    require,
+    sha,
+)
+from .service import gateway, record
+from ..slow_memory.repair_policy import target
+from ..slow_memory.visit_receipts import (
+    identity as visit_identity,
+    checkpoint_evidence,
+    SUFFIX,
+    BLEND,
+)
+
+VERSION = "scenersi.q4.visit.v1"
+
+
+def _json(path: Path) -> dict:
+    return json.loads(path.read_bytes())
+
+
+def validate_binding(plan: dict, policy: dict) -> None:
+    """A service calibration, an older model or an unsigned mapping cannot substitute for a visit."""
+    spec = plan["q4_visit"]
+    mapping = spec["mapping"]
+    require(
+        spec["schema"] == VERSION
+        and spec["profile"] == profile()
+        and spec["views"] == ["top", "side"]
+        and spec["render"] == dict(engine="EEVEE", pixels=1536, samples=4)
+        and spec["stage_budget"] == _budget()
+        and type(spec["attempts"]) is int
+        and spec["attempts"] == 1
+        and spec["training"] is False
+        and policy["condition"] == "base"
+        and policy["base_model"] == ALIAS
+        and policy["base_sha256"] == mapping["gguf_bundle_sha256"] == BUNDLE_SHA
+        and policy["processor_sha256"] == mapping["processor_sha256"]
+        and mapping["template_sha256"] == TEMPLATE_SHA
+        and mapping["processor_template_sha256"]
+        == plan["repair_observation"]["template_sha256"]
+        and re.fullmatch("[a-f0-9]{64}", mapping["processor_template_sha256"])
+        and re.fullmatch("[a-f0-9]{64}", mapping["base_source_sha256"])
+        and plan["repair_observation"]["semantics"]
+        and plan["repair_observation"]["prompt_sha256"]
+        == plan["target"]["prompt_sha256"],
+        "wrong Q4 visit binding",
+    )
+
+
+def _budget():
+    from ..natural_visit import baseline_stage_budget
+
+    return baseline_stage_budget()
+
+
+def validate_roots(output: Path, env: dict) -> None:
+    """Reject split observers, even before the model process starts."""
+    require(
+        all(
+            env.get(key) and Path(env[key]).resolve() == output.resolve()
+            for key in (
+                "SCENEEXPERT_ROUTING_CAPTURE_ROOT",
+                "SCENEEXPERT_NATURAL_VISIT_ROOT",
+            )
+        ),
+        "missing or mismatched observation roots",
+    )
+
+
+def record_response(root: Path, dispatch: dict, response) -> None:
+    """Record the actual SDK receive order independently of the gateway."""
+    row = {
+        key: dispatch[key]
+        for key in (
+            "decision_id",
+            "request_id",
+            "stage",
+            "role",
+            "event",
+            "request_sha256",
+        )
+    }
+    row.update(response_sha256=sha(response.content), call_ids=[])
+    if response.status_code == 200:
+        message = response.json()["choices"][0]["message"]
+        row["call_ids"] = [item["id"] for item in message.get("tool_calls") or []]
+    with (root / "q4_application.jsonl").open("a", encoding="utf8") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+class _Ordered:
+    """Observe downstream requests independently of the SDK, inside the gateway slot."""
+
+    def __init__(self, client):
+        self.client = client
+        self.rows = []
+
+    def post(self, path, *, content, headers):
+        row = dict(ordinal=len(self.rows), request_sha256=sha(content))
+        self.rows.append(row)
+        response = self.client.post(path, content=content, headers=headers)
+        row.update(
+            response_sha256=sha(response.content),
+            response_id=response.json()["id"],
+            http_status=response.status_code,
+        )
+        return response
+
+
+@contextmanager
+def observe(output: Path, launch: dict, env: dict, client, verify):
+    """Use the Worker gateway, plus an ordered service journal free of private messages."""
+    validate_roots(output, env)
+    case = launch["target"]["case_id"]
+    session = launch["identity"]
+    observed = _Ordered(client)
+    try:
+        with gateway(output, case, session, observed, verify) as endpoint:
+            env["OPENAI_BASE_URL"] = launch["endpoint"] = endpoint
+            record(output / "policy_run_receipt.json", launch)
+            yield endpoint
+    finally:
+        record(
+            output / "q4_order.json",
+            dict(**visit_identity(launch), identity=session, requests=observed.rows),
+        )
+
+
+def seal_paths(output: Path) -> dict:
+    """Seal Q4-specific originals alongside application dispatch and boundary receipts."""
+    paths = [
+        output / key
+        for key in (
+            "q4_order.json",
+            "q4_application.jsonl",
+            "q4_delivery.json",
+            "policy_run_receipt.json",
+            "worker_states/final.json",
+            "q4_service/service.json",
+            "allocation.json",
+            "assigned_first_visit.json",
+            "approval.json",
+        )
+    ]
+    for sub in ("q8_private", "repair_wire", "q4_edits"):
+        paths.extend(p for p in (output / sub).rglob("*") if p.is_file())
+    seals = {}
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            require(
+                path.is_file() and path.resolve() == path.absolute(),
+                "redirected Q4 evidence",
+            )
+            seals[path.relative_to(output).as_posix()] = file_sha(path)
+    return seals
+
+
+def _ledger(run: Path) -> list[dict]:
+    return [
+        json.loads(line)
+        for line in (run / "q4_application.jsonl").read_bytes().splitlines()
+    ]
+
+
+def _feedback(rows: list) -> None:
+    """Require the next request to actually contain all tool feedback in order."""
+    for i, row in enumerate(rows):
+        if not row["actions"]:
+            continue
+        require(
+            i + 1 < len(rows) and rows[i + 1]["decision_id"] == row["decision_id"],
+            "missing Q4 followup",
+        )
+        prompt = rows[i + 1]["prompt"]
+        n = len(row["prompt"])
+        require(
+            prompt[:n] == row["prompt"]
+            and len(prompt) > n + len(row["actions"])
+            and prompt[n]["role"] == "assistant",
+            "missing visible history",
+        )
+        ids = [a["id"] for a in row["actions"]]
+        require(
+            [c["id"] for c in prompt[n]["tool_calls"]] == ids
+            and [
+                (m["role"], m["tool_call_id"]) for m in prompt[n + 1 : n + 1 + len(ids)]
+            ]
+            == [("tool", k) for k in ids],
+            "missing or reordered visible result",
+        )
+
+
+def reviewed_q4(
+    run: Path, launch: dict, report: dict, assignment: dict, policy: dict
+) -> list:
+    """Independently join fresh Q4 request bytes, Worker receipts and original SDK results."""
+    from ..slow_memory.repair_wire import read_call, native_tool_results
+    from ..routing_dispatch import capture_files
+    from ..slow_memory.repair_boundaries import asset_hashes
+
+    terminal = _json(run / "policy_exit.json")
+    case = assignment["case_id"]
+    plan = _json(run / "visit_plan.json")
+    validate_binding(plan, policy)
+    session = launch["identity"]
+    order = _json(run / "q4_order.json")
+    ids = visit_identity(launch)
+    require(
+        terminal["process_exit_code"] == 0
+        and "startup_error" not in terminal
+        and all(terminal[k] == v for k, v in launch.items())
+        and launch["schema_version"] == SCHEMA
+        and launch["q4_visit"] == plan["q4_visit"]
+        and launch["arm"] == "base"
+        and launch["repair_policy"] == policy
+        and launch["target"] == plan["target"]
+        and launch["target"]["case_id"] == case
+        and file_sha(run / "visit_plan.json")
+        == launch["plan_sha256"]
+        == assignment["launch_plan_sha256"]
+        and session
+        == report["identity"]
+        == order["identity"]
+        == identity(session["session"], launch["plan_sha256"])
+        and ids == visit_identity(order)
+        and not report["missing"]
+        and all(
+            assignment[k] == launch[k] == plan[k]
+            for k in ("assignment_id", "attempt_id")
+        )
+        and assignment["policy_sha256"] == plan["behavior_policy"]["sha256"],
+        "foreign or incomplete Q4 visit",
+    )
+    expected = capture_files(run, case, run / launch["native_scene"])
+    require(
+        expected == terminal["application_artifact_sha256"][case], "Q4 evidence changed"
+    )
+    if launch["source"] == "natural":
+        require(
+            plan["purpose"] == "natural_first_visit"
+            and file_sha(run / "approval.json") == launch["approval_sha256"]
+            and file_sha(run / "allocation.json") == launch["allocation_receipt_sha256"]
+            and _json(run / "assigned_first_visit.json")["split"] == "train",
+            "unsigned Q4 source",
+        )
+        _check_grant(
+            plan,
+            launch,
+            _json(run / "assigned_first_visit.json"),
+            _json(run / "approval.json"),
+            _json(run / "allocation.json"),
+        )
+    else:
+        require(
+            launch["source"] == "engineering_control"
+            and plan["purpose"] == "engineering_control",
+            "unassigned control",
+        )
+    states, blends = checkpoint_evidence(run.parent, run, launch)
+    delivery = _json(run / "q4_delivery.json")
+    require(
+        states == delivery["states"] and blends == delivery["blends"],
+        "inconsistent Q4 delivery",
+    )
+    if launch["source"] == "natural":
+        require(set(blends) == set(SUFFIX), "missing native blends")
+    for stage in SUFFIX:
+        checkpoint = _json(run / f"worker_states/{stage}.json")
+        path = run / checkpoint["path"]
+        if stage in blends:
+            require(
+                file_sha(path.with_name(BLEND[stage])) == blends[stage], "changed blend"
+            )
+        require(
+            path.resolve().is_relative_to(run.resolve())
+            and file_sha(path) == checkpoint["sha256"]
+            and visit_identity(checkpoint) == ids,
+            "Q4 checkpoint changed",
+        )
+    room = (run / _json(run / "worker_states/returned.json")["path"]).parents[2]
+    final = _json(run / _json(run / "worker_states/final.json")["path"])
+    (state,) = final["rooms"].values()
+    require(
+        asset_hashes(room, state) == _json(run / "q4_delivery.json")["final_assets"],
+        "changed final assets",
+    )
+    app = run / "application_dispatch" / case
+    from .audit import read_ordered
+
+    index = read_ordered(
+        run,
+        case,
+        session,
+        inventory_sha256=expected["worker_inventory.json"],
+        ledger=_ledger(run),
+        offline=launch["source"] == "engineering_control",
+        service_receipt=run / "q4_service/service.json",
+    )
+    require(index == report["index"], "foreign Worker inventory")
+    rows = []
+    for entry in index:
+        if target(entry["stage"], entry["role"], entry["event"]):
+            rid = entry["request_id"]
+            dispatch = _json(app / f"{rid}.dispatch.json")
+            received = _json(app / f"{rid}.response.json")
+            row = read_call(run, dispatch, received, audit_attempts=True)
+            require(
+                row["response_sha256"] == entry["response_sha256"]
+                and row["request_sha256"] == entry["request_sha256"]
+                and [a["id"] for a in row["actions"]] == entry["call_ids"],
+                "Q4 payload drift",
+            )
+            rows.append(row)
+    from ..group_accounting import MUTATIONS
+    from ..slow_memory.repair_edits import _digest
+
+    writes = {
+        f"q4_edits/{case}/{row['decision_id']}.{_digest(a['id'])}.edit.json"
+        for row in rows
+        for a in row["actions"]
+        if a["name"] in MUTATIONS
+    }
+    require(
+        writes == {path for path in expected if path.startswith("q4_edits/")},
+        "missing or extra Q4 edit",
+    )
+    _feedback(rows)
+    results = native_tool_results(rows, run, case)
+    for i, row in enumerate(rows):
+        for j, a in enumerate(row["actions"]):
+            shown = rows[i + 1]["prompt"][len(row["prompt"]) + 1 + j]["content"]
+            require(
+                results[row["decision_id"], a["id"]] == shown, "Q4 feedback mismatch"
+            )
+    return rows
+
+
+def finish(output: Path, launch: dict) -> None:
+    """Close the Worker index and pin the actual furniture and final room assets."""
+    from .audit import reconcile
+    from ..slow_memory.repair_boundaries import asset_hashes
+
+    case = launch["target"]["case_id"]
+    report = reconcile(output, case, launch["identity"])
+    require(
+        report["offline"] == (launch["source"] == "engineering_control"),
+        "unexpected gateway mode",
+    )
+    states, blends = checkpoint_evidence(output.parent, output, launch)
+    require(set(states) == set(SUFFIX), "incomplete delivery")
+    if launch["source"] == "natural":
+        require(set(blends) == set(SUFFIX), "missing native blend inputs")
+    room = (output / _json(output / "worker_states/returned.json")["path"]).parents[2]
+    house = _json(output / _json(output / "worker_states/final.json")["path"])
+    (state,) = house["rooms"].values()
+    record(
+        output / "q4_delivery.json",
+        dict(final_assets=asset_hashes(room, state), states=states, blends=blends),
+    )
+
+
+def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> None:
+    """Validate a new PI-bound TRAIN plan without starting a service."""
+    from .launch import TREE, HSSD, BASE, source
+    from ..policy_pair import _verified_file
+
+    validate_roots(output, env)
+    validate_binding(plan, policy)
+    q = plan["q4_visit"]
+    require(
+        root.resolve() == TREE
+        and plan["purpose"] == "natural_first_visit"
+        and not plan.get("prior_assignment")
+        and plan["target"]["case_id"] not in {"370", "434", "447", "464"}
+        and plan["target"]["geometry_source"] == "fresh_text"
+        and plan["fast_condition"] == "cold_empty"
+        and plan["hard_limit_sec"] > 60
+        and not Path(env["SCENEEXPERT_EVAL_COMPILED_INPUTS_DIR"]).exists()
+        and digest(source()) == q["source_sha256"],
+        "new cold Q4 TRAIN source required",
+    )
+    acceptance = _json(_verified_file(root, q["service_acceptance"]))
+    require(
+        acceptance["scope"] == "q8_service_review"
+        and acceptance["approved"] is True
+        and acceptance["profile"] == profile()
+        and acceptance["reviewer"]
+        and all(
+            acceptance[k] is True
+            for k in ("dual_view", "long_history", "tools", "repair")
+        ),
+        "missing Q4 service acceptance",
+    )
+    mapping = _json(_verified_file(root, q["mapping_review"]))
+    require(
+        mapping["approved"] is True
+        and mapping["reviewer"]
+        and mapping["mapping"] == q["mapping"]
+        and mapping["scope"] == "q4_inference_mapping",
+        "unreviewed processor mapping",
+    )
+    from ..base_worker_observer import model_path
+    from scripts.train_sceneexpert_repair_sft import processor_digest
+
+    processor = model_path(root, plan["processor_path"])
+    require(
+        processor_digest(processor) == policy["processor_sha256"]
+        and file_sha(processor / "chat_template.jinja")
+        == mapping["mapping"]["processor_template_sha256"],
+        "incorrect processor fingerprint",
+    )
+    require(
+        not any(
+            os.getenv(k) or env.get(k)
+            for k in (
+                "SCENEEXPERT_GROUP_DEPLOY",
+                "SCENEEXPERT_CHOICE_FORK",
+                "SCENEEXPERT_GROUP_OUTPUT",
+            )
+        ),
+        "Q4 inherited an experimental intervention",
+    )
+    env.update(
+        SCENEEXPERT_REASONING_PROVIDER="qwen",
+        SCENEEXPERT_DATA_DIR=str(BASE / "data"),
+        SCENEEXPERT_HSSD_DATA_DIR=str(HSSD),
+        SCENEEXPERT_REQUIRE_LOCAL_OPENCLIP="1",
+        SCENEEXPERT_OPENCLIP_CHECKPOINT=str(
+            BASE / "data/openclip/DFN5B-CLIP-ViT-H-14-378/open_clip_pytorch_model.bin"
+        ),
+        HSSD_RETRIEVAL_BACKEND="clip",
+        PYTHON_BIN=str(TREE / ".venv/bin/python"),
+        SCENEEXPERT_MEMORY_EMBEDDING_MODEL_DIR="/mnt/afs/task3_2/share_model/Memory/bge-m3",
+        OPENAI_API_KEY="local",
+    )
+
+
+def _check_grant(plan, launch, assignment, approval, allocation):
+    """Reject a development approval, different attempt or changed allocation."""
+    require(
+        approval.get("q4_scope") == VERSION
+        and approval.get("reviewer")
+        and approval.get("scope") == "one_natural_train_first_visit"
+        and approval.get("approved") is True
+        and approval.get("authorized_arms") == ["base"]
+        and plan["purpose"] == "natural_first_visit"
+        and launch["source"] == "natural"
+        and assignment["split"] == "train"
+        and assignment["provenance"] == "natural"
+        and assignment["policy_sha256"] == plan["behavior_policy"]["sha256"]
+        and all(assignment[k] == v for k, v in plan["target"].items())
+        and all(
+            assignment[k] == plan[k] == launch[k]
+            for k in ("assignment_id", "attempt_id")
+        )
+        and approval["plan_sha256"]
+        == allocation["plan_sha256"]
+        == launch["plan_sha256"]
+        == assignment["launch_plan_sha256"]
+        and allocation["arm"] == "base"
+        and all(
+            allocation[k] and allocation[k] == launch[k]
+            for k in ("job_uid", "worker_uid")
+        )
+        and all(
+            type(allocation[k]) is int and allocation[k] == v
+            for k, v in dict(
+                replicas=1,
+                restarts=0,
+                gpu_count=1,
+                hard_limit_sec=plan["hard_limit_sec"],
+            ).items()
+        ),
+        "missing Q4 execution grant or foreign allocation",
+    )
+
+
+def execute(
+    root, args, plan, launch, assignment, case, cmd, env, output, admission, bank
+):
+    """Start only after natural assignment checks and a separate scoped Q4 approval."""
+    from .launch import check_deployment, owned_service, _scene, _space, source
+    from ..bank_admission import verify_bank_bytes
+    from ..policy_pair import _write_terminal
+
+    validate_roots(output, env)
+    approval = args.approval.read_bytes()
+    allocation = args.allocation_receipt.read_bytes()
+    _check_grant(plan, launch, assignment, json.loads(approval), json.loads(allocation))
+    require(
+        sha(args.plan.read_bytes()) == launch["plan_sha256"] and not output.exists(),
+        "changed Q4 plan or reused attempt",
+    )
+    check_deployment()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _space(output.parent)
+    require(
+        shutil.disk_usage(output.parent).free >= plan["minimum_free_bytes"],
+        "output reservation",
+    )
+    launch.update(
+        approval_sha256=sha(approval),
+        allocation_receipt_sha256=sha(allocation),
+    )
+    output.mkdir(mode=0o700)
+    log = output / "q4_service"
+    log.mkdir()
+    code = None
+    error = "incomplete Q4 attempt"
+    try:
+        for path, name, pin in [
+            (args.approval, "approval.json", launch["approval_sha256"]),
+            (
+                args.allocation_receipt,
+                "allocation.json",
+                launch["allocation_receipt_sha256"],
+            ),
+            (args.plan, "visit_plan.json", launch["plan_sha256"]),
+        ]:
+            data = path.read_bytes()
+            require(sha(data) == pin, "input changed after approval")
+            (output / name).write_bytes(data)
+        record(output / "assigned_first_visit.json", assignment)
+        (output / "bank_admission.json").write_bytes(admission)
+        deadline = time.monotonic() + plan["hard_limit_sec"] - 60
+        with owned_service(log, plan["service"]["port"], launch["identity"]) as (
+            client,
+            verify,
+        ):
+            with observe(output, launch, env, client, verify):
+                _scene(cmd, env, log, deadline)
+                code = 0
+        verify_bank_bytes(bank, plan["memory_sha256"])
+        require(
+            digest(source()) == plan["q4_visit"]["source_sha256"],
+            "runtime source changed",
+        )
+        paths = case.artifacts(output)
+        require(
+            all(paths[k].is_file() for k in ("status", "trace", "render")),
+            "incomplete final evidence",
+        )
+        finish(output, launch)
+        error = None
+    except Exception as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        _write_terminal(
+            output,
+            launch,
+            code,
+            assigned={launch["target"]["case_id"]: case},
+            startup_error=error,
+        )
+    return code

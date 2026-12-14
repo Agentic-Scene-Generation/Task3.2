@@ -48,6 +48,11 @@ def journal_edits(agent, scene, directory: Path, decision: str):
     from scenesmith.scene_expert.routing_dispatch import REPAIR_OBSERVER
     observer = REPAIR_OBSERVER.get()
     indexed = getattr(observer, "indexed", False)
+    if indexed and "q4_visit" in getattr(observer, "launch", {}):
+        # The Q4 gateway inventories transport receipts only. Keep execution
+        # witnesses in a separate, independently sealed namespace.
+        directory = observer.run / "q4_edits" / observer.launch["target"]["case_id"]
+        directory.mkdir(parents=True, exist_ok=True)
 
     def wrap(tool):
         async def invoke(ctx, arguments):
@@ -148,7 +153,8 @@ def trajectory_edits(calls, results, run: Path, case: str, seals: dict) -> str:
                 # Other tools do not carry a native furniture-state witness.
                 statuses.append("unknown")
                 continue
-            path = f"application_dispatch/{case}/{decision}.{_digest(cid)}.edit.json"
+            folder = "q4_edits" if "q4_application.jsonl" in seals else "application_dispatch"
+            path = f"{folder}/{case}/{decision}.{_digest(cid)}.edit.json"
             row = None
             if path in seals:
                 row = json.loads(verified_bytes(run / path, seals[path]))

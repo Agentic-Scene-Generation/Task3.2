@@ -462,7 +462,8 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         for a in call["actions"]:
             result = results[(decision_id, a["id"])]
             if a["name"] in MUTATIONS:
-                row = sealed(f"{dispatch}.{_digest(a['id'])}.edit.json")
+                prefix = f"q4_edits/{case}/{decision_id}" if "q4_visit" in launch else dispatch
+                row = sealed(f"{prefix}.{_digest(a['id'])}.edit.json")
                 _require(row["decision_id"] == decision_id, "foreign edit")
                 edits.append(
                     dict(action=a, status=action_outcome(a, result, row), witness=row)
@@ -537,7 +538,9 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         seen_initial = False
         complete = True
         reached = False
-        for r in sealed(inventory)["requests"]:
+        worker = sealed(inventory)
+        requests = worker["index"] if "q4_visit" in launch else worker["requests"]
+        for r in requests:
             rid = r["request_id"]
             row = sealed(f"application_dispatch/{case}/{rid}.dispatch.json")
             if (row["stage"], row["role"]) != ("furniture", "designer"):
