@@ -217,6 +217,165 @@ def test_later_break_and_repair(tmp_path, monkeypatch):
     assert cr._measure(ev, review, "c")["status"] == "not_retained"
 
 
+def _late_subject_controls(root, original, labels, cid, pair):
+    """Use real RoomScene measurements and substitute only the recovered event."""
+    from unittest.mock import patch
+
+    early = deepcopy(original["frames"]["before"])
+    early["state"]["objects"].pop(pair[0])
+    early["assets"].pop("dummy.obj", None)
+    before, after = (original["frames"][k] for k in ("before", "runner"))
+    calls = [
+        dict(
+            request_id=str(i),
+            request_sha256="1" * 64,
+            response_sha256="2" * 64,
+            actions=[dict(id=str(i))],
+        )
+        for i in range(2)
+    ]
+    event = dict(
+        original,
+        decision_id="d",
+        decision_order=["d"],
+        calls=calls,
+        target="engineering_fixture",
+        fast=None,
+        bindings={"primary": cid},
+        frames=dict(original["frames"], before=early),
+        turns=[
+            dict(
+                call=calls[0],
+                before=early,
+                runner=before,
+                edits=[dict(status="unresolved")],
+            ),
+            dict(call=calls[1], before=before, runner=after, edits=original["edits"]),
+        ],
+    )
+    reply = cr.reply_event(event, 1)
+    row = dict(
+        event_id=reply["event_id"],
+        constraint_id=cid,
+        pair=pair,
+        keep_no_edit=True,
+        matched_budget=True,
+        keep_start=reply["hashes"]["before"],
+        measurements=labels,
+    )
+    verdict = dict(
+        invocation={"status": "subject_not_yet_present"},
+        replies={"0": None, "1": {cid: row}},
+    )
+    for mode in (
+        "valid",
+        "null",
+        "false_absence",
+        "missing_reply",
+        "wrong_report",
+        "damaged",
+        "unknown_protection",
+        "wrong_receipt",
+        "mismatch_pair",
+        "unbound",
+        "missing_anchor",
+        "many_writes",
+    ):
+        ev = deepcopy(event)
+        review = deepcopy(verdict)
+        m = review["replies"]["1"][cid]["measurements"]
+        if mode == "null":
+            review["invocation"] = None
+        if mode == "false_absence":
+            ev["frames"]["before"] = before
+        if mode == "missing_reply":
+            del review["replies"]["0"]
+        if mode == "wrong_report":
+            m["returned"]["report"] = m["before"]["report"]
+        if mode == "damaged":
+            m["returned"]["protections"]["access"] = "fail"
+        if mode == "unknown_protection":
+            m["returned"]["protections"]["access"] = "unknown"
+        if mode == "wrong_receipt":
+            ev["turns"][1]["edits"][0]["status"] = "unknown"
+        if mode == "mismatch_pair":
+            ev["pairs"][cid] = ("other", pair[1])
+        if mode == "unbound":
+            ev["bindings"]["primary"] = None
+        if mode == "missing_anchor":
+            ev["frames"]["before"]["state"]["room_geometry"]["openings"] = []
+        if mode == "many_writes":
+            ev["turns"][1]["edits"] *= 2
+        path = root / (mode + ".json")
+        with patch.object(cr, "read_event", return_value=ev):
+            result = cr.inspect(root, "a" * 64, "d", path, controls.save(path, review))
+        assert not result["training_authorized"] and not result["bank_write"]
+        assert len(result.get("review_candidates", [])) == int(mode == "valid"), (
+            mode,
+            result.get("reason"),
+        )
+        if mode == "valid":
+            assert (
+                result["invocation_status"] == "subject_not_yet_present"
+                and result["relations"] == {}
+            )
+            assert result["replies"][0]["status"] == "unreviewed"
+            assert result["replies"][1]["relations"][cid]["values"] == dict(
+                before=0, keep=0, runner=1, adopted=1, returned=1
+            )
+
+
+def test_decision_census():
+    def check(order):
+        return revent.decision_order(
+            [dict(request_id=str(i), decision_id=d) for i, d in enumerate(order)],
+            {"d", "e"},
+            {"d", "e"},
+        )
+
+    assert check("ddee") == ["d", "e"]
+    for order in ["", "d", "ded", "def"]:
+        with pytest.raises(ValueError):
+            check(order)
+
+
+def test_cross_decision_retention(tmp_path, monkeypatch):
+    root, pin, did = controls.fixture(tmp_path, monkeypatch, "model")
+    ev = revent.read_event(root, pin, did)
+    ev["decision_order"] = [did, "next"]
+    ev["frames"]["adopted"].update(observed_ns=1)
+    other = deepcopy(ev)
+    other["decision_id"] = "next"
+    other["frames"]["before"] = dict(ev["frames"]["runner"], observed_ns=2)
+    other["turns"] = [
+        dict(call=dict(request_id="lost"), runner=ev["frames"]["before"]),
+        dict(call=dict(request_id="restored"), runner=ev["frames"]["runner"]),
+    ]
+    monkeypatch.setattr(cr, "read_event", lambda *a: other)
+    joint = cr.timeline(root, pin, ev)
+    review = controls.review_for(joint, "model")["c"]
+    measurements = review["measurements"]
+    for key in joint["subsequent"]:
+        measurements[key] = dict(
+            measurements["before" if key.endswith("_lost") else "runner"], phase=key
+        )
+    assert cr._measure(joint, review, "c")["status"] == "not_retained"
+    del measurements["next_next_lost"]
+    with pytest.raises(KeyError):
+        cr._measure(joint, review, "c")
+    other["frames"]["before"]["observed_ns"] = 1
+    with pytest.raises(ValueError, match="overlapping"):
+        cr.timeline(root, pin, ev)
+
+
+def test_same_id_substitution(tmp_path, monkeypatch):
+    ev = revent.read_event(*controls.fixture(tmp_path, monkeypatch, "model"))
+    ev["frames"]["returned"]["state"]["objects"]["cart"]["name"] = "substitute"
+    ev["hashes"]["returned"] = idx._digest(ev["frames"]["returned"]["state"])
+    with pytest.raises(ValueError, match="object drift"):
+        cr._measure(ev, controls.review_for(ev, "model")["c"], "c")
+
+
 def test_no_install_by_default(monkeypatch):
     monkeypatch.delenv("SCENEEXPERT_NATURAL_VISIT_ROOT", raising=False)
     agent = Obj()
@@ -477,6 +636,7 @@ def test_native_four_walls(tmp_path):
                     reports,
                 )
                 assert credit["status"] == "retained_tool_change" and len(reports) == 2
+                _late_subject_controls(p, ev, labels, cid, pair)
                 pos = trial.objects["stool_0"].transform.translation()
                 block = _object("obstacle", "table", tuple(pos), (0.35, 0.35, 0.45))
                 trial.objects[block.object_id] = block

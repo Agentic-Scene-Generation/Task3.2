@@ -215,6 +215,22 @@ def recover_turns(
     return turns
 
 
+def decision_order(calls: list[dict], starts: set[str], ends: set[str]) -> list[str]:
+    """Require contiguous Worker request groups and a closed decision census."""
+    from itertools import groupby
+
+    ids = [c["request_id"] for c in calls]
+    groups = [k for k, _ in groupby(c["decision_id"] for c in calls)]
+    _require(
+        ids
+        and len(set(ids)) == len(ids)
+        and len(set(groups)) == len(groups)
+        and set(groups) == starts == ends,
+        "incomplete or interleaved repairs",
+    )
+    return groups
+
+
 def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
     """Require a caller-pinned terminal and independent server-to-SDK correspondence."""
     run = run.resolve()
@@ -319,11 +335,30 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         ),
         worker_inventory=dict(path=inventory, sha256=seals[inventory]),
     )
-    calls = [
-        c
-        for c in reviewed_calls(run, allocation, refs, launch["repair_policy"])
-        if c["decision_id"] == decision_id
-    ]
+    inventory_calls = reviewed_calls(run, allocation, refs, launch["repair_policy"])
+    calls = [c for c in inventory_calls if c["decision_id"] == decision_id]
+    order = [decision_id]
+    if "semantics" in spec:
+        from .repair_policy import target
+
+        def census(boundary: str) -> set[str]:
+            found = set()
+            for name in seals:
+                if name.startswith(f"application_dispatch/{case}/") and name.endswith(
+                    f".decision_{boundary}.json"
+                ):
+                    item = sealed(name)
+                    if target(item["stage"], item["role"], item["event"]):
+                        did = item["decision_id"]
+                        _require(
+                            name
+                            == f"application_dispatch/{case}/{did}.decision_{boundary}.json",
+                            "foreign decision marker",
+                        )
+                        found.add(did)
+            return found
+
+        order = decision_order(inventory_calls, census("start"), census("end"))
     ids = [c["request_id"] for c in calls]
     _require(
         ids
@@ -411,6 +446,14 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
             "foreign cut",
         )
         turns = recover_turns(first, frames["runner"], cuts, calls, edits)
+        # The Runner snapshots its state before emitting the matching end cut.
+        times = [
+            f["observed_ns"]
+            for f in [first, *cuts[:-1], frames["runner"], cuts[-1], frames["adopted"]]
+        ]
+        _require(
+            all(a < b for a, b in zip(times, times[1:])), "nonmonotone boundary order"
+        )
         for turn in turns:
             for k in ("before", "runner"):
                 frame = turn[k]
@@ -485,6 +528,7 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
     return dict(
         event_id=_digest([terminal_sha256, decision_id]),
         decision_id=decision_id,
+        decision_order=order,
         spec=spec,
         target=launch["target"],
         source=launch["source"],

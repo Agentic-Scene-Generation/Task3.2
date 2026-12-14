@@ -173,7 +173,15 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
                 item["object_id"] == obj and item["geometry_path"], "missing object"
             )
             ids.append(
-                (obj, item["object_type"], frame["assets"][item["geometry_path"]])
+                (
+                    obj,
+                    item["object_type"],
+                    item.get("name"),
+                    _digest(item.get("scale_factor")),
+                    item["geometry_path"],
+                    frame["assets"][item["geometry_path"]],
+                    frame["assets"][item["sdf_path"]] if item.get("sdf_path") else None,
+                )
             )
         if kind == "opening":
             # Structural openings are not ordinary movable objects.
@@ -243,6 +251,7 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
         any(not values[k] for k in event.get("subsequent", []))
         and model
         or frames["adopted"]["rollbacks"]
+        or event.get("later_rollback")
         or (model or adopted)
         and not (adopted and returned)
     ):
@@ -272,6 +281,70 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
     )
 
 
+def timeline(run: Path, terminal_sha256: str, event: dict) -> dict:
+    """Join every sealed repair for this parent in Worker order before grading."""
+    order = event["decision_order"]
+    selected = order.index(event["decision_id"])
+    frames = event["frames"].copy()
+    subsequent = []
+    previous = None
+    rollback = False
+    for i, did in enumerate(order):
+        current = event if i == selected else read_event(run, terminal_sha256, did)
+        start = current["frames"]["before"]
+        _require(
+            current["decision_id"] == did
+            and all(
+                current[k] == event[k]
+                for k in ("decision_order", "room", "bindings", "pairs", "spec")
+            )
+            and current["hashes"]["returned"] == event["hashes"]["returned"],
+            "inconsistent repair chain",
+        )
+        if previous is not None:
+            _require(
+                previous["observed_ns"] < start["observed_ns"], "overlapping decisions"
+            )
+        previous = current["frames"]["adopted"]
+        if i <= selected:
+            continue
+        rollback |= previous["rollbacks"] != 0
+        cuts = [("before", start)]
+        cuts.extend((t["call"]["request_id"], t["runner"]) for t in current["turns"])
+        cuts.append(("adopted", previous))
+        for suffix, frame in cuts:
+            key = f"next_{did}_{suffix}"
+            _require(key not in frames, "duplicate retention boundary")
+            frames[key] = frame
+            subsequent.append(key)
+    return dict(
+        event,
+        frames=frames,
+        subsequent=subsequent,
+        later_rollback=rollback,
+        hashes={k: _digest(f["state"]) for k, f in frames.items()},
+    )
+
+
+def _absent_at_start(event: dict) -> None:
+    """Only a provably later first appearance permits a noncomparable invocation."""
+    constraints = event["spec"]["constraints"]
+    _require(
+        len(constraints) == 1 and event["source"] == "natural", "ambiguous absence"
+    )
+    (cid,) = constraints
+    subject, anchor = event["pairs"][cid]
+    state = event["frames"]["before"]["state"]
+    _require(
+        constraints[cid] == "opening"
+        and subject not in state["objects"]
+        and sum(o["opening_id"] == anchor for o in state["room_geometry"]["openings"])
+        == 1
+        and any(subject in t["before"]["state"]["objects"] for t in event["turns"]),
+        "false structural absence",
+    )
+
+
 def reply_event(event: dict, ordinal: int) -> dict:
     """Preserve original context, full parallel group and all subsequent endpoints."""
     turn = event["turns"][ordinal]
@@ -287,7 +360,7 @@ def reply_event(event: dict, ordinal: int) -> dict:
         event,
         frames=frames,
         hashes={k: _digest(f["state"]) for k, f in frames.items()},
-        subsequent=later,
+        subsequent=later + event.get("subsequent", []),
         edits=turn["edits"],
         calls=[turn["call"]],
         event_id=_digest([event["event_id"], ordinal, turn["call"]["request_id"]]),
@@ -307,6 +380,8 @@ def inspect(
     )
     try:
         event = read_event(run, terminal_sha256, decision_id)
+        if event.get("bindings"):
+            event = timeline(run, terminal_sha256, event)
         summary.update(
             event_id=event["event_id"],
             hashes=event["hashes"],
@@ -352,15 +427,23 @@ def inspect(
             return {k: _measure(sample, v, k, cache) for k, v in rows.items()}
 
         indexed = "invocation" in verdict and "replies" in verdict
-        summary["relations"] = grade(
-            event, verdict["invocation"] if indexed else verdict
-        )
+        if indexed and verdict["invocation"] == {"status": "subject_not_yet_present"}:
+            _absent_at_start(event)
+            summary.update(invocation_status="subject_not_yet_present", relations={})
+        else:
+            summary["relations"] = grade(
+                event, verdict["invocation"] if indexed else verdict
+            )
         summary["replies"] = []
         summary["review_candidates"] = []
         if indexed:
             ids = [t["call"]["request_id"] for t in event["turns"]]
             _require(
-                ids and set(ids) == set(verdict["replies"]), "partial reply inventory"
+                ids
+                and len(set(ids)) == len(ids)
+                and ids == [c["request_id"] for c in event["calls"]]
+                and set(ids) == set(verdict["replies"]),
+                "partial reply inventory",
             )
             for i, rid in enumerate(ids):
                 sample = reply_event(event, i)
