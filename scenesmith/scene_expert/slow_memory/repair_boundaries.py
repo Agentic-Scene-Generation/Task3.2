@@ -56,6 +56,8 @@ def seal_contract(prompt: str, contract: dict) -> None:
         if "semantics" not in spec:
             return
         idx.validate_semantics(spec, prompt)
+        if any("grounding" in rule for rule in spec["semantics"].values()):
+            idx.preflight_semantics(spec, prompt)
         path = (
             root / "repair_boundaries" / launch["target"]["case_id"] / "semantics.json"
         )
@@ -64,6 +66,7 @@ def seal_contract(prompt: str, contract: dict) -> None:
             dict(
                 **identity(launch),
                 contract=contract,
+                contract_sha256=idx._digest(contract),
                 bindings=idx.bind(spec, contract),
                 observed_ns=time.time_ns(),
             ),

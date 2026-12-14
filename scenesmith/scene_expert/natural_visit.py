@@ -331,9 +331,9 @@ def dispatch(root, args, plan, sha):
         _verified_file(root, ref)
     target, case = selected_target(root, plan)
     if "semantics" in plan.get("repair_observation", {}):
-        from scenesmith.scene_expert.slow_memory.repair_index import validate_semantics
+        from scenesmith.scene_expert.slow_memory.repair_index import preflight_semantics
 
-        validate_semantics(plan["repair_observation"], case.prompt)
+        preflight_semantics(plan["repair_observation"], case.prompt)
         if file_hash(model_path(root, plan["processor_path"]) / "chat_template.jinja") != plan["repair_observation"]["template_sha256"]:
             raise ValueError("template differs from preregistration")
     if plan["purpose"] not in {"natural_first_visit", "engineering_control"}:

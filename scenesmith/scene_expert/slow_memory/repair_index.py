@@ -11,6 +11,56 @@ from typing import Any
 from .repair_edits import _digest
 
 
+def preregister(spec: dict, prompt: str, anchors: dict[str, list[str]]) -> dict:
+    """Build immutable-plan metadata without access to the model response."""
+    from hashlib import sha256
+    from scenesmith.scenebenchmark_critic.intent_compiler import prompt_catalog
+
+    catalog, _, digest = prompt_catalog(prompt)
+    result = deepcopy(spec)
+    result["prompt_sha256"] = sha256(prompt.encode()).hexdigest()
+    if set(anchors) != set(result["semantics"]):
+        raise ValueError("incomplete anchor inventory")
+    seen = set()
+    for alias, rule in result["semantics"].items():
+        parts = anchors[alias]
+        if (
+            not isinstance(parts, list)
+            or not parts
+            or any(not isinstance(p, str) or not p.strip() for p in parts)
+            or len(set(parts)) != len(parts)
+        ):
+            raise ValueError("invalid source anchors")
+        matches = [(key, s) for key, s in catalog.items() if all(p in s for p in parts)]
+        if len(matches) != 1 or any(matches[0][1].count(p) != 1 for p in parts):
+            raise ValueError("missing or ambiguous source sentence")
+        key, sentence = matches[0]
+        relation = _digest(rule["predicate"])
+        if (key, relation) in seen:
+            raise ValueError("duplicate semantic observation")
+        seen.add((key, relation))
+        rule["spans"] = [sentence]
+        rule["grounding"] = dict(
+            anchors=list(parts),
+            source_id=key,
+            normalized_sha256=digest,
+            predicate_sha256=relation,
+        )
+    validate_semantics(result, prompt)
+    return result
+
+
+def preflight_semantics(spec: dict, prompt: str) -> None:
+    """Rebuild the signed observation audit using only the selected CSV prompt."""
+    validate_semantics(spec, prompt)
+    rules = spec["semantics"]
+    if not all(isinstance(r.get("grounding"), dict) for r in rules.values()):
+        raise ValueError("missing production source audit")
+    anchors = {alias: rule["grounding"].get("anchors") for alias, rule in rules.items()}
+    if preregister(spec, prompt, anchors) != spec:
+        raise ValueError("observation differs from compiler catalog")
+
+
 def validate_semantics(spec: dict, prompt: str | None = None) -> None:
     """Freeze ordered semantic roles, independently of compiler-generated IDs."""
     from hashlib import sha256
@@ -30,7 +80,9 @@ def validate_semantics(spec: dict, prompt: str | None = None) -> None:
             or not spans
             or len(set(spans)) != len(spans)
             or any(
-                not s.strip() or (prompt is not None and s not in prompt) for s in spans
+                not s.strip()
+                or (prompt is not None and s not in " ".join(prompt.split()))
+                for s in spans
             )
             or set(c)
             != {
@@ -66,7 +118,8 @@ def bind(spec: dict, contract: dict) -> dict:
         hits = [
             r.get("constraint_id")
             for r in rows
-            if contract.get("prompt_sha256") == spec["prompt_sha256"]
+            if contract.get("prompt_sha256")
+            == rule.get("grounding", {}).get("normalized_sha256", spec["prompt_sha256"])
             and r.get("evidence_span") in rule["spans"]
             and {
                 k: v

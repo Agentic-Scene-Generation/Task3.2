@@ -1279,19 +1279,24 @@ def _normalize_provenance_fields(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def prompt_catalog(prompt: str) -> tuple[dict[str, str], str, str]:
+    """Return the compiler's exact evidence vocabulary, normalized prompt and digest."""
+    normalized = " ".join(str(prompt or "").split())
+    prompt_clauses = [
+        " ".join(value.split())
+        for value in re.split(r"(?<=[.!?])\s+", normalized)
+        if value.strip()
+    ]
+    catalog = {f"prompt:{i}": value for i, value in enumerate(prompt_clauses)}
+    return catalog, normalized, hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def _grounding_catalog(
     prompt: str, task_spec: dict[str, Any]
 ) -> tuple[dict[str, str], str]:
     """Build stable short IDs for all text that may authorize a hard relation."""
 
-    catalog: dict[str, str] = {}
-    prompt_clauses = [
-        " ".join(value.split())
-        for value in re.split(r"(?<=[.!?])\s+", prompt)
-        if value.strip()
-    ]
-    for index, value in enumerate(prompt_clauses):
-        catalog[f"prompt:{index}"] = value
+    catalog, _, _ = prompt_catalog(prompt)
     for field, prefix in (
         ("interaction_constraints", "interaction"),
         ("aesthetic_constraints", "aesthetic"),
@@ -1834,8 +1839,8 @@ class IntentCompiler:
 
     @staticmethod
     def _prompt_metadata(prompt: str) -> tuple[str, str]:
-        normalized = " ".join(str(prompt or "").split())
-        return normalized, hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        _, normalized, digest = prompt_catalog(prompt)
+        return normalized, digest
 
     @staticmethod
     def _normalize_constraints(values: Any) -> tuple[str, ...]:

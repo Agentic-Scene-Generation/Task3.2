@@ -386,6 +386,10 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         prefix = f"repair_boundaries/{case}/"
         semantic = sealed(prefix + "semantics.json")
         contract = semantic["contract"]
+        if "contract_sha256" in semantic or any(
+            "grounding" in row for row in spec["semantics"].values()
+        ):
+            _require(semantic["contract_sha256"] == _digest(contract), "contract drift")
         binding = bind(spec, contract)
         _require(
             identity(semantic) == identity(launch)
