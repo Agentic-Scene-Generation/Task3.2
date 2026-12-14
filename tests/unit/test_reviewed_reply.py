@@ -233,6 +233,61 @@ def test_staging_is_idempotent(tmp_path):
     assert not (tmp_path / "bad").exists()
 
 
+def test_missing_or_duplicate_export_does_not_add_supervision(tmp_path, monkeypatch):
+    from scenesmith.scene_expert.slow_memory import reply_export as ex
+    import hashlib
+    import json
+
+    def pin(name, obj):
+        p = tmp_path / name
+        p.write_text(json.dumps(obj))
+        return dict(path=name, sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+
+    reserved = pin(
+        "reserved", dict(families=["heldout"], geometry=[], prompts=[], rows=[])
+    )
+    plan = pin(
+        "scope",
+        dict(
+            schema="sceneexpert.reply_export_scope.v1",
+            reviewer="fixture",
+            approved=True,
+            purpose="slow",
+            base_sha256="a",
+            processor_sha256="b",
+            policy_sha256="c",
+            bank_sha256="d",
+            uses=[{}, {}],
+            reserved=reserved,
+        ),
+    )
+    empty = ex.export_reviewed_replies(tmp_path, plan)
+    assert (
+        not empty["replies"]
+        and len(empty["outcomes"]) == 2
+        and not empty["training_authorized"]
+    )
+    monkeypatch.setattr(
+        ex,
+        "_collect",
+        lambda *args: dict(
+            family="train",
+            parent_sha256="p",
+            assignment_id="a",
+            event_id="e",
+            review_key="r",
+            behavior=tuple("abcd"),
+            call={"tools": []},
+        ),
+    )
+    checked = ex.export_reviewed_replies(tmp_path, plan)
+    assert len(checked["replies"]) == checked["parents"] == checked["families"] == 1
+    assert (
+        checked["outcomes"][1]["accepted"] is False
+        and not checked["training_authorized"]
+    )
+
+
 def test_first_delivery_is_not_history():
     item = dict(memory_type="success", memory_id="i", content_hash="h", text="hint")
 

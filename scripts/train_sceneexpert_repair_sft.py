@@ -104,6 +104,45 @@ def encode_response(processor, row: dict) -> dict:
     return inputs
 
 
+def reviewed_loss(logits, labels, weight: float):
+    """Explicit causal token mean for one reviewed reply in a balanced batch."""
+    import torch
+    import torch.nn.functional as F
+
+    if (
+        not math.isfinite(weight)
+        or not 0 < weight <= 1
+        or labels.ndim != 2
+        or labels.shape[0] != 1
+        or logits.ndim != 3
+        or logits.shape[:2] != labels.shape
+    ):
+        raise ValueError("expected a single weighted response")
+    targets = labels[:, 1:]
+    mask = targets != -100
+    if not mask.any():
+        raise ValueError("empty action supervision")
+    loss = F.cross_entropy(logits[:, :-1][mask], targets[mask], reduction="mean")
+    if not torch.isfinite(loss):
+        raise ValueError("nonfinite loss")
+    return weight * loss
+
+
+def audit_reviewed(processor, rows: list[dict]) -> dict:
+    """Verify complete prefixes and counts before any independently authorized update."""
+    from scenesmith.scene_expert.slow_memory.reply_export import balanced_weights
+
+    weights = balanced_weights(rows)
+    counts = []
+    for row in rows:
+        batch = encode_response(processor, row["call"])
+        count = int((batch["labels"][:, 1:] != -100).sum())
+        if not count:
+            raise ValueError("empty action supervision")
+        counts.append(count)
+    return dict(supervised_tokens=counts, weights=weights, trained=False)
+
+
 def verify_training_base(model: Path, manifest: dict, payload: dict) -> None:
     """Bind the reviewed inference-to-training base mapping and every weight shard."""
     if (
@@ -199,10 +238,17 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-5)
     args = parser.parse_args()
     payload = json.loads(verified_bytes(args.export, args.export_sha256))
-    if payload.get("schema") != "sceneexpert.success_trajectories.v1":
+    from scenesmith.scene_expert.slow_memory.reply_export import SCHEMA
+
+    reviewed = payload.get("schema") == SCHEMA
+    if reviewed and args.train:
+        parser.error("reviewed reply exports are CPU audit only under this release")
+    if not reviewed and payload.get("schema") != "sceneexpert.success_trajectories.v1":
         raise ValueError("expected a reviewed single-trajectory export")
-    rows = payload["trajectories"]
-    if not rows or any(not r["calls"] for r in rows):
+    rows = payload["replies"] if reviewed else payload["trajectories"]
+    if reviewed and not rows:
+        parser.error("no approved replies")
+    if not reviewed and (not rows or any(not r["calls"] for r in rows)):
         raise ValueError("no complete successful repair trajectories")
     if (
         processor_digest(args.model) != args.processor_sha256
@@ -213,6 +259,9 @@ def main() -> None:
     processor = _load_processor(
         {"model": {"multimodal": True, "trust_remote_code": False}}, str(args.model)
     )
+    if reviewed:
+        print(json.dumps(audit_reviewed(processor, rows)))
+        return
     counts = []
     for row in rows:
         counts.append(
