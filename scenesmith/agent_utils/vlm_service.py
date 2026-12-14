@@ -38,6 +38,14 @@ class VLMService:
         """
         self.scene_path = scene_path
         self.stage = stage
+        from scenesmith.scene_expert.astra.provider import Direct, current
+
+        runtime = current()
+        if runtime and runtime.mode == "astra":
+            self.client = Direct(runtime, "scene_analyzer")
+            self._reasoning_models = set()
+            self.service_tier = None
+            return
         self.client = ReasoningPersistenceOpenAIClient(
             client=OpenAI(**sync_dispatch_options()),
             session_id_override="vlm",
@@ -79,7 +87,13 @@ class VLMService:
         Returns:
             Response content as string.
         """
+        from scenesmith.scene_expert.astra.provider import Direct
         client = self.client
+        if isinstance(client, Direct):
+            return client.create(
+                messages=self._add_vision_detail_to_messages(messages=messages, vision_detail=vision_detail),
+                response_format=response_format, _stage=self.stage,
+            ).choices[0].message.content
         client_options: dict[str, Any] = {}
         if timeout_seconds is not None:
             client_options["timeout"] = float(timeout_seconds)

@@ -544,7 +544,9 @@ class TemplateBehaviorPlanner:
         if self._client is None and model:
             from openai import OpenAI
 
-            self._client = OpenAI(
+            from scenesmith.scene_expert.astra.provider import client_for
+
+            self._client = client_for("behavior", OpenAI,
                 base_url=api_base_url or "http://localhost:8000/v1",
                 api_key=api_key or "dummy",
             )

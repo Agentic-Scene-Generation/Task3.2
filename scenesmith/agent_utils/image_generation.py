@@ -134,6 +134,9 @@ class OpenAIImageGenerator(BaseImageGenerator):
                 "OPENAI_API_KEY environment variable is required for OpenAI image "
                 "generation. Set it with: export OPENAI_API_KEY='your-key'"
             )
+        from scenesmith.scene_expert.astra.provider import current
+        if current() is not None:
+            raise RuntimeError("image synthesis is outside the Astra deployment")
         self.client = client or OpenAI()
         self.prompt_manager = PromptManager(prompts_dir=PROMPTS_DATA_DIR)
         self.image_quality = quality
@@ -360,6 +363,9 @@ class GeminiImageGenerator(BaseImageGenerator):
                 "generation. Set it with: export GOOGLE_API_KEY='your-key'"
             )
 
+        from scenesmith.scene_expert.astra.provider import current
+        if current() is not None:
+            raise RuntimeError("image synthesis is outside the Astra deployment")
         self.client = genai.Client()
         self.aspect_ratio = aspect_ratio
         self.image_size = image_size

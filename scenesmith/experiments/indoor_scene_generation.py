@@ -47,6 +47,7 @@ from scenesmith.agent_utils.sceneeval_exporter import (
 from scenesmith.agent_utils.seating_orientation_guard import (
     align_seating_to_nearest_surface,
 )
+from scenesmith.scene_expert.astra.worker import astra_worker
 from scenesmith.ceiling_agents.stateful_ceiling_agent import StatefulCeilingAgent
 from scenesmith.experiments.base_experiment import BaseExperiment
 from scenesmith.floor_plan_agents.stateful_floor_plan_agent import (
@@ -2555,6 +2556,7 @@ def _run_sequential_room_generation(
     return rooms
 
 
+@astra_worker
 def _generate_floor_plan_worker(
     prompt: str,
     scene_dir: str,
@@ -3254,6 +3256,7 @@ class IndoorSceneGenerationExperiment(BaseExperiment):
             self.materials_server = None
 
     @staticmethod
+    @astra_worker
     def _generate_single_scene(
         prompt: str,
         scene_id: int,

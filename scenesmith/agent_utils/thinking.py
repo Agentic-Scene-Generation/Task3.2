@@ -41,6 +41,10 @@ def is_qwen38_model(model: Any) -> bool:
 
 def thinking_directive_from_effort(effort: Any, model: Any = None) -> str:
     """Map config reasoning effort to a Qwen thinking directive."""
+    from scenesmith.scene_expert.astra.provider import current
+    runtime = current()
+    if runtime and runtime.mode == "astra":
+        return ""
     if is_qwen38_model(model):
         # Qwen3.8 uses the structured reasoning_effort template argument and
         # does not use Qwen3.6's /think and /no_think prompt switches.

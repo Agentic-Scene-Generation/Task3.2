@@ -5,6 +5,7 @@ from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 
+from scenesmith.scene_expert.astra.provider import agent_class
 from scenesmith.agent_utils.asset_scaling_policy import AssetScalingPolicy
 from scenesmith.ceiling_agents.base_ceiling_agent import BaseCeilingAgent
 from scenesmith.floor_plan_agents.base_floor_plan_agent import BaseFloorPlanAgent
@@ -136,7 +137,7 @@ class BaseExperiment(ABC):
         }
         if reservation_manifest is not None:
             kwargs["reservation_manifest"] = reservation_manifest
-        return compatible_agents[agent_name](**kwargs)
+        return agent_class(compatible_agents[agent_name])(**kwargs)
 
     @staticmethod
     def build_furniture_agent(
@@ -203,7 +204,7 @@ class BaseExperiment(ABC):
         # Extract materials retrieval server config from experiment config.
         materials_server_config = experiment_config.materials_retrieval_server
 
-        return compatible_agents[agent_name](
+        return agent_class(compatible_agents[agent_name])(
             cfg=OmegaConf.create(agent_config),
             logger=logger,
             house_layout=house_layout,
@@ -278,7 +279,7 @@ class BaseExperiment(ABC):
         # Extract materials retrieval server config from experiment config.
         materials_server_config = experiment_config.materials_retrieval_server
 
-        return compatible_agents[agent_name](
+        return agent_class(compatible_agents[agent_name])(
             cfg=OmegaConf.create(agent_config),
             logger=logger,
             geometry_server_host=geometry_server_config.host,
@@ -358,7 +359,7 @@ class BaseExperiment(ABC):
         # Extract materials retrieval server config from experiment config.
         materials_server_config = experiment_config.materials_retrieval_server
 
-        return compatible_agents[agent_name](
+        return agent_class(compatible_agents[agent_name])(
             cfg=OmegaConf.create(agent_config),
             logger=logger,
             house_layout=house_layout,
@@ -431,7 +432,7 @@ class BaseExperiment(ABC):
         # Extract materials retrieval server config from experiment config.
         materials_server_config = experiment_config.materials_retrieval_server
 
-        return compatible_agents[agent_name](
+        return agent_class(compatible_agents[agent_name])(
             cfg=OmegaConf.create(agent_config),
             logger=logger,
             ceiling_height=ceiling_height,

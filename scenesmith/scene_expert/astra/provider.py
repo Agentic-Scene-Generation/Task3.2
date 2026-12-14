@@ -1,0 +1,533 @@
+"""Opt-in B routing. No global SDK patches, Chat transport or environment credentials."""
+
+from __future__ import annotations
+
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any, Iterator
+from uuid import uuid4
+
+from .responses_wire import BASE, INCLUDE, MODEL, Ledger, decode, digest, parse, require
+
+_active: ContextVar[Runtime | None] = ContextVar("astra_arm", default=None)
+_decision: ContextVar[dict | None] = ContextVar("astra_decision", default=None)
+
+
+def current() -> Runtime | None:
+    runtime = _active.get()
+    require(runtime or not os.getenv("SCENERSI_B_WORKER"), "missing B worker context")
+    return runtime
+
+
+def reject_overlap() -> None:
+    from scenesmith.scene_expert.slow_memory import paired_wire
+
+    require(
+        not any(
+            v.get() is not None
+            for v in (
+                paired_wire._sampler,
+                paired_wire._target,
+                paired_wire._observer,
+                paired_wire._expected,
+            )
+        ),
+        "paired observer or sampler active",
+    )
+    require(
+        not any(
+            os.getenv(k)
+            for k in (
+                "SCENEEXPERT_ROUTING_CAPTURE_ROOT",
+                "SCENEEXPERT_NATURAL_VISIT_ROOT",
+                "VLLM_HOST_IP",
+                "VLLM_PORT",
+                "SCENEEXPERT_LOCAL_SERVER",
+            )
+        ),
+        "another runtime active",
+    )
+    require(os.getenv("OPENAI_AGENTS_DISABLE_TRACING") == "1", "tracing must be off")
+
+
+def _history(items: list, groups: dict, results: dict, stage_role: tuple) -> None:
+    """Whole earlier turns may be trimmed. Orphaned, transplanted or changed items may not."""
+    cursor = 0
+    seen = set()
+    position = 0
+    while cursor < len(items):
+        item = items[cursor]
+        if item.get("type", "message") == "message" and item.get("role") in (
+            "user",
+            "developer",
+            "system",
+        ):
+            cursor += 1
+            continue
+        recipe = groups.get(item.get("id"))
+        require(
+            recipe and recipe[0] == stage_role and recipe[1] > position,
+            "unbound or reordered history",
+        )
+        _, position, hashes, calls = recipe
+        require(
+            [digest(x) for x in items[cursor : cursor + len(hashes)]] == hashes,
+            "changed response group",
+        )
+        cursor += len(hashes)
+        for cid in calls:
+            require(
+                cid not in seen and cursor < len(items), "missing or repeated return"
+            )
+            result = items[cursor]
+            require(
+                result.get("type") == "function_call_output"
+                and result["call_id"] == cid
+                and results.get(cid) == digest(result["output"]),
+                "orphan or altered return",
+            )
+            seen.add(cid)
+            cursor += 1
+
+
+class Runtime:
+    """Bound to one process and arm. Opaque reasoning only survives in this process."""
+
+    def __init__(
+        self, ledger: Ledger, run: str, arm: str, *, mode: str = "astra", slot: str = ""
+    ):
+        require(
+            mode in ("astra", "joint")
+            and arm in ("X", "H", "P", "M", "joint")
+            and (mode == "joint") == (arm == "joint"),
+            "scope",
+        )
+        self.ledger, self.run, self.arm, self.mode, self.slot = (
+            ledger,
+            run,
+            arm,
+            mode,
+            slot,
+        )
+        self.groups, self.calls, self.results = {}, {}, {}
+        self.identity = None
+        self.closed = False
+        self.sync = self.aio = None
+
+    @contextmanager
+    def bind(self, key: str, transport: Any = None) -> Iterator[Runtime]:
+        import httpx
+        from openai import AsyncOpenAI, OpenAI
+
+        reject_overlap()
+        require(
+            _active.get() is None
+            and not self.closed
+            and key
+            and (transport is None or isinstance(transport, httpx.MockTransport)),
+            "invalid scope",
+        )
+        require(
+            transport is not None
+            or self.mode == "astra"
+            and os.getenv("SCENERSI_B_WORKER") == self.run,
+            "unapproved network",
+        )
+        options = dict(base_url=BASE, api_key=key, max_retries=0, timeout=90)
+        http = dict(trust_env=False, follow_redirects=False, transport=transport)
+
+        async def before(req: Any) -> None:
+            self.before(req)
+
+        async def after(resp: Any) -> None:
+            await resp.aread()
+            self.after(resp)
+
+        self.sync = OpenAI(
+            **options,
+            http_client=httpx.Client(
+                **http, event_hooks={"request": [self.before], "response": [self.after]}
+            ),
+        )
+        self.aio = AsyncOpenAI(
+            **options,
+            http_client=httpx.AsyncClient(
+                **http, event_hooks={"request": [before], "response": [after]}
+            ),
+        )
+        token = _active.set(self)
+        try:
+            yield self
+        finally:
+            _active.reset(token)
+            self.closed = True
+            self.sync.close()
+            self.groups.clear()
+            self.calls.clear()
+            self.results.clear()
+
+    @contextmanager
+    def decision(self, stage: str, role: str, event: str) -> Iterator[None]:
+        require(self is current() and not self.closed, "stale scope")
+        require(
+            self.mode == "astra" or role in ("memory_extract", "memory_adapt"),
+            "joint action route",
+        )
+        identity = dict(
+            run=self.run,
+            arm=self.arm,
+            stage=stage,
+            role=role,
+            event=event,
+            decision=uuid4().hex,
+        )
+        token = _decision.set(identity)
+        try:
+            yield
+        except BaseException as e:
+            with self.ledger.transaction() as db:
+                self.ledger.log(db, "stop", **identity, reason=type(e).__name__)
+            raise
+        finally:
+            _decision.reset(token)
+
+    def before(self, req: Any) -> None:
+        reject_overlap()
+        ident = _decision.get()
+        require(ident and current() is self and not self.closed, "unbound request")
+        require(
+            str(req.url) == BASE + "/responses" and req.method == "POST",
+            "wrong endpoint",
+        )
+        require(
+            not any(
+                k.startswith(("x-scene", "x-pair", "x-repair")) for k in req.headers
+            ),
+            "local correlation header",
+        )
+        body = parse(req.content)
+        if self.mode == "joint":
+            require(
+                not body.get("tools")
+                and body.get("text", {}).get("format", {}).get("type") == "json_schema",
+                "joint tools",
+            )
+        if isinstance(body["input"], list):
+            _history(
+                body["input"],
+                self.groups,
+                self.results,
+                (ident["stage"], ident["role"]),
+            )
+        visible = bool(self.slot and self.slot in str(body["input"]))
+        seq = self.ledger.reserve(
+            body, dict(**ident, slot_sha=digest(self.slot) if visible else None)
+        )
+        req.extensions["astra_seq"] = seq
+
+    def after(self, resp: Any) -> None:
+        resp.read()
+        seq = resp.request.extensions["astra_seq"]
+        require(resp.status_code == 200, "http " + str(resp.status_code))
+        body = parse(resp.request.content)
+        reply = parse(resp.content)
+        _, calls, usage = decode(body, reply)
+        self.ledger.settle(seq, reply, usage, resp.headers.get("x-request-id"), calls)
+        ident = _decision.get()
+        if self.ledger.limits.get("returned_model"):
+            require(
+                reply["model"] == self.ledger.limits["returned_model"],
+                "unexpected model revision",
+            )
+        if calls:
+            for call in calls:
+                self.calls[call["call_id"]] = (
+                    seq,
+                    call["name"],
+                    digest(parse(call["arguments"])),
+                )
+        first = reply["output"][0].get("id")
+        if first:
+            require(first not in self.groups, "duplicate response item id")
+            self.groups[first] = (
+                (ident["stage"], ident["role"]),
+                seq,
+                [digest(x) for x in reply["output"]],
+                [c["call_id"] for c in calls],
+            )
+
+    def wrap_tools(self, agent: Any, scene: Any) -> Any:
+        from agents import FunctionTool
+        from scenesmith.scene_expert.slow_memory.repair_edits import _objects
+
+        def wrap(tool: Any) -> Any:
+            require(isinstance(tool, FunctionTool), "hosted tools disabled")
+
+            async def invoke(ctx: Any, arguments: str) -> Any:
+                cid = ctx.tool_call_id
+                require(current() is self and cid in self.calls, "orphan call")
+                seq, name, params = self.calls[cid]
+                require(
+                    (tool.name, digest(parse(arguments))) == (name, params),
+                    "dispatch drift",
+                )
+
+                def state() -> dict | None:
+                    return _objects(scene) if hasattr(scene, "objects") else None
+
+                pre = state()
+                with self.ledger.transaction() as db:
+                    rows = self.ledger.records(db)
+                    require(
+                        not any(
+                            r.get("call_id") == cid or r["kind"] == "stop" for r in rows
+                        ),
+                        "tool replay",
+                    )
+                    self.ledger.log(
+                        db,
+                        "executing",
+                        seq=seq,
+                        call_id=cid,
+                        name=name,
+                        arguments_sha=params,
+                        pre=digest(pre),
+                    )
+                output = await tool.on_invoke_tool(ctx, arguments)
+                post = state()
+                from agents.items import ItemHelpers
+
+                value = ItemHelpers._convert_tool_output(output)
+                self.results[cid] = digest(value)
+                with self.ledger.transaction() as db:
+                    self.ledger.log(
+                        db,
+                        "executed",
+                        seq=seq,
+                        call_id=cid,
+                        result=self.results[cid],
+                        post=digest(post),
+                        changed=pre != post if pre is not None else None,
+                    )
+                return output
+
+            return replace(tool, on_invoke_tool=invoke)
+
+        return agent.clone(model=MODEL, tools=[wrap(t) for t in agent.tools])
+
+
+def _settings(old: Any, cap: int) -> Any:
+    from agents import ModelSettings
+    from openai.types.shared import Reasoning
+
+    return ModelSettings(
+        store=False,
+        parallel_tool_calls=False,
+        tool_choice=old.tool_choice,
+        max_tokens=old.max_tokens or cap,
+        reasoning=Reasoning(effort="medium"),
+        response_include=INCLUDE,
+    )
+
+
+def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
+    """RunConfig.model wins even over a model bound directly on the agent."""
+    from agents.models.openai_responses import OpenAIResponsesModel
+
+    class BoundModel(OpenAIResponsesModel):
+        async def get_response(self, *, model_settings: Any, **kw: Any) -> Any:
+            with runtime.decision(stage, role, event):
+                model_settings = _settings(
+                    model_settings, runtime.ledger.limits["per_output"]
+                )
+                return await super().get_response(model_settings=model_settings, **kw)
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+            raise ValueError("streaming outside signed route")
+            yield
+
+    return BoundModel(MODEL, runtime.aio)
+
+
+def _request(limit: int) -> dict:
+    return dict(
+        model=MODEL,
+        reasoning={"effort": "medium"},
+        store=False,
+        parallel_tool_calls=False,
+        include=INCLUDE,
+        max_output_tokens=limit,
+    )
+
+
+def _inputs(messages: list) -> list:
+    from copy import deepcopy
+
+    result = deepcopy(messages)
+    for msg in result:
+        require(
+            msg["role"] in ("developer", "system", "user")
+            and set(msg) == {"role", "content"},
+            "unsupported direct history",
+        )
+        if isinstance(msg["content"], list):
+            for part in msg["content"]:
+                if part["type"] == "image_url":
+                    image = part["image_url"]
+                    part.update(
+                        type="input_image",
+                        image_url=image["url"],
+                        detail=image.get("detail", "auto"),
+                    )
+                elif part["type"] == "text":
+                    part["type"] = "input_text"
+                else:
+                    require(
+                        part["type"] in ("input_text", "input_image"),
+                        "unsupported part",
+                    )
+    return result
+
+
+class Direct:
+    """Text-only result adapter for existing parsers. Wire evidence always stays Responses."""
+
+    def __init__(self, runtime: Runtime, role: str):
+        self.runtime, self.role = runtime, role
+        self.chat = SimpleNamespace(completions=self)
+        self.responses = self
+
+    def with_options(self, **kw: Any) -> Direct:
+        require(set(kw) <= {"timeout", "max_retries"}, "client override")
+        return self
+
+    def create(self, **kw: Any) -> Any:
+        direct = "messages" in kw
+        runtime = self.runtime
+        with runtime.decision(
+            kw.get("_stage", "scene"), kw.get("_role", self.role), self.role
+        ):
+            options = _request(
+                kw.get("max_tokens")
+                or kw.get("max_completion_tokens")
+                or runtime.ledger.limits["per_output"]
+            )
+            options["input"] = _inputs(kw["messages"]) if direct else kw["input"]
+            fmt = kw.get("response_format", {})
+            if fmt:
+                options["text"] = {
+                    "format": (
+                        dict(type="json_schema", **fmt["json_schema"])
+                        if fmt.get("type") == "json_schema"
+                        else fmt
+                    )
+                }
+            if "text" in kw:
+                options["text"] = kw["text"]
+            reply = runtime.sync.responses.create(**options)
+            if not direct:
+                return reply
+            message = SimpleNamespace(content=reply.output_text)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=message, finish_reason="stop")]
+            )
+
+    async def summary(self, **kw: Any) -> Any:
+        with self.runtime.decision(self.role, "summary", "summarize"):
+            return await self.runtime.aio.responses.create(
+                **_request(self.runtime.ledger.limits["per_output"]),
+                input=kw["input"],
+                instructions=kw["instructions"],
+            )
+
+
+def client_for(role: str, factory: Any, **kwargs: Any) -> Any:
+    """Create the original client untouched outside a bounded Astra worker."""
+    runtime = current()
+    if runtime and runtime.mode == "astra":
+        return Direct(runtime, role)
+    return factory(**kwargs)
+
+
+def agent_class(original: type) -> type:
+    """Decorate only this worker's five factory products, leaving native loops intact."""
+    runtime = current()
+    if not runtime or runtime.mode != "astra":
+        return original
+    from agents import RunConfig, SQLiteSession
+
+    class ScopedAgent(original):
+        def _create_run_config(self, *, role: str = "", event: str = "") -> Any:
+            cfg = self.cfg.session_memory.intra_turn_observation_stripping
+            filtering = None
+            if cfg.enabled:
+                from scenesmith.agent_utils.base_stateful_agent import (
+                    IntraTurnImageFilter,
+                )
+
+                filtering = IntraTurnImageFilter(cfg=self.cfg)
+            return RunConfig(
+                tracing_disabled=True,
+                model=model_for(runtime, self.agent_type.value, role, event),
+                call_model_input_filter=filtering,
+            )
+
+        def _create_sessions(
+            self,
+            session_prefix: str = "",
+            *,
+            stage_execution_attempt: int | None = None,
+        ) -> tuple:
+            attempt = (
+                self._stage_execution_attempt
+                if stage_execution_attempt is None
+                else stage_execution_attempt
+            )
+            require(type(attempt) is int and attempt > 0, "attempt")
+            self._stage_execution_attempt = attempt
+
+            def session(role: str) -> Any:
+                inner = SQLiteSession(
+                    session_id=f"{session_prefix}{role}_attempt_{attempt:02d}",
+                    db_path=":memory:",
+                )
+                if not self.cfg.session_memory.enabled:
+                    return inner
+                from scenesmith.agent_utils.turn_trimming_session import (
+                    TurnTrimmingSession,
+                )
+
+                summary = Direct(runtime, self.agent_type.value)
+                client = SimpleNamespace(
+                    responses=SimpleNamespace(create=summary.summary)
+                )
+                return TurnTrimmingSession(
+                    wrapped_session=inner,
+                    cfg=self.cfg,
+                    stage=self.agent_type.value,
+                    scene_path=self.logger.output_dir,
+                    client_factory=lambda: client,
+                )
+
+            self.planner_session = session("planner")
+            return session("designer"), session("critic")
+
+        def _create_designer_agent(self, *a: Any, **kw: Any) -> Any:
+            return runtime.wrap_tools(
+                super()._create_designer_agent(*a, **kw), getattr(self, "scene", None)
+            )
+
+        def _create_critic_agent(self, *a: Any, **kw: Any) -> Any:
+            return runtime.wrap_tools(
+                super()._create_critic_agent(*a, **kw), getattr(self, "scene", None)
+            )
+
+        def _create_planner_agent(self, *a: Any, **kw: Any) -> Any:
+            return runtime.wrap_tools(
+                super()._create_planner_agent(*a, **kw), getattr(self, "scene", None)
+            )
+
+    return ScopedAgent

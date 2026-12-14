@@ -1,0 +1,299 @@
+"""Exercise the real SDK and both client entry points without sending any data."""
+
+import asyncio
+import json
+import os
+from types import SimpleNamespace
+
+import openai
+import httpx
+import pytest
+
+from scenesmith.scene_expert.astra.provider import (
+    Runtime,
+    agent_class,
+    client_for,
+    current,
+    model_for,
+    _history,
+)
+from scenesmith.scene_expert.astra.responses_wire import (
+    BASE,
+    MODEL,
+    Ledger,
+    decode,
+    digest,
+    parse,
+    schema_check,
+    validate_body,
+)
+from scenesmith.scene_expert.slow_memory.paired_wire import capture_wire
+
+
+def limits():
+    return dict(
+        requests=8,
+        input=500,
+        output=20000,
+        cost=50000,
+        seconds=120,
+        per_input=100,
+        per_output=4096,
+        input_price=2,
+        cached_price=1,
+        output_price=4,
+        extras=1,
+        roles={"designer": 4, "compiler": 4, "summary": 1, "task_compiler": 1},
+    )
+
+
+def response(n, out=None):
+    if out is None:
+        out = [
+            dict(
+                type="message",
+                role="assistant",
+                id=f"msg{n}",
+                status="completed",
+                content=[dict(type="output_text", text='{"ok":true}', annotations=[])],
+            )
+        ]
+    return dict(
+        id=f"r{n}",
+        object="response",
+        created_at=0,
+        output=out,
+        model="deployment-version",
+        status="completed",
+        usage=dict(
+            input_tokens=7,
+            output_tokens=3,
+            total_tokens=10,
+            input_tokens_details=dict(cached_tokens=2),
+            output_tokens_details=dict(reasoning_tokens=1),
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+
+
+def test_agent_and_direct(tmp_path):
+    from agents import Agent, Runner, RunConfig, ModelSettings, function_tool
+    from scenesmith.scene_expert.task_compiler import TaskCompiler
+    from scenesmith.agent_utils.thinking import thinking_directive_from_effort
+
+    called = []
+    sent = []
+
+    @function_tool
+    def observe() -> list:
+        """Observe one ticket."""
+        called.append(1)
+        return [
+            dict(type="text", text="observed"),
+            dict(
+                type="image",
+                image_url="data:image/png;base64,YQ==",
+                detail="auto",
+            ),
+        ]
+
+    opaque = "opaque-test"
+
+    def wire(req):
+        b = parse(req.content)
+        sent.append(b)
+        assert str(req.url) == BASE + "/responses"
+        if len(sent) == 1:
+            return httpx.Response(
+                200,
+                json=response(
+                    1,
+                    [
+                        dict(
+                            type="reasoning",
+                            id="rs",
+                            summary=[],
+                            encrypted_content=opaque,
+                        ),
+                        dict(
+                            type="function_call",
+                            id="item",
+                            name="observe",
+                            call_id="ticket",
+                            arguments="{}",
+                            status="completed",
+                        ),
+                    ],
+                ),
+            )
+        return httpx.Response(200, json=response(len(sent)))
+
+    async def run():
+        ledger = Ledger(tmp_path / "wire.db", limits())
+        runtime = Runtime(ledger, "synthetic", "M", slot="blue")
+        with runtime.bind("fake", httpx.MockTransport(wire)):
+            agent = runtime.wrap_tools(
+                Agent(
+                    name="agent",
+                    model="other",
+                    tools=[observe],
+                    model_settings=ModelSettings(
+                        temperature=0.3,
+                        extra_body={"chat_template_kwargs": {"enable_thinking": True}},
+                        max_tokens=2048,
+                    ),
+                ),
+                None,
+            )
+            image = dict(
+                type="input_image",
+                image_url="data:image/png;base64,YWJj",
+                detail="auto",
+            )
+            prompt = [
+                dict(role="user", content=[dict(type="input_text", text="blue"), image])
+            ]
+            cfg = RunConfig(
+                tracing_disabled=True,
+                model=model_for(runtime, "furniture", "designer", "initial"),
+            )
+            result = await Runner.run(agent, input=prompt, run_config=cfg, max_turns=2)
+            assert result.final_output == '{"ok":true}' and called == [1]
+            assert sent[1]["input"][0]["content"][1] == image
+            assert sent[1]["input"][1]["encrypted_content"] == opaque
+            assert sent[1]["input"][-1]["call_id"] == "ticket"
+            assert (
+                sent[1]["input"][-1]["output"][1]["image_url"]
+                == "data:image/png;base64,YQ=="
+            )
+            assert sent[0]["max_output_tokens"] == 2048
+            assert not thinking_directive_from_effort("medium", MODEL)
+            client = client_for("compiler", None)
+            assert isinstance(TaskCompiler(model=MODEL)._client, type(client))
+            got = client.chat.completions.create(
+                messages=[dict(role="user", content="ok")],
+                model="old",
+                max_tokens=1024,
+                response_format=dict(
+                    type="json_schema",
+                    json_schema=dict(
+                        name="answer",
+                        strict=True,
+                        schema=dict(
+                            type="object",
+                            properties=dict(ok={"type": "boolean"}),
+                            required=["ok"],
+                            additionalProperties=False,
+                        ),
+                    ),
+                ),
+            )
+            assert got.choices[0].message.content == '{"ok":true}'
+            assert sent[2]["text"]["format"]["type"] == "json_schema"
+            assert ledger.report()["clean"] and ledger.report()["cost"] == 75
+            with pytest.raises(ValueError):
+                await agent.tools[0].on_invoke_tool(
+                    SimpleNamespace(tool_call_id="ticket"), "{}"
+                )
+            assert called == [1]
+            await runtime.aio.close()
+        assert (
+            not current() and opaque.encode() not in (tmp_path / "wire.db").read_bytes()
+        )
+        with pytest.raises(ValueError):
+            with runtime.bind("fake", httpx.MockTransport(wire)):
+                pass
+
+    asyncio.run(run())
+
+
+def test_default_and_exclusion(tmp_path):
+    assert client_for("x", dict, value=1) == {"value": 1} and agent_class(str) is str
+    with capture_wire(None, observer=object()), pytest.raises(ValueError):
+        with Runtime(Ledger(tmp_path / "wire.db", limits()), "b", "H").bind(
+            "fake", httpx.MockTransport(None)
+        ):
+            pass
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", "incomplete"),
+        ("usage", None),
+        ("output", []),
+        ("model", None),
+        (
+            "output",
+            [dict(type="message", role="assistant", content=[dict(type="refusal")])],
+        ),
+        ("output", [dict(type="function_call", name="unknown", call_id="a")]),
+    ],
+)
+def test_unusable(field, value):
+    r = response(1)
+    r[field] = value
+    with pytest.raises(ValueError):
+        decode({}, r)
+
+
+def test_strict_paths_and_json():
+    with pytest.raises(ValueError, match="required.*x"):
+        schema_check(
+            dict(type="object", properties={"x": {}}, additionalProperties=False)
+        )
+    for s in ('{"x":1,"x":null}', '{"x":1e500}', "NaN"):
+        with pytest.raises(ValueError):
+            parse(s)
+
+
+def test_timeout_does_not_retry_or_refund(tmp_path):
+    hit = []
+
+    def wire(req):
+        hit.append(1)
+        raise httpx.ReadTimeout("test")
+
+    ledger = Ledger(tmp_path / "wire.db", limits())
+    with Runtime(ledger, "b", "P").bind("fake", httpx.MockTransport(wire)) as rt:
+        for _ in range(2):
+            with pytest.raises(Exception):
+                client_for("compiler", None).create(
+                    messages=[dict(role="user", content="hi")]
+                )
+        asyncio.run(rt.aio.close())
+    report = Ledger(tmp_path / "wire.db", limits()).report()
+    assert hit == [1] and report["pending_unknown"] == 1 and not report["clean"]
+
+
+def test_complete_history():
+    marker = ("floor_plan", "designer")
+    group = [
+        dict(type="reasoning", id="r", encrypted_content="opaque"),
+        dict(type="function_call", call_id="c"),
+    ]
+    image = [dict(type="input_image", image_url="data:image/png;base64,YQ==")]
+    ret = dict(type="function_call_output", call_id="c", output=image)
+
+    def check(items):
+        _history(
+            items,
+            {"r": (marker, 1, list(map(digest, group)), ["c"])},
+            {"c": digest(image)},
+            marker,
+        )
+
+    check(group + [ret])
+    check([dict(role="user", content="summary")])
+    for broken in (
+        group,
+        [ret],
+        group + [dict(ret, output=[])],
+        group + [ret] + group + [ret],
+    ):
+        with pytest.raises(ValueError):
+            check(broken)

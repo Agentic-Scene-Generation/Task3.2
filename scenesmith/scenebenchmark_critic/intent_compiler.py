@@ -1829,7 +1829,9 @@ class IntentCompiler:
         self._model = model
         self._max_tokens = max_tokens
         self._temperature = temperature
-        self._client = OpenAI(
+        from scenesmith.scene_expert.astra.provider import client_for
+
+        self._client = client_for("intent_compiler", OpenAI,
             base_url=api_base_url
             or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
             api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),

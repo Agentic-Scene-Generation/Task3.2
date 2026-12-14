@@ -178,7 +178,9 @@ class SceneExpertStructuredLLMClient:
         if client is None:
             from openai import OpenAI
 
-            client = OpenAI(
+            from scenesmith.scene_expert.astra.provider import client_for
+
+            client = client_for("structured_llm", OpenAI,
                 base_url=api_base_url
                 or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
                 api_key=api_key or os.environ.get("OPENAI_API_KEY", "dummy"),
@@ -216,7 +218,11 @@ class SceneExpertStructuredLLMClient:
         ) = None,
     ) -> StructuredLLMResult[T]:
         """Return validated content or a typed failure for role-level fallback."""
+        from scenesmith.scene_expert.astra.provider import Direct
         active_profile = profile or self.profile_for(role)
+        if isinstance(self._client, Direct):
+            from dataclasses import replace
+            active_profile = replace(active_profile, max_attempts=1, response_format="json_schema")
         attempts: list[StructuredLLMAttempt] = []
         base_messages = copy.deepcopy(messages)
         retry_messages = copy.deepcopy(base_messages)
@@ -289,6 +295,7 @@ class SceneExpertStructuredLLMClient:
                 with structured_decision(decision):
                     response = self._request(
                         messages=request_messages,
+                        **({"astra_identity": (stage, role)} if isinstance(self._client, Direct) else {}),
                         response_name=response_name,
                         response_schema=response_schema,
                         profile=active_profile,
@@ -425,6 +432,7 @@ class SceneExpertStructuredLLMClient:
         *,
         messages: list[dict[str, Any]],
         response_name: str,
+        astra_identity: tuple = (),
         response_schema: dict[str, Any],
         profile: StructuredLLMProfile,
         response_format: str,
@@ -460,6 +468,9 @@ class SceneExpertStructuredLLMClient:
             }
         elif response_format == "json_object":
             kwargs["response_format"] = {"type": "json_object"}
+        from scenesmith.scene_expert.astra.provider import Direct
+        if astra_identity and isinstance(client, Direct):
+            kwargs["_stage"], kwargs["_role"] = astra_identity
         return client.chat.completions.create(**kwargs)
 
     def _apply_thinking_mode(
