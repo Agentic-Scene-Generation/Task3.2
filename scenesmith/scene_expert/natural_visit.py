@@ -336,7 +336,7 @@ def dispatch(root, args, plan, sha):
     if "q4_visit" in plan:
         required.update(
             f"scenesmith/scene_expert/qwen4/{name}"
-            for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "runtime.json")
+            for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
         )
     if not required.issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
@@ -428,6 +428,7 @@ def dispatch(root, args, plan, sha):
         sources = {
             "launch": output / "policy_run_receipt.json",
             "worker_inventory": output / "worker_inventory.json",
+            "terminal": output / "policy_exit.json",
         }
         if args.blinded_review:
             sources["measurement"] = args.blinded_review

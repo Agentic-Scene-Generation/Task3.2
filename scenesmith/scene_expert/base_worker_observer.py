@@ -263,18 +263,9 @@ def reconcile(output: Path, launch: dict, policy_sha: str, snapshot: str) -> Non
             admitted = json.loads((output / "bank_admission.json").read_bytes())[
                 "records"
             ]
-            selected = []
-            stage_counts = []
-            for stage in stages:
-                stage_counts.append(dict(stage=stage["stage"], selected=len(stage["memory_pack"]["selections"])))
-                for choice in stage["memory_pack"]["selections"]:
-                    info = admitted.get(choice["memory_type"], {}).get(
-                        choice["memory_id"]
-                    )
-                    if not info or info["content_hash"] != choice["content_hash"]:
-                        raise ValueError("Worker retrieved an unadmitted memory")
-                    selected.append(choice)
-            retrieved = ["train"] if selected else []
+            from .bank_admission import retrieval_counts
+
+            stage_counts, retrieved = retrieval_counts(stages, admitted)
     exclusive(
         output / "worker_inventory.json",
         dict(

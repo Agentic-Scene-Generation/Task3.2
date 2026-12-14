@@ -61,18 +61,34 @@ def _setup(output, mode):
         ),
     )
     case = pp.AssignedCase(0, PROMPT)
+    from scenesmith.scene_expert.bank_admission import BANK_FILES, ADMISSION_SCHEMA
+    from scenesmith.scene_expert.slow_memory.paired import digest
+
+    bank = output / "empty"
+    bank.mkdir()
+    hashes = {}
+    for name in BANK_FILES:
+        path = bank / name
+        path.write_bytes(b"{}" if name == "manifest.json" else b"")
+        hashes[name] = q.file_sha(path)
     policy = dict(
         schema=repair_policy.SCHEMA,
         base_model=q.ALIAS,
         base_sha256=q.BUNDLE_SHA,
         processor_sha256="1" * 64,
-        fast_sha256="a" * 64,
+        fast_sha256=digest(hashes),
         condition="base",
     )
+    record(output / "policy.json", policy)
     plan = dict(
+        memory_sha256=hashes,
+        pair_id="test",
+        fast_condition=None if mode == "unspecified" else "cold_empty",
         assignment_id="control",
         attempt_id=mode,
-        behavior_policy=dict(sha256="a" * 64),
+        behavior_policy=dict(
+            path="policy.json", sha256=q.file_sha(output / "policy.json")
+        ),
         purpose="engineering_control",
         policy_content_sha256=nv.row_sha256(policy),
         target=dict(case_id="control", prompt_sha256=pin),
@@ -95,7 +111,14 @@ def _setup(output, mode):
         ),
     )
     record(output / "visit_plan.json", plan)
-    record(output / "bank_admission.json", dict(records={}))
+    admission = dict(
+        schema_version=ADMISSION_SCHEMA,
+        pair_id="test",
+        memory_sha256=hashes,
+        records={},
+        targets=[dict(case_id="control", prompt_sha256=pin, raw_row_sha256="2" * 64)],
+    )
+    record(output / "bank_admission.json", admission)
     launch = nv.launch_receipt(
         plan,
         q.file_sha(output / "visit_plan.json"),
@@ -104,7 +127,7 @@ def _setup(output, mode):
         output,
         policy,
         dict(job_uid="mock", worker_uid="mock"),
-        dict(records={}),
+        admission,
     )
     return launch, case, con
 
@@ -290,7 +313,7 @@ def test_q4_native(tmp_path, monkeypatch, mode):
         "multi": [MOVES],
         "sequential": [MOVES[:1], MOVES[1:]],
         "failed": [[dict(MOVES[0], x=100.0)]],
-    }[mode]
+    }.get(mode, [MOVES])
     wire = []
 
     def handler(request):
@@ -332,6 +355,8 @@ def test_q4_native(tmp_path, monkeypatch, mode):
 
     from scenesmith.scene_expert.qwen4.mock import mock_service
 
+    hashes = visit._json(tmp_path / "visit_plan.json")["memory_sha256"]
+    visit.seal_bank(tmp_path, launch, tmp_path / "empty", hashes, "before")
     with (
         mock_service(handler) as (client, verify),
         visit.observe(tmp_path, launch, env, client, verify) as endpoint,
@@ -349,9 +374,41 @@ def test_q4_native(tmp_path, monkeypatch, mode):
         path.parent.mkdir(parents=True, exist_ok=True)
         record(path, row)
         seal_native_state(stage, path)
+    if mode == "multi":
+        manifest = tmp_path / "empty" / "manifest.json"
+        frozen = manifest.read_bytes()
+        try:
+            manifest.write_bytes(b"[]")
+            with pytest.raises(ValueError, match="frozen bank file changed"):
+                visit.seal_bank(tmp_path, launch, tmp_path / "empty", hashes, "after")
+            assert not (tmp_path / "q4_bank_after.json").exists()
+        finally:
+            manifest.write_bytes(frozen)
+    visit.seal_bank(tmp_path, launch, tmp_path / "empty", hashes, "after")
+    from scenesmith.scene_expert.trace_logger import TraceLogger
+    from scenesmith.scene_expert.schemas import MemoryPack, RetrievedMemorySelection
+
+    trace = tmp_path / launch["native_trace"]
+    logger = TraceLogger(str(trace.parents[1]), case.scene_index, PROMPT)
+    for name in q.STAGES:
+        if mode == "missing_stage" and name == "wall_mounted":
+            continue
+        pack = MemoryPack()
+        if mode == "unregistered" and name == "furniture":
+            pack.selections.append(
+                RetrievedMemorySelection(
+                    memory_type="success",
+                    memory_id="foreign",
+                    rank=1,
+                    content_hash="a" * 64,
+                )
+            )
+        logger.log_stage(name, pack)
+    assert logger.save() == trace
     visit.finish(tmp_path, launch)
     pp._write_terminal(tmp_path, launch, 0, assigned={"control": case})
     pin = q.file_sha(tmp_path / "policy_exit.json")
+    _export(tmp_path, launch, mode)
     event = re.read_event(tmp_path, pin, did)
     assert len(event["turns"]) == len(wire) == len(replies) + 1
     assert len(event["calls"][0]["images"]) == 2
@@ -386,6 +443,99 @@ def test_q4_native(tmp_path, monkeypatch, mode):
         )
         assert len(report["steps"]) == len(args)
         assert control.to_state_dict() == before
+
+
+@pytest.mark.parametrize("mode", ["unspecified", "missing_stage", "unregistered"])
+def test_export_controls(tmp_path, monkeypatch, mode):
+    test_q4_native(tmp_path, monkeypatch, mode)
+
+
+def _export(root, launch, mode):
+    from scenesmith.scene_expert.slow_memory.success_trajectory import export
+
+    def ref(name):
+        return dict(path=name, sha256=q.file_sha(root / name))
+
+    behavior = ref("policy.json")
+    decision = dict(
+        attempt_id=mode,
+        launch=ref("policy_run_receipt.json"),
+        terminal=ref("policy_exit.json"),
+        worker_inventory=ref("worker_inventory.json"),
+    )
+    item = dict(
+        assignment_id="control",
+        attempt_id=mode,
+        case_id="control",
+        split="train",
+        checks={"returned": ["control"], "final": ["control"]},
+        namespace="engineering_control",
+        task_id="control",
+        family="fixture_only",
+        provenance=launch["source"],
+        fast_condition=launch["fast_condition"],
+        raw_row_sha256="2" * 64,
+        parent_sha256="3" * 64,
+        prompt_sha256=launch["target"]["prompt_sha256"],
+        launch_plan_sha256=launch["plan_sha256"],
+        policy_sha256=behavior["sha256"],
+    )
+
+    def review(**change):
+        result = export(
+            root,
+            dict(assignments=[item], behavior_policy=behavior),
+            dict(attempts={"control": dict(decision, **change)}),
+        )
+        assert not result["trajectories"]
+        (row,) = result["ledger"]
+        assert (
+            not row["sft_eligible"]
+            and not row["policy_training_allowed"]
+            and not row["inventory_complete"]
+        )
+        return row
+
+    row = review()
+    import os
+
+    evidence = os.getenv("SCENERSI_Q4_TEST_EVIDENCE")
+    if evidence:
+        record(Path(evidence) / f"ledger_{mode}.json", row)
+    assert row["verified_responses"] == (3 if mode == "sequential" else 2)
+    assert row["coordinate_moves"] == (1 if mode in ("single", "failed") else 2)
+    assert row["tool_returns"]["rejected"] == int(mode == "failed")
+    if mode in ("unspecified", "missing_stage", "unregistered"):
+        assert row["integrity_errors"] and row["retrieved_splits"] is None
+        return
+    assert not row["integrity_errors"], row
+    assert row["retrieved_splits"] == [] and row["stage_retrieval_counts"] == [
+        dict(stage=k, selected=0) for k in q.STAGES
+    ]
+    if mode == "multi":
+        assert row["tool_returns"]["accepted"] == 2
+        assert review(terminal=dict(decision["terminal"], sha256="0" * 64))[
+            "integrity_errors"
+        ]
+        record(
+            root / "other.json",
+            dict(visit._json(root / "worker_inventory.json"), training_eligible=True),
+        )
+        assert review(worker_inventory=ref("other.json"))["coordinate_moves"] is None
+        for name in (
+            "q4_order.json",
+            "policy_exit.json",
+            "q4_bank_after.json",
+            launch["native_trace"],
+        ):
+            path = root / name
+            data = path.read_bytes()
+            try:
+                path.write_bytes(data + b" ")
+                bad = review()
+                assert bad["integrity_errors"] and bad["coordinate_moves"] in (None, 2)
+            finally:
+                path.write_bytes(data)
 
 
 def _tamper(root, pin, did, event):

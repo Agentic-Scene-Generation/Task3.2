@@ -65,7 +65,13 @@ def reviewed_calls(
     server = original(root, decision["worker_inventory"])
     if "q4_visit" in launch or launch.get("schema_version") == "scenersi.qwen4.inference.v1":
         from ..qwen4.visit import reviewed_q4
-        return reviewed_q4((root / decision["launch"]["path"]).parent, launch, server, allocation, policy)
+        run = (root / decision["launch"]["path"]).resolve().parent
+        for key, name in (("launch", "policy_run_receipt.json"), ("worker_inventory", "worker_inventory.json")):
+            if (root / decision[key]["path"]).absolute() != run / name:
+                raise ValueError("foreign Q4 evidence path")
+        if server != json.loads(verified_bytes(run / "worker_inventory.json", decision["worker_inventory"]["sha256"])):
+            raise ValueError("foreign Q4 inventory")
+        return reviewed_q4(run, launch, server, allocation, policy)
     case = allocation["case_id"]
     cases = launch["dispatch_capture"]["cases_by_scene"]
     if (
@@ -217,6 +223,157 @@ def movement_counts(calls: list[dict], run: Path, launch: dict, case: str, *, re
     return counts
 
 
+def visit_evidence(root, run, launch, item, decision, inventory, calls, closed):
+    """Join validated transport with sealed retrieval and execution evidence in memory."""
+    if "q4_visit" not in launch:
+        if inventory.get("fast_condition") != item.get("fast_condition"):
+            raise ValueError("Worker fast condition differs from allocation")
+        return dict(
+            complete=inventory.get("complete") is True,
+            stage_counts=inventory.get("stage_retrieval_counts"),
+            splits=inventory.get("retrieved_splits"),
+            trainable=inventory.get("training_eligible", True) is True,
+        )
+
+    from ..bank_admission import ADMISSION_SCHEMA, BANK_FILES, retrieval_counts
+    from ..qwen4.contract import STAGES, require, file_sha
+    from ..group_census import row_sha256 as _policy_hash
+    from .paired import digest
+    from .repair_event import read_event
+    from .visit_receipts import identity
+
+    case = item["case_id"]
+    ref = decision["terminal"]
+    require(
+        (root / ref["path"]).absolute() == run / "policy_exit.json",
+        "foreign Q4 terminal",
+    )
+    terminal = original(root, ref)
+    require(ref["sha256"] == file_sha(run / "policy_exit.json"), "terminal mismatch")
+    seals = terminal["application_artifact_sha256"][case]
+    require(
+        seals["worker_inventory.json"] == decision["worker_inventory"]["sha256"]
+        and seals["policy_run_receipt.json"] == decision["launch"]["sha256"]
+        and inventory["launch_sha256"] == seals["policy_run_receipt.json"]
+        and inventory["case_id"] == case
+        and inventory["training_eligible"] is False
+        and inventory["pairing"] == "isolated_inference_only"
+        and closed,
+        "unsealed Q4 execution",
+    )
+    plan = json.loads(verified_bytes(run / "visit_plan.json", launch["plan_sha256"]))
+    policy = launch["repair_policy"]
+    require(
+        plan["fast_condition"]
+        == launch["fast_condition"]
+        == item["fast_condition"]
+        == "cold_empty"
+        and plan["policy_content_sha256"] == _policy_hash(policy)
+        and item["provenance"] == launch["source"]
+        and item["prompt_sha256"] == launch["target"]["prompt_sha256"],
+        "Q4 allocation or cold policy mismatch",
+    )
+    admission = json.loads(
+        verified_bytes(run / "bank_admission.json", seals["bank_admission.json"])
+    )
+    records = admission["records"]
+    require(
+        admission["schema_version"] == ADMISSION_SCHEMA
+        and admission["memory_sha256"] == plan["memory_sha256"]
+        and set(plan["memory_sha256"]) == set(BANK_FILES)
+        and digest(plan["memory_sha256"]) == policy["fast_sha256"]
+        and admission["pair_id"] == plan["pair_id"]
+        and len(admission["targets"]) == 1
+        and all(
+            admission["targets"][0][k] == item[k]
+            for k in ("case_id", "prompt_sha256", "raw_row_sha256")
+        )
+        and isinstance(records, dict)
+        and all(v == {} for v in records.values()),
+        "invalid cold bank admission",
+    )
+    for phase in ("before", "after"):
+        name = f"q4_bank_{phase}.json"
+        bank = json.loads(verified_bytes(run / name, seals[name]))
+        require(
+            identity(bank) == identity(launch)
+            and bank["phase"] == phase
+            and bank["admission_sha256"] == seals["bank_admission.json"]
+            and bank["fast_sha256"] == policy["fast_sha256"],
+            "changed bank evidence",
+        )
+    trace_path = run / launch["native_trace"]
+    require(
+        trace_path.resolve() == trace_path and trace_path.is_relative_to(run),
+        "foreign trace",
+    )
+    trace = json.loads(
+        verified_bytes(trace_path, terminal["case_artifact_sha256"][case]["trace"])
+    )
+    require(
+        trace["scene_id"] == Path(launch["native_scene"]).name
+        and hashlib.sha256(trace["prompt"].encode()).hexdigest()
+        == item["prompt_sha256"]
+        and (inventory["offline"] or trace["status"] == "completed"),
+        "foreign or incomplete native trace",
+    )
+    counts, splits = retrieval_counts(trace["stages"], records)
+    for stage in trace["stages"]:
+        pack = stage["memory_pack"]
+        require(
+            not any(
+                pack.get(k)
+                for k in (
+                    "success_hints",
+                    "failure_hints",
+                    "skill_texts",
+                    "placement_reference",
+                    "placement_memory_ids",
+                    "success_case_ids",
+                    "failure_case_ids",
+                    "skill_names",
+                    "retrieved_source_task_ids",
+                    "retrieved_source_run_ids",
+                )
+            )
+            and not any(
+                r["decision"] == "selected" for r in pack.get("selection_decisions", [])
+            ),
+            "unexpected selection in cold trace",
+        )
+    require(
+        [row["stage"] for row in counts] == list(STAGES)
+        and not splits
+        and all(row["selected"] == 0 for row in counts),
+        "incomplete or nonempty cold trace",
+    )
+    for did in dict.fromkeys(call["decision_id"] for call in calls):
+        event = read_event(run, ref["sha256"], did)
+        require(
+            event["calls"] == [c for c in calls if c["decision_id"] == did],
+            "execution evidence differs from reviewed calls",
+        )
+    require(file_sha(run / "policy_exit.json") == ref["sha256"], "changed terminal")
+    return dict(
+        complete=inventory["offline"] is False and launch["source"] == "natural",
+        stage_counts=counts,
+        splits=splits,
+        trainable=False,
+    )
+
+
+def _training_permitted(*records: dict) -> bool:
+    """A known restriction on any side takes precedence over a successful delivery."""
+    return all(
+        r.get("purpose") not in {"fast_only", "teacher_disabled", "inference_only"}
+        and r.get("training_authorized", True) is True
+        and r.get("training_eligible", True) is True
+        and not r.get("fast_only")
+        and r.get("teacher_authorized", True) is True
+        for r in records
+    )
+
+
 def export(root: Path, plan: dict, review: dict) -> dict:
     """Count assigned first visits before deriving success-conditioned training examples."""
     from scenesmith.scene_expert.slow_memory.repair_census import (
@@ -245,7 +402,8 @@ def export(root: Path, plan: dict, review: dict) -> dict:
         decision = review["attempts"].get(aid) or {}
         state = reach = "unknown"
         reason, calls, errors = "missing visit evidence", [], []
-        moves = dict(accepted=0, rejected=0, unknown=0)
+        moves = None
+        evidence = None
         edit_outcome = "unknown"
         eligible = False
         stage_counts = None
@@ -281,20 +439,20 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                         calls = reviewed_calls(
                             root, item, decision, behavior, allow_partial=True
                         )
-                        if inventory.get("fast_condition") != item.get("fast_condition"):
-                            raise ValueError("Worker fast condition differs from allocation")
-                        stage_counts = inventory.get("stage_retrieval_counts")
-                        inventory_complete = inventory.get("complete") is True
                         case = item["case_id"]
                         # Keep observed coordinate attempts unknown if their receipts are ambiguous.
                         moves = movement_counts(calls, run, launch, case, results={})
                         results = native_tool_results(calls, run, case)
                         moves = movement_counts(calls, run, launch, case, results=results)
-                        if inventory_complete and closed:
+                        evidence = visit_evidence(root, run, launch, item, decision, inventory, calls, closed)
+                        evidence["trainable"] = evidence["trainable"] and _training_permitted(plan, review, item, behavior, decision, launch, inventory)
+                        stage_counts = evidence["stage_counts"]
+                        inventory_complete = evidence["complete"]
+                        if closed and (inventory_complete or "q4_visit" in launch):
                             from scenesmith.scene_expert.slow_memory.repair_edits import trajectory_edits
                             seals = json.loads((run / "policy_exit.json").read_bytes())["application_artifact_sha256"][case]
                             edit_outcome = trajectory_edits(calls, results, run, case, seals)
-                    except (ValueError, OSError, KeyError, TypeError) as exc:
+                    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
                         errors.append(str(exc))
                 if reach == "no" and (errors or not inventory_complete):
                     reach = "unknown"
@@ -317,15 +475,9 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                             raise ValueError("generated geometry disagrees with native seal")
                         generated[aid] = fingerprint
                         geometry_owners.setdefault(fingerprint, set()).add(aid)
-                memory_verified = bool(
-                    decision.get("worker_inventory")
-                    and original(root, decision["worker_inventory"]).get(
-                        "retrieved_splits"
-                    )
-                    in ([], ["train"])
-                )
                 eligible = bool(
-                    memory_verified
+                    evidence and evidence["splits"] in ([], ["train"])
+                    and evidence["trainable"]
                     and item.get("geometry_source") != "unknown"
                     and (item.get("geometry_source") != "fresh_text" or aid in generated)
                     and inventory_complete
@@ -337,7 +489,7 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                     and item["provenance"] == "natural"
                     and item["policy_sha256"] == plan["behavior_policy"]["sha256"]
                 )
-        except (ValueError, OSError, KeyError, TypeError) as exc:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
             errors.append(str(exc))
         if eligible:
             examples.append(
@@ -362,8 +514,11 @@ def export(root: Path, plan: dict, review: dict) -> dict:
                 stage_retrieval_counts=stage_counts,
                 integrity_errors=errors,
                 complete_responses=len(calls) if inventory_complete else None,
-                verified_responses=len(calls),
-                coordinate_moves=sum(moves.values()),
+                verified_responses=len(calls) if moves is not None else None,
+                coordinate_moves=sum(moves.values()) if moves is not None else None,
+                inventory_complete=inventory_complete,
+                retrieved_splits=evidence["splits"] if evidence else None,
+                policy_training_allowed=bool(evidence and evidence["trainable"]),
                 tool_returns=moves,
                 edit_outcome=edit_outcome,
                 sft_eligible=eligible,

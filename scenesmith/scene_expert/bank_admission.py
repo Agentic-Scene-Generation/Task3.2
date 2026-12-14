@@ -120,6 +120,28 @@ def _held_out_targets(
     return targets
 
 
+def retrieval_counts(stages: list, admitted: dict) -> tuple[list, list]:
+    """Verify selections against the TRAIN-only admission map, without doing I/O."""
+    counts = []
+    selected = False
+    if not isinstance(stages, list) or not stages or not isinstance(admitted, dict):
+        raise ValueError("missing retrieval evidence")
+    for stage in stages:
+        choices = stage["memory_pack"]["selections"]
+        if not isinstance(choices, list):
+            raise ValueError("missing stage selection list")
+        counts.append(dict(stage=stage["stage"], selected=len(choices)))
+        for choice in choices:
+            kind, key = choice["memory_type"], choice["memory_id"]
+            info = admitted.get(kind, {}).get(key)
+            if (not info or not key or not kind or not choice["content_hash"]
+                    or info["content_hash"] != choice["content_hash"]
+                    or any(r.get("split", "train") != "train" for r in (choice, info))):
+                raise ValueError("Worker retrieved an unadmitted memory")
+            selected = True
+    return counts, ["train"] if selected else []
+
+
 def verify_bank_bytes(bank: Path, expected: dict) -> None:
     """Validate the same five immutable inputs at launch and at worker handoff."""
     if not isinstance(expected, dict) or set(expected) != set(BANK_FILES):

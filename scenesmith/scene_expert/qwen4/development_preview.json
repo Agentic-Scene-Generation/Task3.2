@@ -1,0 +1,48 @@
+{
+  "schema": "scenersi.development.preview.v1",
+  "approved": false,
+  "namespace": "sceneeval500",
+  "csv_sha256": "1cee1fb5ee2e62b60a56de46fa2366f45d101d54668862c0a114f5200b838303",
+  "history": {
+    "path": "tmp/sceneexpert_loop/unsigned_hard_observation_v3/remaining.json",
+    "sha256": "8a6f6da4e7525d60e2ef834bdd34ca8e05f3c8090ac8b592c71d4a0cefa18b70"
+  },
+  "proposal_sha256": "9c5fa78318434f3a5707076357b864225ea575ee422c17321055a3cc94028e12",
+  "entries": [
+    {
+      "case_id": "461",
+      "purpose": "paired_engineering_only",
+      "family": "设备维修工作空间",
+      "parent_sha256": null,
+      "geometry_source": "fresh_text",
+      "users": [
+        "A",
+        "B"
+      ],
+      "source_priority": "B",
+      "inclusion_probability": [
+        1,
+        1
+      ],
+      "attempt_id": "a_preview_461_v1",
+      "split": null,
+      "training": false,
+      "official_test": false,
+      "prompt_sha256": "b1c952261b7c993b0b92023624d5188b12f25eeb8f7e314a94d3c30a5b23c7de",
+      "raw_row_sha256": "386f12dafc0425f2c5ea5af02b4157c41a028879aa6bdf58825f2155aa53ded4",
+      "excluded": {
+        "sceneeval500": [
+          473,
+          478,
+          179,
+          325,
+          334
+        ],
+        "extended": [
+          132,
+          133
+        ]
+      }
+    }
+  ]
+}

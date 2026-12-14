@@ -156,13 +156,25 @@ def candidates(spec: dict, state: dict) -> dict:
     """Observe unique native names conservatively. The critic must confirm the pair."""
 
     def objects(category: str) -> list:
-        return sorted(
-            oid
-            for oid, obj in state["objects"].items()
-            if obj.get("object_type") == "furniture"
-            and category.casefold()
-            in re.split(r"[^\w]+|_", obj.get("name", "").casefold())
-        )
+        def tokens(value):
+            return re.findall(r"[^\W_]+", value.casefold()) if isinstance(value, str) else []
+
+        words = tokens(category)
+        found = []
+        if not words:
+            return found
+        for oid, obj in state["objects"].items():
+            if obj.get("object_type") != "furniture":
+                continue
+            known = obj.get("verified_category")
+            name = tokens(obj.get("name"))
+            if known is not None:
+                match = tokens(known) == words
+            else:
+                match = any(name[i : i + len(words)] == words for i in range(len(name)))
+            if match:
+                found.append(oid)
+        return sorted(found)
 
     def anchors(category: str, kind: str) -> list:
         if kind == "opening":

@@ -153,6 +153,8 @@ def seal_paths(output: Path) -> dict:
         for key in (
             "q4_order.json",
             "q4_application.jsonl",
+            "q4_bank_before.json",
+            "q4_bank_after.json",
             "q4_delivery.json",
             "policy_run_receipt.json",
             "worker_states/final.json",
@@ -355,6 +357,30 @@ def reviewed_q4(
     return rows
 
 
+def seal_bank(
+    output: Path, launch: dict, bank: Path, expected: dict, phase: str
+) -> None:
+    """Record two independent reads of the five frozen files around execution."""
+    from ..bank_admission import verify_bank_bytes
+    from ..slow_memory.paired import digest as bank_digest
+
+    require(phase in ("before", "after"), "invalid memory boundary")
+    verify_bank_bytes(bank, expected)
+    fingerprint = bank_digest(expected)
+    require(
+        fingerprint == launch["repair_policy"]["fast_sha256"], "bank policy mismatch"
+    )
+    record(
+        output / f"q4_bank_{phase}.json",
+        dict(
+            **visit_identity(launch),
+            phase=phase,
+            fast_sha256=fingerprint,
+            admission_sha256=file_sha(output / "bank_admission.json"),
+        ),
+    )
+
+
 def finish(output: Path, launch: dict) -> None:
     """Close the Worker index and pin the actual furniture and final room assets."""
     from .audit import reconcile
@@ -379,6 +405,9 @@ def finish(output: Path, launch: dict) -> None:
     )
 
 
+RESERVED = frozenset({"370", "434", "447", "464"})
+
+
 def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> None:
     """Validate a new PI-bound TRAIN plan without starting a service."""
     from .launch import TREE, HSSD, BASE, source
@@ -391,7 +420,7 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
         root.resolve() == TREE
         and plan["purpose"] == "natural_first_visit"
         and not plan.get("prior_assignment")
-        and plan["target"]["case_id"] not in {"370", "434", "447", "464"}
+        and plan["target"]["case_id"] not in RESERVED
         and plan["target"]["geometry_source"] == "fresh_text"
         and plan["fast_condition"] == "cold_empty"
         and plan["hard_limit_sec"] > 60
@@ -419,15 +448,12 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
         and mapping["scope"] == "q4_inference_mapping",
         "unreviewed processor mapping",
     )
-    from ..base_worker_observer import model_path
-    from scripts.train_sceneexpert_repair_sft import processor_digest
+    from .processor import verify
 
-    processor = model_path(root, plan["processor_path"])
+    actual = verify(root, plan["processor_path"])
     require(
-        processor_digest(processor) == policy["processor_sha256"]
-        and file_sha(processor / "chat_template.jinja")
-        == mapping["mapping"]["processor_template_sha256"],
-        "incorrect processor fingerprint",
+        all(mapping["mapping"].get(k) == v for k, v in actual.items()),
+        "unbound processor source, compatibility or GGUF",
     )
     require(
         not any(
@@ -500,7 +526,6 @@ def execute(
 ):
     """Start only after natural assignment checks and a separate scoped Q4 approval."""
     from .launch import check_deployment, owned_service, _scene, _space, source
-    from ..bank_admission import verify_bank_bytes
     from ..policy_pair import _write_terminal
 
     validate_roots(output, env)
@@ -542,6 +567,7 @@ def execute(
             (output / name).write_bytes(data)
         record(output / "assigned_first_visit.json", assignment)
         (output / "bank_admission.json").write_bytes(admission)
+        seal_bank(output, launch, bank, plan["memory_sha256"], "before")
         deadline = time.monotonic() + plan["hard_limit_sec"] - 60
         with owned_service(log, plan["service"]["port"], launch["identity"]) as (
             client,
@@ -550,7 +576,14 @@ def execute(
             with observe(output, launch, env, client, verify):
                 _scene(cmd, env, log, deadline)
                 code = 0
-        verify_bank_bytes(bank, plan["memory_sha256"])
+        seal_bank(output, launch, bank, plan["memory_sha256"], "after")
+        from .processor import verify as verify_processor
+
+        require(
+            all(plan["q4_visit"]["mapping"].get(k) == v
+                for k, v in verify_processor(root, plan["processor_path"]).items()),
+            "processor changed during visit",
+        )
         require(
             digest(source()) == plan["q4_visit"]["source_sha256"],
             "runtime source changed",
