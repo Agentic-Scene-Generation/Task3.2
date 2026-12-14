@@ -665,10 +665,22 @@ are clean, and the tracked file bytes match the commit.
 
 ## Experiment Delivery Convention
 
-Autonomous CCI work is limited to at most one GPU and an estimated elapsed time
-of at most one hour. Work requiring more GPUs or more time must be delivered as
-an ACP command for the user to submit. Do not start a long job on CCI merely
-because it can run unattended.
+The user authorizes direct scheduling, submission, and monitoring of all
+in-scope Task3.2 ACP and CCI jobs. No manual submission or further scheduling
+confirmation is required, regardless of GPU count or expected duration.
+Use the authenticated SenseCore API or CLI with managed credentials when
+available. Keep credentials out of source, commands, logs, and handoffs.
+Choose ACP or CCI according to the approved workload, resource availability,
+runtime, and interruption risk. Keep scientific approvals, quotas, data-use
+restrictions, and frozen experiment parameters in effect.
+
+Engineer A owns the open-model workflow and Engineer B owns the closed-model
+workflow. Coordinate shared capacity, assignments, and handoffs in `tmp/scheme/`.
+Check existing reservations and platform jobs before submitting. Record the
+owner, run ID, resource request, output path, and actual job and worker IDs as
+they become available. Reconcile an uncertain creation request before retrying.
+Use separate run directories and preserve the other engineer's working changes,
+allocated jobs, and frozen evidence.
 
 Every next-step experiment plan must include its runnable ACP command and a
 matching lightweight results-packaging command/script. ACP commands must contain
