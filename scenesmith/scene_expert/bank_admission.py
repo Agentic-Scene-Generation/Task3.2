@@ -165,6 +165,23 @@ def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
         for t in targets[1:]
     ):
         raise ValueError("frozen source bank overlaps another assigned target")
+    records = certify_records(bank, sources)
+    return {
+        "schema_version": ADMISSION_SCHEMA,
+        "cohort_sha256": plan["cohort_manifest"]["sha256"],
+        "selection_contract": contract,
+        "held_out_targets": targets,
+        "pair_id": plan["pair_id"],
+        "targets": [target for target in targets if target["case_id"] in assigned],
+        "source_roster": plan["source_roster"],
+        "source_authorization": plan["source_authorization"],
+        "memory_sha256": plan["memory_sha256"],
+        "records": records,
+    }
+
+
+def certify_records(bank: Path, sources: TrainSources) -> dict:
+    """Read back every selectable record for a previously checked target scope."""
     store = FastMemoryStore(str(bank), read_only=True)
     records = {}
     for (kind, identifier), record in active_record_index(store).items():
@@ -179,18 +196,7 @@ def certify_bank(root: Path, plan: dict, bank: Path, assigned: dict) -> dict:
         )
         approved = sources.check_record((kind, identifier), record, selected)
         records.setdefault(kind, {})[identifier] = record_admission(selected.content_hash, approved)
-    return {
-        "schema_version": ADMISSION_SCHEMA,
-        "cohort_sha256": plan["cohort_manifest"]["sha256"],
-        "selection_contract": contract,
-        "held_out_targets": targets,
-        "pair_id": plan["pair_id"],
-        "targets": [target for target in targets if target["case_id"] in assigned],
-        "source_roster": plan["source_roster"],
-        "source_authorization": plan["source_authorization"],
-        "memory_sha256": plan["memory_sha256"],
-        "records": records,
-    }
+    return records
 
 
 def certified_plan_bytes(root: Path, plan: dict, assigned: dict) -> bytes:

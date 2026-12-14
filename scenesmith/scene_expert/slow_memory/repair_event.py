@@ -215,6 +215,52 @@ def recover_turns(
     return turns
 
 
+def first_exposures(rows: list[dict], accepted: list, admitted: list) -> list[dict]:
+    """Count a first delivery once, keeping historical copies and gaps explicit."""
+    result = []
+    for item in accepted:
+        key = tuple(item[k] for k in ("memory_type", "memory_id", "content_hash"))
+        first = None
+        history = []
+        complete = bool(
+            rows
+            and rows[0]["event"] == "request_initial_design"
+            and key in admitted
+            and item["text"]
+        )
+        for row in rows:
+            hits = [
+                r
+                for r in row["items"]
+                if (r["memory_type"], r["memory_id"], r["content_hash"]) == key
+                and r["text_sha256"] == _digest(item["text"])
+            ]
+            if len(hits) != 1 or not row["served"]:
+                complete = False
+                continue
+            copies = hits[0]["copies"]
+            new = hits[0].get("current_copies")
+            if type(copies) is not int or copies < 0:
+                complete = False
+            elif copies:
+                if first:
+                    history.append(row["request_id"])
+                elif complete and copies == 1 and type(new) is int and new == 1:
+                    first = dict(event=row["event"], request_id=row["request_id"])
+                else:
+                    complete = False
+        result.append(
+            dict(
+                key=key,
+                first=first,
+                later=history,
+                complete=complete,
+                status="seen" if first else "absent" if complete else "unknown",
+            )
+        )
+    return result
+
+
 def decision_order(calls: list[dict], starts: set[str], ends: set[str]) -> list[str]:
     """Require contiguous Worker request groups and a closed decision census."""
     from itertools import groupby
@@ -411,6 +457,7 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         if len(stages) == 1:
             selections = (stages[0].get("memory_pack") or {}).get("selections")
     prior = []
+    stage_rows = []
     complete = False
     turns = []
     pairs = {}
@@ -469,12 +516,22 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         history = []
         seen_initial = False
         complete = True
+        reached = False
         for r in sealed(inventory)["requests"]:
             rid = r["request_id"]
             row = sealed(f"application_dispatch/{case}/{rid}.dispatch.json")
             if (row["stage"], row["role"]) != ("furniture", "designer"):
                 continue
             name = prefix + rid + ".exposure.json"
+            reached |= rid == ids[0]
+            stage_rows.append(
+                dict(
+                    request_id=rid,
+                    event=row["event"],
+                    items=[],
+                    served=r["http_status"] == 200,
+                )
+            )
             if name not in seals:
                 complete = False
                 continue
@@ -487,8 +544,9 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
                 ),
                 "foreign exposure",
             )
-            if rid == ids[0]:
-                break
+            stage_rows[-1]["items"] = receipt["items"]
+            if reached:
+                continue
             if row["event"] == "request_initial_design":
                 seen_initial = True
             prior.append(receipt["items"])
@@ -524,6 +582,9 @@ def read_event(run: Path, terminal_sha256: str, decision_id: str) -> dict:
         first.get("accepted"),
         prior=prior,
         history_complete=complete,
+    )
+    fast["stage_first_exposures"] = first_exposures(
+        stage_rows, first.get("accepted") or [], fast["admitted"]
     )
     return dict(
         event_id=_digest([terminal_sha256, decision_id]),

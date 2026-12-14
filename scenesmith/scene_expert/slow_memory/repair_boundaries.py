@@ -162,7 +162,13 @@ class _Observation:
                 raw = getattr(scene, "scene_expert_accepted_memory_bundle", None)
                 from .repair_event import text_parts
 
-                parts = text_parts(json.loads(body)["messages"])
+                messages = json.loads(body)["messages"]
+                parts = text_parts(messages)
+                new = (
+                    text_parts(messages[-1:])
+                    if messages and messages[-1]["role"] == "user"
+                    else []
+                )
                 seen = []
                 if raw:
                     from scenesmith.scene_expert.schemas import MemoryInjectionBundle
@@ -177,6 +183,7 @@ class _Observation:
                                 content_hash=item.source.content_hash,
                                 text_sha256=idx._digest(item.text),
                                 copies=sum(t.count(item.text) for t in parts),
+                                current_copies=sum(t.count(item.text) for t in new),
                             )
                         )
                 self.observe(

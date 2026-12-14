@@ -126,6 +126,50 @@ def _clear(scene: Any, original: dict) -> bool:
     return True
 
 
+async def replay_move(event: dict, furniture_cfg: Any) -> str:
+    """Replay the actual single native move, independently of any teacher proposal."""
+    import numpy as np
+    from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
+
+    (edit,) = event["edits"]
+    action = edit["action"]
+    _require(
+        edit["status"] == "verified_edit" and action["name"] == "move_furniture_tool",
+        "expected a single verified move",
+    )
+    trial, expected = restore(event), restore(event, "runner")
+    goals = _objects(expected)
+    before = _objects(trial)
+    with TemporaryDirectory(prefix="reply_replay_") as scratch:
+        trial.scene_dir = Path(scratch)
+        tool = FurnitureTools(scene=trial, asset_manager=None, cfg=furniture_cfg).tools[
+            action["name"]
+        ]
+        receipt = json.loads(
+            await tool.on_invoke_tool(
+                SimpleNamespace(context=None, tool_call_id="reply_review"),
+                json.dumps(action["arguments"], allow_nan=False),
+            )
+        )
+    actual = _objects(trial)
+    _require(
+        receipt.get("success") is True
+        and not receipt.get("error")
+        and receipt["object_id"] == action["arguments"]["object_id"]
+        and actual.keys() == goals.keys()
+        and before != actual
+        and all(
+            actual[k]["scale"] == goals[k]["scale"]
+            and np.allclose(actual[k]["pose"], goals[k]["pose"], rtol=0, atol=1e-10)
+            for k in goals
+        ),
+        "reply tool replay diverged",
+    )
+    return _digest(
+        [event["hashes"]["before"], action, event["hashes"]["runner"], goals]
+    )
+
+
 async def propose(event: dict, furniture_cfg: Any, critic_cfg: Any = None) -> dict:
     """An adjacency proposal must survive an actual native tool call from the same s0."""
     import numpy as np

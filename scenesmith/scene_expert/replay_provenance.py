@@ -342,6 +342,7 @@ class TrainSources:
         self.layouts = {}
         self.executions = {}
         self.records = {}
+        self.reviewed = {}
         strict = target is not None or any(
             "source_execution_sha256" in witness
             for record in authorization.get("records", [])
@@ -406,9 +407,17 @@ class TrainSources:
                     raise ValueError(
                         "TRAIN case has conflicting raw rows or families within its namespace"
                     )
-                self.witnesses[pair], self.layouts[pair], self.executions[pair] = (
-                    _source_witnesses(root, row)
-                )
+                if row.get("source_type") == "reviewed_reply":
+                    from .slow_memory.receiver_replay import resolve_source
+
+                    if not tasks or not target or target.get("purpose") != "receiver_replay":
+                        raise ValueError("reviewed replies require a separate TRAIN receiver")
+                    self.reviewed[pair] = resolve_source(root, row, target)
+                    self.witnesses[pair], self.layouts[pair], self.executions[pair] = set(), set(), set()
+                else:
+                    self.witnesses[pair], self.layouts[pair], self.executions[pair] = (
+                        _source_witnesses(root, row)
+                    )
         if self.modern:
             for row in authorization["records"]:
                 key = tuple(row["key"])
@@ -451,6 +460,13 @@ class TrainSources:
         witnesses = {}
         layouts = {}
         executions = {}
+        reviewed = pairs & self.reviewed.keys()
+        if reviewed:
+            if len(pairs) != 1 or binding.get("witnesses"):
+                raise ValueError("mixed reviewed and writer evidence")
+            expected = self.reviewed[next(iter(reviewed))]
+            if record != expected.model_copy(update={"bank_version": record.bank_version}):
+                raise ValueError("reviewed reply record content differs from its original")
         linked = set(declared)
         for row in binding.get("witnesses", []):
             identity = row["episode_id"], row["native_check_sha256"]
