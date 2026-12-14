@@ -339,6 +339,22 @@ def test_decision_census():
             check(order)
 
 
+def test_restoring_a_previous_pass_is_not_net_gain(tmp_path, monkeypatch):
+    event = revent.read_event(*controls.fixture(tmp_path, monkeypatch, "model"))
+    event["prior"] = ["prior_frame"]
+    event["pairs"] = {"c": ("cart", "desk")}
+    event["frames"]["prior_frame"] = event["frames"]["runner"]
+    passed = controls.review_for(event, "model")["c"]["measurements"]["runner"][
+        "report"
+    ]
+    stamp = cr._stamp(event, event["frames"]["prior_frame"], "c", event["pairs"]["c"])
+    assert cr._prior_veto(event, "c", {stamp: passed}) == "restored_prior_success"
+    failed = controls.review_for(event, "model")["c"]["measurements"]["before"][
+        "report"
+    ]
+    assert cr._prior_veto(event, "c", {stamp: failed}) is None
+
+
 def test_cross_decision_retention(tmp_path, monkeypatch):
     root, pin, did = controls.fixture(tmp_path, monkeypatch, "model")
     ev = revent.read_event(root, pin, did)

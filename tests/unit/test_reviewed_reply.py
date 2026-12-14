@@ -212,6 +212,108 @@ def test_offline_records_roundtrip_without_source_pose(tmp_path):
         rx._record(row.model_copy(update=dict(fast="diagnostic")))
 
 
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_receiver_source_dispatch_and_certification(tmp_path, monkeypatch, outcome):
+    """Replace only the approved source at an offline temporary-store boundary."""
+    import hashlib
+    import json
+    from scenesmith.scene_expert.replay_provenance import SOURCE_SCHEMA
+    from scenesmith.scene_expert.memory.contracts import record_content_hash
+
+    def pin(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return dict(path=name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def prompt_hash(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    target = dict(_receiver(), prompt_sha256=prompt_hash("target"))
+    candidate = _row()
+    origin = candidate.origin.model_copy(
+        update=dict(prompt_sha256=prompt_hash("source"))
+    )
+    candidate = candidate.model_copy(
+        update=dict(origin=origin, fast=outcome, slow_candidate=outcome == "success")
+    )
+    monkeypatch.setattr(rx, "approved_reply", lambda *a: candidate)
+    record = rx._record(candidate).model_copy(update=dict(bank_version=1))
+    raw = pin("fixture", {})
+    roster = pin(
+        "roster",
+        dict(
+            task_source=dict(namespace="example", original_csv=raw),
+            tasks=[
+                dict(
+                    dataset_task_id="source",
+                    task_family="family",
+                    split="train",
+                    raw_row_sha256=origin.raw_row_sha256,
+                    prompt="source",
+                ),
+                dict(
+                    dataset_task_id="other",
+                    task_family="another",
+                    split="train",
+                    raw_row_sha256=target["raw_row_sha256"],
+                    prompt="target",
+                ),
+            ],
+        ),
+    )
+    identity = dict(
+        namespace="example",
+        family=origin.family,
+        raw_row_sha256=origin.raw_row_sha256,
+        task_id=record.source_task_id,
+        run_id=origin.attempt_id,
+    )
+    auth = pin(
+        "auth",
+        dict(
+            schema_version=SOURCE_SCHEMA,
+            reviewer="test",
+            sources=[
+                dict(
+                    identity,
+                    source_type="reviewed_reply",
+                    case_id="source",
+                    split="train",
+                    reply_use={},
+                    receiver_sha256=_digest(target),
+                    annotation_csv=raw,
+                )
+            ],
+            records=[
+                dict(
+                    key=[outcome, candidate.idempotency_key],
+                    sources=[identity],
+                    content_hash=record_content_hash(record),
+                )
+            ],
+        ),
+    )
+    plan = pin(
+        "plan",
+        dict(
+            schema="sceneexpert.receiver_replay.v1",
+            publish=True,
+            reviewer="fixture",
+            target=target,
+            roster=roster,
+            authorization=auth,
+        ),
+    )
+    path = rx.publish_reviewed_bank(tmp_path, plan)
+    assert path == rx.publish_reviewed_bank(tmp_path, plan)
+    f = path / (
+        "failure_cases.jsonl" if outcome == "failure" else "success_cases.jsonl"
+    )
+    f.write_bytes(f.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="changed"):
+        rx.publish_reviewed_bank(tmp_path, plan)
+
+
 def test_staging_is_idempotent(tmp_path):
     built = []
 

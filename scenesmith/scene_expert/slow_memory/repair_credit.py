@@ -127,6 +127,43 @@ def _report_hash(report: dict) -> str:
     return _digest([report[k] for k in ("case_pack", "results")])
 
 
+def _stamp(event: dict, frame: dict, cid: str, pair: tuple) -> str:
+    # The cache is created inside one inspect call and never persisted or shared
+    # across evaluator processes. Recheck the asset manifest before entering it.
+    first = event["frames"]["before"]
+    return _digest(
+        [
+            MEASURER,
+            cid,
+            *pair,
+            first.get("room_id"),
+            first.get("room_type"),
+            frame["state"],
+            frame["assets"],
+        ]
+    )
+
+
+def _prior_veto(sample: dict, cid: str, cache: dict) -> str | None:
+    """Earlier verified successes veto net credit. Unknowns cannot prove gain."""
+    pair = sample["pairs"][cid]
+    kind = sample["spec"]["constraints"][cid]
+    for key in sample["prior"]:
+        frame = sample["frames"][key]
+        if pair[0] not in frame["state"]["objects"]:
+            continue  # first_pair has already rejected disappearance/reappearance
+        stamp = _stamp(sample, frame, cid, pair)
+        if stamp not in cache:
+            cache[stamp] = native_report(sample, key)
+        try:
+            value, _, _ = _verdict(cache[stamp], cid, pair, kind)
+        except ValueError:
+            return "prior_unknown"
+        if value:
+            return "restored_prior_success"
+    return None
+
+
 def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> dict:
     spec = event["spec"]
     kind = spec["constraints"][cid]
@@ -201,18 +238,7 @@ def _measure(event: dict, review: dict, cid: str, cache: dict | None = None) -> 
             )
             ids.append((anchor, opening["geometry_sha256"], _digest(bound)))
         identities.add(tuple(ids))
-        stamp = _digest(
-            [
-                MEASURER,
-                cid,
-                subject,
-                anchor,
-                frames["before"].get("room_id"),
-                frames["before"].get("room_type"),
-                state,
-                frame["assets"],
-            ]
-        )
+        stamp = _stamp(event, frame, cid, (subject, anchor))
         if stamp not in cache:
             cache[stamp] = native_report(event, key) if natural else m["report"]
         report = cache[stamp]
@@ -287,6 +313,7 @@ def timeline(run: Path, terminal_sha256: str, event: dict) -> dict:
     selected = order.index(event["decision_id"])
     frames = event["frames"].copy()
     subsequent = []
+    prior = []
     previous = None
     rollback = False
     for i, did in enumerate(order):
@@ -306,21 +333,23 @@ def timeline(run: Path, terminal_sha256: str, event: dict) -> dict:
                 previous["observed_ns"] < start["observed_ns"], "overlapping decisions"
             )
         previous = current["frames"]["adopted"]
-        if i <= selected:
+        if i == selected:
             continue
-        rollback |= previous["rollbacks"] != 0
+        if i > selected:
+            rollback |= previous["rollbacks"] != 0
         cuts = [("before", start)]
         cuts.extend((t["call"]["request_id"], t["runner"]) for t in current["turns"])
         cuts.append(("adopted", previous))
         for suffix, frame in cuts:
-            key = f"next_{did}_{suffix}"
+            key = f"{'next' if i > selected else 'prior'}_{did}_{suffix}"
             _require(key not in frames, "duplicate retention boundary")
             frames[key] = frame
-            subsequent.append(key)
+            (subsequent if i > selected else prior).append(key)
     return dict(
         event,
         frames=frames,
         subsequent=subsequent,
+        prior=prior,
         later_rollback=rollback,
         hashes={k: _digest(f["state"]) for k, f in frames.items()},
     )
@@ -349,6 +378,11 @@ def reply_event(event: dict, ordinal: int) -> dict:
     """Preserve original context, full parallel group and all subsequent endpoints."""
     turn = event["turns"][ordinal]
     frames = event["frames"].copy()
+    prior = list(event.get("prior", []))
+    for t in event["turns"][:ordinal]:
+        key = "prior_" + t["call"]["request_id"]
+        frames[key] = t["before"]
+        prior.append(key)
     for key in ("before", "runner"):
         frames[key] = dict(frames["before"], **turn[key])
     later = []
@@ -361,6 +395,7 @@ def reply_event(event: dict, ordinal: int) -> dict:
         frames=frames,
         hashes={k: _digest(f["state"]) for k, f in frames.items()},
         subsequent=later + event.get("subsequent", []),
+        prior=prior,
         edits=turn["edits"],
         calls=[turn["call"]],
         event_id=_digest([event["event_id"], ordinal, turn["call"]["request_id"]]),
@@ -465,6 +500,10 @@ def inspect(
                 ):
                     for cid, m in measures.items():
                         if m["status"] != "retained_tool_change":
+                            continue
+                        veto = _prior_veto(sample, cid, cache)
+                        if veto:
+                            m["net_credit_veto"] = veto
                             continue
                         summary["review_candidates"].append(
                             dict(
