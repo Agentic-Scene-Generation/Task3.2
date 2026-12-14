@@ -128,7 +128,9 @@ def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
     reject_overlap()
     spec, origin = source(CSV, packet["source"]["case_id"], *packet["roles"])
     require(
-        origin == packet["source"]
+        origin["case_id"] == "461"
+        and tuple(packet["roles"]) == SOURCES["461"]
+        and origin == packet["source"]
         and spec == packet["spec"]
         and packet["revision"] == revision_info,
         "source mismatch",
@@ -383,6 +385,13 @@ def main() -> None:
                 and any(
                     x.endswith("::test_handoff_through_native_group_replay")
                     for x in checks.passed
+                )
+                and all(
+                    any(
+                        x.endswith("::test_serial_cold[" + case + "]")
+                        for x in checks.passed
+                    )
+                    for case in ("single", "parallel", "serial")
                 ),
                 "offline regression incomplete",
             )

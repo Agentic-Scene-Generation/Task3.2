@@ -44,7 +44,7 @@ def checked_steps(sample: dict, calls: list, execution_trace: list) -> list:
         did
         and rid
         and reply["decision_id"] == did
-        and len(ids) == len(set(ids)) == len(execution_trace) > 1
+        and len(ids) == len(set(ids)) == len(execution_trace) >= 1
         and all(isinstance(i, str) and i for i in ids)
         and all(a["name"] == MOVE for a in calls)
         and sample["overlap"] is False
@@ -94,6 +94,8 @@ def supported_group(sample: dict, pair: tuple) -> bool:
     try:
         (reply,) = sample["calls"]
         calls = reply["actions"]
+        if len(calls) < 2:
+            return False  # Keep the existing single-move credit path distinct.
         checked_steps(sample, calls, sample["edits"])
         moved = {a["arguments"]["object_id"] for a in calls}
         frames = sample["frames"]

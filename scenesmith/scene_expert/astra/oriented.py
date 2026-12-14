@@ -382,6 +382,7 @@ def _assess(e: dict) -> dict:
     if (
         e["rollback"] is not False
         or e["controller"] is not False
+        or e["next_writer"] is not None
         or e["actor"] != "designer"
         or previous == offset
     ):

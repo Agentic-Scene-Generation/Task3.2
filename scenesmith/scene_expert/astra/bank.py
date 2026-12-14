@@ -16,6 +16,8 @@ from .responses_wire import digest, parse, require
 
 EMPTY = digest({"schema": VERSION, "records": []})
 PROGRAM = "Observe the anchor front. Plan for clearance and lateral alignment. Recheck nearby objects, support, access and doors. If the front is unclear, observe again or abstain."
+EXTEND = "Correct the lateral offset toward the anchor centerline while increasing front clearance in the same move."
+REDUCE = "Move toward the anchor centerline while reducing forward reach and rechecking front clearance."
 FIELDS = (
     "state",
     "geometry",
@@ -51,9 +53,9 @@ def procedure(event: dict, reading: dict) -> str:
     x, y = reading["previous"]
     u, v = reading["offset"]
     if abs(v) < abs(y) and u > x:
-        return "Correct the lateral offset toward the anchor centerline while increasing front clearance in the same move."
+        return EXTEND
     if abs(v) < abs(y) and u < x:
-        return "Move toward the anchor centerline while reducing forward reach and rechecking front clearance."
+        return REDUCE
     return ""
 
 
@@ -179,6 +181,7 @@ def publish(
     current, rows = load(root)
     if (
         not step
+        or reading["credit"] != "net_repair"
         or not corroborated(event, review)
         or review["novel_over_program"] is not True
         or review["evidence_confirmed"] is not True
@@ -188,21 +191,7 @@ def publish(
         review["step_sha"] == digest(step) and review["credit"] == reading["credit"],
         "unreviewed procedure",
     )
-    condition = {
-        "first_placement": {"support_pending", "peer_visible"},
-        "net_repair": {"misaligned_front"},
-    }[reading["credit"]]
-    require(event["condition"] in condition, "unknown precondition")
-    if reading["credit"] == "first_placement":
-        require(
-            event["condition"]
-            == (
-                "support_pending"
-                if event["observed_order"][-1] == "dependent"
-                else "peer_visible"
-            ),
-            "ordering mismatch",
-        )
+    require(event["condition"] == "misaligned_front", "unknown precondition")
     record = _record(event, reading, step, approved_review_sha)
     row = record.model_dump(mode="json")
     _verify(row)
@@ -292,20 +281,32 @@ def branch_points(points: dict) -> str:
     return views.pop()
 
 
-def design(condition: str, order: str, slot_bytes: int) -> dict:
+def design(
+    condition: str, order: str, slot_bytes: int, control: str = "generic"
+) -> dict:
     """Pin this common intervention policy before allocating independent branches."""
     require(
         condition in ("misaligned_front", "peer_visible", "support_pending")
         and sorted(order) == sorted("HPM")
         and type(slot_bytes) is int
-        and slot_bytes >= len(PROGRAM.encode()),
+        and slot_bytes >= len(PROGRAM.encode())
+        and (
+            control == "generic"
+            or (
+                control == "geometry"
+                and condition == "misaligned_front"
+                and slot_bytes
+                >= max(len((m + " " + GUIDE).encode()) for m in (EXTEND, REDUCE))
+            )
+        ),
         "invalid allocation",
     )
     return dict(
         condition=condition,
         order=order,
         slot_bytes=slot_bytes,
-        program=digest(PROGRAM),
+        control=control,
+        program=digest([PROGRAM, EXTEND, REDUCE, GUIDE]),
         schema=VERSION,
         trigger="first_public_observation",
     )
@@ -315,7 +316,10 @@ def trigger(plan: dict, pin: str, points: dict, observations: list) -> dict:
     """Use the first eligible public observation only, without access to outcomes."""
     require(
         digest(plan) == pin
-        and plan == design(plan["condition"], plan["order"], plan["slot_bytes"]),
+        and plan
+        == design(
+            plan["condition"], plan["order"], plan["slot_bytes"], plan["control"]
+        ),
         "changed allocation",
     )
     prefix = branch_points(points)
@@ -363,7 +367,33 @@ def trigger(plan: dict, pin: str, points: dict, observations: list) -> dict:
     )
 
 
-def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, list]:
+def geometry_program(observation: dict) -> str:
+    """Compare public signed offsets to the receiver's public clearance interval."""
+    from math import isfinite
+
+    gap, lateral, lower, upper = (
+        observation.get(k)
+        for k in ("front_gap", "lateral_offset", "min_gap", "max_gap")
+    )
+    if (
+        not all(
+            type(v) in (int, float) and isfinite(v)
+            for v in (gap, lateral, lower, upper)
+        )
+        or not 0 <= lower <= upper
+        or lateral == 0
+    ):
+        return PROGRAM
+    if gap < lower:
+        return EXTEND + " " + GUIDE
+    if gap > upper:
+        return REDUCE + " " + GUIDE
+    return PROGRAM
+
+
+def select(
+    root: Path, version: str, arm: str, receiver: dict, *, binding: str = ""
+) -> tuple[str, list]:
     """Do not copy source prose, coordinates, observation IDs or diagnostics into prompts."""
     require(arm in ("X", "H", "P", "M"), "unknown arm")
     if arm == "X":
@@ -396,17 +426,113 @@ def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, lis
     observed = trigger(
         plan, receiver["plan_pin"], receiver["points"], receiver["observations"]
     )
+    if not observed["reached"]:
+        return "", [["trigger", "not reached"]]
+    control = (
+        geometry_program(receiver["observations"][-1])
+        if plan["control"] == "geometry"
+        else PROGRAM
+    )
+    if arm != "M":
+        return (control if arm == "P" else ""), []
     for row in reversed(rows):
         case = _verify(row["record"])
         if case.placement_experience.applicability[0] not in observed["conditions"]:
             rejected.append([row["key"], "condition not met"])
             continue
-        if arm == "M":
-            text = case.placement_experience.procedure[0] + " " + GUIDE
-            if len(text.encode()) <= plan["slot_bytes"]:
-                return text, rejected
-            rejected.append([row["key"], "slot budget"])
-    return (PROGRAM if arm in ("P", "M") else ""), rejected
+        text = case.placement_experience.procedure[0] + " " + GUIDE
+        if plan["condition"] == "misaligned_front" and text != geometry_program(
+            receiver["observations"][-1]
+        ):
+            rejected.append([row["key"], "unsupported by visible geometry"])
+            continue
+        if len((binding + text).encode()) <= plan["slot_bytes"]:
+            return text, rejected
+        rejected.append([row["key"], "slot budget"])
+    return control, rejected
+
+
+def repair_fork(root: Path, version: str, receiver: dict) -> dict:
+    """Prepare only the first public repair. No publication, planner slot or network."""
+    from copy import deepcopy
+    import json
+    from .joint import ordered_digest
+
+    plan = receiver["plan"]
+    require(
+        plan["condition"] == "misaligned_front"
+        and receiver["task"] == "467"
+        and receiver["split"] == "TRAIN"
+        and version == receiver["parent"] != EMPTY,
+        "wrong receiver",
+    )
+    from .run import CSV, SOURCES
+    from .oriented import source
+
+    require(
+        receiver["spec"] == source(CSV, "467", *SOURCES["467"])[0], "receiver mismatch"
+    )
+    bind(receiver["spec"], receiver["prompt"], receiver["contract"])
+    _, sources = load(root, version)
+    require(
+        len(sources) == 1
+        and sources[0]["record"]["source_task_id"] == "461"
+        and sources[0]["record"]["prompt_fingerprint"]
+        == source(CSV, "461", *SOURCES["461"])[0]["prompt_sha256"],
+        "source mismatch",
+    )
+    subject, anchor = endpoints(receiver["spec"])
+    binding = f"Subject {subject}, anchor {anchor}. "
+    trigger_info = trigger(
+        plan, receiver["plan_pin"], receiver["points"], receiver["observations"]
+    )
+    point = receiver["points"]["H"]
+    history = deepcopy(point["visible_history"])
+    images = []
+    for item in history:
+        content = item.get("content", [])
+        if not isinstance(content, list):
+            content = [{"type": "input_text", "text": content}]
+        images.extend(ordered_digest(v) for v in content if v["type"] == "input_image")
+        if "public_observation" in item:
+            obs = item.pop("public_observation")
+            require(
+                item.get("role") == "user"
+                and any(
+                    v["type"] == "input_text"
+                    and v["text"] == json.dumps(obs, sort_keys=True, allow_nan=False)
+                    for v in content
+                ),
+                "observation not visible",
+            )
+    require(images == point["images"], "image order mismatch")
+    arms = {}
+    if trigger_info["reached"]:
+        for arm in plan["order"]:
+            slot, rejected = select(root, version, arm, receiver, binding=binding)
+            require(
+                not slot
+                or slot in (PROGRAM, EXTEND + " " + GUIDE, REDUCE + " " + GUIDE),
+                "unknown repair",
+            )
+            if slot:
+                slot = binding + slot
+                require(
+                    len(slot.encode()) <= plan["slot_bytes"], "bound repair too long"
+                )
+            arms[arm] = dict(
+                arm=arm,
+                parent=version,
+                slot=slot,
+                rejections=rejected,
+                consumer=point["consumer"],
+                history=ordered_digest(history),
+                tools=ordered_digest(point["tools"]),
+                budget=digest(point["budget"]),
+                session=receiver["points"][arm]["session"],
+                directory=receiver["points"][arm]["directory"],
+            )
+    return dict(**trigger_info, arms=arms, read_only=True, allocation=3)
 
 
 def planner_pack(
@@ -443,7 +569,11 @@ def planner_pack(
             slot=digest(runtime.slot),
             rejections=scope["rejections"],
         )
-    if runtime.slot:
+    if (
+        runtime.slot
+        and not hasattr(runtime, "repair")
+        and scope.get("consumer") != "before_designer_repair"
+    ):
         subject, target = endpoints(spec)
         text = f"Subject {subject}, anchor {target}. " + runtime.slot
         key = digest(text)
@@ -547,5 +677,12 @@ def comparison(arms: dict) -> dict:
         secondary=y["M"] - y["H"],
         first_difference={k: divergence(k) for k in "PH"},
         infrastructure=[k for k, r in arms.items() if r["complete"] is not True],
-        freeze=arms["M"]["damage"] is True,
+        usage={
+            k: {field: r.get(field) for field in ("calls", "tokens", "cost", "seconds")}
+            for k, r in arms.items()
+        },
+        freeze=any(
+            r["damage"] is True or r.get("scope_violation") is True
+            for r in arms.values()
+        ),
     )

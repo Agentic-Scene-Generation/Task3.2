@@ -122,6 +122,7 @@ def raw_item(oid, name, x, y):
 def sample(
     tmp_path,
     first=False,
+    start_y=-1.0,
     *,
     arm="X",
     restored=False,
@@ -160,7 +161,7 @@ def sample(
         objects["s"] = raw_item("s", "laundry_cart", 0.0, 0.7)
     capture.witness(rt, "prefix", scene, contract=contract)
     if not first:
-        objects["s"] = raw_item("s", "laundry_cart", -1.0, -1.0)
+        objects["s"] = raw_item("s", "laundry_cart", -1.0, start_y)
     log(
         "sent",
         seq=1,
@@ -181,7 +182,7 @@ def sample(
             rt, "before", scene, seq=1, call_id=cid, name=name, proposal=args
         )
         if cid == "x":
-            objects["s"] = raw_item("s", "laundry_cart", 0.0, -1.0)
+            objects["s"] = raw_item("s", "laundry_cart", 0.0, start_y)
         elif not controller:
             objects["s"]["transform"]["translation"][1] = 0.7
         if overlap and cid == "x":
@@ -441,7 +442,19 @@ def put(root, e):
     return bank.publish(root, e["frozen_bank"], e, r, approved_review_sha=digest(r))
 
 
-def test_publish_reload(tmp_path):
+@pytest.fixture
+def simulated_move(monkeypatch):
+    # Storage-only fixture, separate from test_serial_cold's actual native proof.
+    from scenesmith.scene_expert.astra import audit
+
+    monkeypatch.setattr(
+        audit,
+        "_matched_replay",
+        lambda e, r: all(c["name"] == "move" for c in e["calls"]),
+    )
+
+
+def test_publish_reload(tmp_path, simulated_move):
     e = sample(tmp_path)
     assert put(tmp_path, dict(e, rollback=True)) == ("NOOP", bank.EMPTY)
     status, v = put(tmp_path, e)
@@ -450,10 +463,12 @@ def test_publish_reload(tmp_path):
     assert not bank.load(tmp_path)[1][0]["record"]["source_scene_passed"]
     with pytest.raises(ValueError):
         put(tmp_path, dict(e, arm="P"))
-    with pytest.raises(ValueError):
-        put(tmp_path, dict(sample(tmp_path, True), event_id="different"))
+    assert put(tmp_path, dict(sample(tmp_path, True), event_id="different")) == (
+        "NOOP",
+        v,
+    )
     m = dict(
-        sample(tmp_path, True, arm="M"),
+        sample(tmp_path, start_y=1.5, arm="M"),
         event_id="second",
         arm="M",
         frozen_bank=v,
@@ -478,6 +493,10 @@ def test_publish_reload(tmp_path):
                     anchor_front_visible=True,
                     subject_visible=True,
                     misaligned_front=True,
+                    front_gap=-1.0,
+                    min_gap=0.2,
+                    max_gap=0.8,
+                    lateral_offset=1.0,
                     repaired=False,
                 )
             ]
@@ -506,7 +525,7 @@ def test_publish_reload(tmp_path):
         assert (
             bank.select(tmp_path, v, "M", missed)[0]
             == bank.select(tmp_path, v, "P", missed)[0]
-            == bank.PROGRAM
+            == ""
         )
     with pytest.raises(ValueError):
         bank.select(tmp_path, v, "M", dict(receiver, family="first"))
@@ -657,7 +676,7 @@ def test_from_pack_to_real_injection(tmp_path):
     assert "Keep the door accessible." in rt.delivery
 
 
-def test_joint_program_needs_an_independent_pin(tmp_path):
+def test_joint_program_needs_an_independent_pin(tmp_path, simulated_move):
     from scenesmith.scene_expert.astra.fixture import fixture
     from scenesmith.scene_expert.astra.joint import skill_from_version
 

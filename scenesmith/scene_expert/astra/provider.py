@@ -128,6 +128,43 @@ class Runtime:
         self.closed = False
         self.sync = self.aio = None
 
+    def attach_repair(self, branch: dict) -> None:
+        """Bind a read-only arm before the first repair request, never to the planner."""
+        from pathlib import Path
+
+        require(
+            self.arm in ("H", "P", "M")
+            and self.arm == branch["arm"]
+            and self.run == branch["session"]
+            and Path(self.ledger.path).resolve().parent
+            == Path(branch["directory"]).resolve()
+            and branch["consumer"] == "before_designer_repair"
+            and digest(self.ledger.limits) == branch["budget"]
+            and not self.slot
+            and not hasattr(self, "repair")
+            and not self.closed,
+            "invalid repair branch",
+        )
+        with self.ledger.transaction() as db:
+            require(
+                not any(
+                    r["kind"] in ("sent", "retrieval") for r in self.ledger.records(db)
+                ),
+                "branch already active",
+            )
+            self.ledger.log(
+                db,
+                "retrieval",
+                arm=self.arm,
+                run=self.run,
+                parent=branch["parent"],
+                slot=digest(branch["slot"]),
+                rejections=branch["rejections"],
+            )
+        self.repair = dict(branch)
+        self.slot = branch["slot"]
+        self.repair_seen = False
+
     @contextmanager
     def bind(self, key: str, transport: Any = None) -> Iterator[Runtime]:
         import httpx
@@ -144,6 +181,7 @@ class Runtime:
         require(
             transport is not None
             or self.mode == "astra"
+            and self.arm == "X"
             and os.getenv("SCENERSI_B_WORKER") == self.run,
             "unapproved network",
         )
@@ -185,7 +223,9 @@ class Runtime:
             self.results.clear()
 
     @contextmanager
-    def decision(self, stage: str, role: str, event: str) -> Iterator[None]:
+    def decision(
+        self, stage: str, role: str, event: str, decision_id: str | None = None
+    ) -> Iterator[None]:
         require(self is current() and not self.closed, "stale scope")
         require(
             self.mode == "astra" or role in ("memory_extract", "memory_adapt"),
@@ -197,8 +237,14 @@ class Runtime:
             stage=stage,
             role=role,
             event=event,
-            decision=uuid4().hex,
+            decision=decision_id or uuid4().hex,
         )
+        if decision_id is not None:
+            with self.ledger.transaction() as db:
+                if not any(
+                    r.get("decision") == decision_id for r in self.ledger.records(db)
+                ):
+                    self.ledger.log(db, "decision_start", **identity)
         token = _decision.set(identity)
         try:
             yield
@@ -224,6 +270,27 @@ class Runtime:
             "local correlation header",
         )
         body = parse(req.content)
+        if hasattr(self, "repair") and not self.repair_seen:
+            from .joint import ordered_digest
+
+            require(
+                (ident["stage"], ident["role"], ident["event"])
+                == ("furniture", "designer", "request_design_change"),
+                "early exposure",
+            )
+            history = list(body["input"])
+            if self.slot:
+                require(
+                    history
+                    and history.pop() == {"role": "developer", "content": self.slot},
+                    "wrong repair slot",
+                )
+            require(
+                ordered_digest(history) == self.repair["history"]
+                and ordered_digest(body.get("tools", [])) == self.repair["tools"],
+                "changed repair input",
+            )
+            self.repair_seen = True
         if self.mode == "joint":
             require(
                 not body.get("tools")
@@ -257,6 +324,11 @@ class Runtime:
             dict(
                 **ident,
                 wire_sha=sha(req.content),
+                feedback=[
+                    [r["call_id"], digest(r["output"])]
+                    for r in body["input"]
+                    if isinstance(r, dict) and r.get("type") == "function_call_output"
+                ],
                 delivery_sha=digest(self.delivery) if delivered else None,
                 slot_sha=digest(self.slot) if visible else None,
             ),
@@ -448,12 +520,26 @@ def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
     """RunConfig.model wins even over a model bound directly on the agent."""
     from agents.models.openai_responses import OpenAIResponsesModel
 
+    # One run configuration per routed decision. HTTP seq stays per response.
+    decision_id = uuid4().hex
+
     class BoundModel(OpenAIResponsesModel):
         async def get_response(self, *, model_settings: Any, **kw: Any) -> Any:
-            with runtime.decision(stage, role, event):
+            nonlocal decision_id
+            with runtime.decision(stage, role, event, decision_id):
                 model_settings = _settings(
                     model_settings, runtime.ledger.limits["per_output"]
                 )
+                if (
+                    hasattr(runtime, "repair")
+                    and not runtime.repair_seen
+                    and runtime.slot
+                ):
+                    require(isinstance(kw["input"], list), "unbound history")
+                    kw["input"] = [
+                        *kw["input"],
+                        dict(role="developer", content=runtime.slot),
+                    ]
                 reply = await super().get_response(model_settings=model_settings, **kw)
                 runtime.acknowledge(
                     reply.response_id,
@@ -463,6 +549,8 @@ def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
                         if item.type == "function_call"
                     ],
                 )
+                if not any(item.type == "function_call" for item in reply.output):
+                    decision_id = uuid4().hex
                 return reply
 
         async def stream_response(self, *args: Any, **kwargs: Any) -> Any:

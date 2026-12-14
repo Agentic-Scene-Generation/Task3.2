@@ -111,6 +111,8 @@ def _reply(rows: list, seq: int, run: str, arm: str) -> tuple:
             response=done["response"],
             response_sha=done["response_sha"],
             ids=ids,
+            feedback=sent.get("feedback", []),
+            event=sent.get("event"),
         ),
         steps,
     )
@@ -127,6 +129,34 @@ def collect(root: Path, seq: int, run: str, arm: str) -> dict:
         "incomplete ledger",
     )
     group, steps = _reply(rows, seq, run, arm)
+    group["returned_feedback"] = [
+        pair
+        for r in rows
+        if r["kind"] == "sent"
+        and r["decision"] == group["decision"]
+        and r["seq"] == seq + 1
+        for pair in r.get("feedback", [])
+        if pair[0] in group["ids"]
+    ]
+    if len(steps) == 1 and steps[0][0]["name"] == "move_furniture_tool":
+        starts = [
+            r
+            for r in rows
+            if r["kind"] == "decision_start" and r["decision"] == group["decision"]
+        ]
+        sent = next(r for r in rows if r["kind"] == "sent" and r["seq"] == seq)
+        require(
+            len(starts) == 1
+            and rows.index(starts[0]) < rows.index(sent)
+            and all(
+                starts[0][k] == sent[k]
+                for k in ("run", "arm", "stage", "role", "event")
+            )
+            and group["returned_feedback"]
+            == [[steps[0][0]["call_id"], steps[0][-1]["result"]]]
+            and any(r["kind"] == "sdk" and r["seq"] == seq + 1 for r in rows),
+            "missing decision or visible return",
+        )
     house = _one(rows, "house")
     path = Path(house["path"]).resolve()
     require(
@@ -209,9 +239,24 @@ def collect(root: Path, seq: int, run: str, arm: str) -> dict:
         "missing adoption",
     )
     # Non-mutating intervening observations are retained. Never credit a later reply's edit.
-    controller = any(
-        r["state"] != timeline[last]["state"] for r in timeline[last + 1 : adopted + 1]
-    )
+    next_writer = None
+    for row in timeline[last + 1 : adopted + 1]:
+        if row["state"] == timeline[last]["state"]:
+            continue
+        next_writer = "unknown"
+        if row["phase"] == "rollback":
+            next_writer = "controller"
+        elif row["phase"] == "runner" and row["seq"] != seq:
+            _, writes = _reply(rows, row["seq"], run, arm)
+            if any(
+                post == row
+                and pre["state"] == timeline[last]["state"]
+                and start["name"] == "move_furniture_tool"
+                for start, pre, post, end in writes
+            ):
+                next_writer = "model"
+        break
+    controller = next_writer == "controller"
     labels = {
         begin: "before",
         last: "runner",
@@ -256,6 +301,7 @@ def collect(root: Path, seq: int, run: str, arm: str) -> dict:
         frames=frames,
         checker=checker(),
         controller=controller,
+        next_writer=next_writer,
         rollback="rollback" in phases[begin:],
         ledger=digest(rows),
     )
@@ -266,7 +312,7 @@ def verify(event: dict) -> None:
     evidence = collect(
         Path(event["archive"]), event["group"]["seq"], event["run"], event["arm"]
     )
-    for key in ("room", "group", "calls", "checker", "ledger"):
+    for key in ("room", "group", "calls", "checker", "ledger", "next_writer"):
         require(digest(evidence[key]) == digest(event[key]), "unbound reply")
     require(not evidence["rollback"] or event["rollback"] is True, "concealed rollback")
     require(
@@ -420,14 +466,21 @@ def handoff(event: dict) -> dict:
     return sample
 
 
+def _keep_digest(sample: dict) -> str:
+    from ..slow_memory.repair_fork import restore
+    from ..slow_memory.repair_edits import _objects
+
+    return digest(_objects(restore(sample)))
+
+
 def _matched_replay(event: dict, report: dict) -> bool:
     """Cross-check A's ordered native response under the external PI pin."""
     from ..slow_memory.repair_group import MOVE
 
     calls = event["calls"]
     if not any(c["name"] == MOVE for c in calls):
-        return True  # other action types still require the independent receipt below
-    if not report or len(calls) < 2 or not all(c["name"] == MOVE for c in calls):
+        return False  # no independent native replay for first placement yet
+    if not report or not all(c["name"] == MOVE for c in calls):
         return False
     try:
         sample = handoff(event)
@@ -442,6 +495,7 @@ def _matched_replay(event: dict, report: dict) -> bool:
                     "response_sha256",
                 )
             )
+            and report["keep_sha256"] == _keep_digest(sample)
             and report["training_authorized"] is False
             and report["bank_write"] is False
             and report["before_sha256"]
@@ -461,3 +515,49 @@ def _matched_replay(event: dict, report: dict) -> bool:
         )
     except (KeyError, ValueError, TypeError, OSError):
         return False
+
+
+def sequence(events: list[tuple[dict, dict]]) -> dict:
+    """Count contiguous native steps for offline coverage only. Never synthesize a move."""
+    abstain = dict(eligible=False, read_only=True)
+    if len(events) < 2:
+        return abstain
+    try:
+        first = events[0][0]
+        previous = None
+        ordered = []
+        for i, (e, proof) in enumerate(events):
+            verify(e)
+            group = e["group"]
+            (call,) = e["calls"]
+            cid = call["call_id"]
+            if (
+                any(
+                    e[k] != first[k]
+                    for k in ("run", "arm", "ledger", "room", "checker")
+                )
+                or group["decision"] != first["group"]["decision"]
+                or group["event"] != "request_design_change"
+                or group["seq"] != first["group"]["seq"] + i
+                or e["rollback"]
+                or e["controller"]
+                or e["next_writer"] != ("model" if i < len(events) - 1 else None)
+                or call["native"]["output"].get("success") is not True
+                or call["pre"] == call["post"]
+                or cid in ordered
+                or group["returned_feedback"] != [[cid, call["result"]]]
+                or not _matched_replay(e, proof)
+                or previous
+                and (
+                    previous["post"] != call["pre"]
+                    or previous["args"]["object_id"] != call["args"]["object_id"]
+                    or [previous["call_id"], previous["result"]]
+                    not in group["feedback"]
+                )
+            ):
+                return abstain
+            previous = call
+            ordered.append(cid)
+        return dict(eligible=True, read_only=True, ordered=ordered)
+    except (KeyError, ValueError, TypeError, OSError):
+        return abstain
