@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
+from ..routing_dispatch import CAPTURE_SCHEMA
 from .contract import (
     ALIAS,
     SCHEMA,
@@ -74,24 +76,65 @@ def _read(path: Path) -> dict:
     return json.loads(path.read_bytes())
 
 
-def reconcile(output: Path, case_id: str, session: dict) -> dict:
+def _calls(reply: dict) -> list[str]:
+    (choice,) = reply["choices"]
+    message = choice["message"]
+    calls = message.get("tool_calls") or []
+    require(
+        message["role"] == "assistant"
+        and choice["finish_reason"] == ("tool_calls" if calls else "stop")
+        and isinstance(calls, list)
+        and all(
+            call["type"] == "function"
+            and isinstance(call["id"], str)
+            and call["id"].strip()
+            and call["function"]["name"]
+            and isinstance(json.loads(call["function"]["arguments"]), dict)
+            for call in calls
+        ),
+        "malformed assistant response",
+    )
+    return [call["id"] for call in calls]
+
+
+def _collect(output: Path, case_id: str, session: dict) -> dict:
     """Require a one-to-one join, preserving failed attempts and conditional role gaps."""
     require(
         session == identity(session["session"], session["plan_sha256"]), "wrong session"
     )
     launch = _read(output / "policy_run_receipt.json")
     require(
-        launch["schema_version"] == SCHEMA and launch["identity"] == session,
+        launch["schema_version"] == SCHEMA
+        and launch["identity"] == session
+        and launch["plan_sha256"] == session["plan_sha256"]
+        and launch["dispatch_capture"]["schema_version"] == CAPTURE_SCHEMA
+        and list(launch["dispatch_capture"]["cases_by_scene"].values()) == [case_id]
+        and re.fullmatch(r"[A-Za-z0-9_-]+", case_id)
+        and launch["arm"] == "base"
+        and launch["worker_uid"]
+        and launch["job_uid"],
         "unbound launch",
     )
     app = output / "application_dispatch" / case_id
     journal = output / "q8_private"
-    ids = lambda root, suffix: {p.name.split(".")[0] for p in root.glob("*." + suffix)}
+
+    def ids(root: Path, suffix: str) -> set[str]:
+        return {p.name.removesuffix("." + suffix) for p in root.glob("*." + suffix)}
+
     requests = ids(app, "dispatch.json")
     decisions = ids(app, "decision_start.json")
     require(
         requests
         and decisions
+        and all(re.fullmatch("[a-f0-9]{32}", rid) for rid in requests | decisions)
+        and set(app.parent.iterdir()) == {app}
+        and all(
+            p.is_file() and p.resolve() == p
+            for root in (app, journal)
+            for p in root.iterdir()
+        )
+        and len(list(journal.iterdir())) == 3 * len(requests)
+        and len(list(app.iterdir())) == 2 * (len(requests) + len(decisions))
         and not ids(journal, "failure.json")
         and decisions == ids(app, "decision_end.json")
         and requests
@@ -104,7 +147,8 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
     counts = Counter()
     observed = set()
     index = []
-    for rid in sorted(requests):
+    services = set()
+    for rid in requests:
         row = _read(app / f"{rid}.dispatch.json")
         received = _read(app / f"{rid}.response.json")
         entry = _read(journal / f"{rid}.receipt.json")
@@ -113,13 +157,19 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
         reply = json.loads(data)
         did = row["decision_id"]
         require(
-            did in decisions and row["request_id"] == rid and row["case_id"] == case_id,
+            did in decisions
+            and row["request_id"] == rid
+            and row["case_id"] == received["case_id"] == case_id
+            and all(entry[k] == v for k, v in row.items())
+            and row["schema_version"] == CAPTURE_SCHEMA
+            and (row["role"] == "calibration") == (case_id == "calibration"),
             "missing decision",
         )
         start, end = [
             _read(app / f"{did}.decision_{which}.json") for which in ("start", "end")
         ]
         for key in (
+            "schema_version",
             "decision_id",
             "stage",
             "role",
@@ -148,20 +198,37 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
         require(
             entry["identity"] == session
             and entry["request_id"] == received["request_id"] == rid
-            and entry["request_sha256"] == row["request_sha256"] == sha(raw)
+            and entry["observation_sha256"] == row["request_sha256"] == sha(raw)
+            and type(entry["ordinal"]) is int
             and entry["response_sha256"] == received["response_sha256"] == sha(data)
             and received["http_status"] == 200
             and reply["model"] == entry["served_model"] == ALIAS
-            and reply["id"] == entry["response_id"],
+            and reply["id"]
+            and reply["id"] == entry["response_id"]
+            and entry["usage"] == reply.get("usage")
+            and entry["timings"] == reply.get("timings"),
             "wire evidence changed",
         )
+        services.add(entry["service_sha256"])
         observed.add(did)
         counts[f"{stage}/{role}"] += 1
         if role == "designer" and row["event"] == "request_design_change":
             counts["repair"] += 1
         index.append(
             {
+                "ordinal": entry["ordinal"],
                 "request_id": rid,
+                "response_id": reply["id"],
+                "http_status": 200,
+                "served_model": reply["model"],
+                "call_ids": _calls(reply),
+                "dispatch_sha256": sha((app / f"{rid}.dispatch.json").read_bytes()),
+                "http_receipt_sha256": sha((app / f"{rid}.response.json").read_bytes()),
+                "start_sha256": sha((app / f"{did}.decision_start.json").read_bytes()),
+                "end_sha256": sha((app / f"{did}.decision_end.json").read_bytes()),
+                "wire_receipt_sha256": sha(
+                    (journal / f"{rid}.receipt.json").read_bytes()
+                ),
                 "decision_id": did,
                 "stage": stage,
                 "role": role,
@@ -175,6 +242,38 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
             }
         )
     require(observed == decisions, "SDK decision without wire evidence")
+    require(len(services) == 1, "mixed services")
+    service = services.pop()
+    require(service is None or re.fullmatch("[a-f0-9]{64}", service), "service seal")
+    require(service or launch.get("source") != "natural", "simulation in natural visit")
+    index.sort(key=lambda r: r["ordinal"])
+    calls = set()
+    for i, item in enumerate(index):
+        require(item["ordinal"] == i, "missing or duplicate gateway ordinal")
+        for cid in item["call_ids"]:
+            key = item["decision_id"], cid
+            require(key not in calls, "duplicate tool call in decision")
+            calls.add(key)
+    order_sha = None
+    if "q4_visit" in launch:
+        from ..slow_memory.visit_receipts import identity as visit_identity
+
+        raw_order = (output / "q4_order.json").read_bytes()
+        order = json.loads(raw_order)
+        order_sha = sha(raw_order)
+        fields = (
+            "ordinal",
+            "request_sha256",
+            "response_sha256",
+            "response_id",
+            "http_status",
+        )
+        require(
+            order["identity"] == session
+            and visit_identity(order) == visit_identity(launch)
+            and order["requests"] == [{k: item[k] for k in fields} for item in index],
+            "service order or attempt mismatch",
+        )
     expected = {"calibration/calibration"}
     if case_id != "calibration":
         expected = {f"{stage}/{role}" for stage in STAGES for role in TEAM}
@@ -182,7 +281,13 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
         expected.update(f"{stage}/global_planner" for stage in STAGES)
     missing = sorted(expected - set(counts))
     report = {
+        "schema_version": "scenersi.q4.ordered.v1",
         "identity": session,
+        "case_id": case_id,
+        "launch_sha256": sha((output / "policy_run_receipt.json").read_bytes()),
+        "order_sha256": order_sha,
+        "service_sha256": service,
+        "offline": service is None,
         "requests": len(requests),
         "decisions": len(decisions),
         "retries_or_followups": len(requests) - len(decisions),
@@ -200,6 +305,69 @@ def reconcile(output: Path, case_id: str, session: dict) -> dict:
         "training_eligible": False,
         "index": index,
     }
-    record(output / "worker_inventory.json", report)
-    require(not missing, f"unobserved Q8 roles {missing}")
     return report
+
+
+def reconcile(
+    output: Path, case_id: str, session: dict, *, offline: bool = False
+) -> dict:
+    """Seal a single Worker inventory. Partial roles are for offline fixtures only."""
+    report = _collect(output.resolve(), case_id, session)
+    record(output / "worker_inventory.json", report)
+    if offline:
+        require(report["offline"], "live evidence in offline fixture")
+    else:
+        require(not report["missing"], f"unobserved Q8 roles {report['missing']}")
+    return report
+
+
+def read_ordered(
+    output: Path,
+    case_id: str,
+    session: dict,
+    *,
+    inventory_sha256: str,
+    ledger: list[dict],
+    offline: bool = False,
+    service_receipt: Path | None = None,
+) -> list[dict]:
+    """Rebuild from original bytes. The caller supplies external seals and execution order."""
+    output = output.resolve()
+    inventory = output / "worker_inventory.json"
+    require(inventory.resolve() == inventory, "redirected inventory")
+    raw = inventory.read_bytes()
+    require(sha(raw) == inventory_sha256, "Worker inventory seal mismatch")
+    report = _collect(output, case_id, session)
+    require(
+        digest(report) == digest(json.loads(raw)) and report["offline"] is offline,
+        "changed Worker evidence or wrong service mode",
+    )
+    if not offline:
+        require(
+            service_receipt is not None and not report["missing"], "incomplete live run"
+        )
+        service = service_receipt.read_bytes()
+        require(
+            sha(service) == report["service_sha256"]
+            and json.loads(service)["identity"] == session,
+            "wrong owned service",
+        )
+    keys = (
+        "decision_id",
+        "request_id",
+        "stage",
+        "role",
+        "event",
+        "request_sha256",
+        "response_sha256",
+        "call_ids",
+    )
+    require(
+        len(ledger) == len(report["index"])
+        and all(
+            all(key in row and row[key] == item[key] for key in keys)
+            for row, item in zip(ledger, report["index"], strict=True)
+        ),
+        "ordered execution ledger mismatch",
+    )
+    return report["index"]

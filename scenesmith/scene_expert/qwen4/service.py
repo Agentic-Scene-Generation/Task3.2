@@ -179,7 +179,7 @@ def owned_service(
             loaded = set(files) - {ROOT / spec["entry"]}
             require(loaded <= seen, "unobserved tensor shards or projection")
 
-            def verify() -> None:
+            def verify() -> str | None:
                 require(
                     server.poll() is None
                     and proc.is_running()
@@ -206,6 +206,9 @@ def owned_service(
                     _json(client, "/lora-adapters"),
                 )
 
+                return service_sha
+
+            service_sha = None
             verify()
             record(
                 log / "service.json",
@@ -219,6 +222,7 @@ def owned_service(
                     "stamps": {str(k): v for k, v in stamps.items()},
                 },
             )
+            service_sha = file_sha(log / "service.json")
             yield client, verify
             verify()
         finally:
@@ -240,17 +244,24 @@ def gateway(
     journal.mkdir(mode=0o700)
     app = output / "application_dispatch" / case
     failed = threading.Event()
+    # Sequence at the single serving slot, before forwarding. Never infer order
+    # from random SDK request IDs, filesystem order or wall-clock timestamps.
+    slot = threading.Lock()
+    ordinal = 0
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            nonlocal ordinal
             start = time.monotonic()
+            acquired = slot.acquire(blocking=False)
             rid = self.headers.get("X-SceneExpert-request-id", "")
             try:
                 require(
-                    not failed.is_set()
+                    acquired
+                    and not failed.is_set()
                     and self.path == "/v1/chat/completions"
                     and re.fullmatch("[a-f0-9]{32}", rid),
                     "unknown request or closed gateway",
@@ -273,7 +284,9 @@ def gateway(
                 )
                 body = json.loads(raw)
                 check_request(body, stage, role)
-                verify()
+                service_sha = verify()
+                sequence = ordinal
+                ordinal += 1
                 with (journal / f"{rid}.request.bin").open("xb") as stream:
                     stream.write(raw)
                 result = client.post(
@@ -282,7 +295,7 @@ def gateway(
                 data = result.content
                 with (journal / f"{rid}.response.bin").open("xb") as stream:
                     stream.write(data)
-                verify()
+                require(verify() == service_sha, "service changed during request")
                 reply = result.json()
                 require(
                     result.status_code == 200
@@ -296,6 +309,8 @@ def gateway(
                     journal / f"{rid}.receipt.json",
                     dict(
                         identity=session,
+                        ordinal=sequence,
+                        service_sha256=service_sha,
                         **dispatch,
                         response_sha256=sha(data),
                         served_model=reply["model"],
@@ -322,6 +337,9 @@ def gateway(
                         ),
                     },
                 )
+            finally:
+                if acquired:
+                    slot.release()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
