@@ -297,3 +297,90 @@ def test_complete_history():
     ):
         with pytest.raises(ValueError):
             check(broken)
+
+
+def test_native_filter_rollbacks_and_summary(tmp_path):
+    from omegaconf import OmegaConf
+    from scenesmith.agent_utils.intra_turn_image_filter import IntraTurnImageFilter
+    from scenesmith.scene_expert.astra.provider import filter_history, Direct
+
+    runtime = Runtime(Ledger(tmp_path / "ledger", limits()), "mock", "H")
+    cfg = OmegaConf.create(
+        {
+            "session_memory": {
+                "intra_turn_observation_stripping": {
+                    "enabled": True,
+                    "keep_last_n_observations": 1,
+                }
+            }
+        }
+    )
+
+    def image(i):
+        return dict(
+            type="function_call_output",
+            call_id=i,
+            output=[dict(type="input_image", image_url="data:image/png;base64,YQ==")],
+        )
+
+    a, b = image("a"), image("b")
+    runtime.results = {item["call_id"]: digest(item["output"]) for item in (a, b)}
+
+    def filtered(items):
+        data = SimpleNamespace(
+            model_data=SimpleNamespace(input=items, instructions="same")
+        )
+        return filter_history(runtime, IntraTurnImageFilter(cfg=cfg), data).input
+
+    assert filtered([a, b])[0]["output"][0]["type"] == "input_text"
+    assert filtered([a]) == [a]
+    with pytest.raises(ValueError):
+        filtered([dict(a, output=[])])
+
+    def wire(req):
+        body = parse(req.content)
+        assert (
+            body["model"] == MODEL
+            and body["input"] == "public"
+            and "previous_response_id" not in body
+        )
+        return httpx.Response(200, json=response(9))
+
+    async def send():
+        with runtime.bind("fake", httpx.MockTransport(wire)):
+            await Direct(runtime, "furniture").summary(
+                input="public", instructions="summarize"
+            )
+            assert runtime.ledger.report()["sdk"] == 1
+            await runtime.aio.close()
+
+    asyncio.run(send())
+
+
+def test_version_change_and_full_reservation(tmp_path):
+    n = []
+
+    def wire(req):
+        n.append(1)
+        return httpx.Response(
+            200, json=dict(response(len(n)), model="model" + str(len(n)))
+        )
+
+    with Runtime(Ledger(tmp_path / "x", limits()), "r", "X").bind(
+        "fake", httpx.MockTransport(wire)
+    ) as rt:
+        client = client_for("compiler", None)
+        client.create(messages=[dict(role="user", content="one")])
+        with pytest.raises(Exception):
+            client.create(messages=[dict(role="user", content="two")])
+        assert not rt.ledger.report()["clean"] and len(n) == 2
+        asyncio.run(rt.aio.close())
+    with Runtime(Ledger(tmp_path / "y", dict(limits(), cost=3)), "r", "X").bind(
+        "fake", httpx.MockTransport(wire)
+    ) as rt:
+        with pytest.raises(Exception):
+            client_for("compiler", None).create(
+                messages=[dict(role="user", content="over")]
+            )
+        assert rt.ledger.report()["sent"] == 0 and len(n) == 2
+        asyncio.run(rt.aio.close())

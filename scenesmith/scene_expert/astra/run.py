@@ -27,6 +27,7 @@ FILES = (
     "revision.json",
     "sources.json",
     "checks.json",
+    "joint.json",
     "outcome.json",
     "accounting.json",
 )
@@ -264,6 +265,16 @@ def cold(packet_path: Path, path: Path, rev: dict) -> None:
         "independent reviewed plan required",
     )
     require(os.environ.get("SCENERSI_B_ASTRA_KEY"), "no dedicated key")
+    require(
+        all(
+            os.getenv(k) == "1"
+            for k in (
+                "OPENAI_AGENTS_DONT_LOG_MODEL_DATA",
+                "OPENAI_AGENTS_DONT_LOG_TOOL_DATA",
+            )
+        ),
+        "sensitive logging",
+    )
     packet = parse(raw)
     cfg, scope = prepare(packet, path, rev)
     from omegaconf import OmegaConf
@@ -308,6 +319,7 @@ def main() -> None:
     parser.add_argument("command", choices=["offline", "cold", "package", "verify"])
     parser.add_argument("tag")
     parser.add_argument("--plan", type=Path)
+    parser.add_argument("--processor", type=Path)
     parser.add_argument("--failure-fixture", action="store_true")
     args = parser.parse_args()
     require(re.fullmatch("[A-Za-z0-9_-]{1,72}", args.tag), "invalid tag")
@@ -346,6 +358,15 @@ def main() -> None:
             )
             write(path / "checks.json", dict(exit_code=int(rc), live_attempted=0))
             require(rc == 0, "offline regression failure")
+            from .fixture import handshake
+
+            require(
+                not args.processor
+                or os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+                and os.environ.get("HF_HUB_OFFLINE") == "1",
+                "CPU offline processor only",
+            )
+            write(path / "joint.json", handshake(path / "synthetic", args.processor))
             status = "offline_only"
         else:
             require(args.plan and not args.failure_fixture, "missing approved plan")

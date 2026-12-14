@@ -311,11 +311,14 @@ def test_prefix_and_denominator():
             adopted=True,
             final=True,
             damage=False,
-            replies=[[k]],
+            replies=[[dict(name="move", call_id=k, arguments={"x": 1})]],
         )
 
     arms = {k: arm(k) for k in "HPM"}
     assert bank.comparison(arms)["primary"] == -1
+    assert bank.comparison(arms)["first_difference"] == {"P": None, "H": None}
+    arms["P"]["replies"][0][0]["arguments"] = '{"x":2}'
+    assert bank.comparison(arms)["first_difference"] == {"P": 0, "H": None}
     arms["H"]["prefix"]["exposures"] = ["summary"]
     with pytest.raises(ValueError):
         bank.comparison(arms)
@@ -373,3 +376,71 @@ def test_from_pack_to_real_injection(tmp_path):
     assert len(result.accepted_items) == 1, result.adaptation_decisions
     bank.accepted(rt, result)
     assert "Keep the door accessible." in rt.delivery
+
+
+def test_joint_program_needs_an_independent_pin(tmp_path):
+    from scenesmith.scene_expert.astra.fixture import fixture
+    from scenesmith.scene_expert.astra.joint import skill_from_version
+
+    _, version = put(tmp_path, sample())
+    _, _, grant = fixture()
+    with pytest.raises(ValueError):
+        skill_from_version(tmp_path, version, grant)
+    grant.purpose = "joint_inference"
+    grant.allowed["joint_inference"] = True
+    grant.bank_parent = bank.EMPTY
+    grant.bank_version = version
+    data = skill_from_version(tmp_path, version, grant)
+    assert data["steps"] == ["advance_recenter"]
+    assert data["role_selectors"] == ["subject", "anchor"]
+
+
+@pytest.mark.parametrize("case", ["461", "467"])
+def test_real_native_critic_on_synthetic_geometry(case):
+    pytest.importorskip("shapely")
+    from scenesmith.scenebenchmark_critic.metrics.functional_dependency.extensions.intent_contract import (
+        evaluate_intent_contract_extensions,
+    )
+
+    spec, _, prompt, contract = target(case)
+    subject, anchor = o.endpoints(spec)
+
+    def record(oid, name, x, y, yaw):
+        return dict(
+            id=oid,
+            category=name,
+            category_norm=name,
+            name=name,
+            yaw_deg=yaw,
+            bbox_world=dict(
+                center=[x, y, 0.3],
+                size=[0.6, 0.6, 0.6],
+                min=[x - 0.3, y - 0.3, 0.0],
+                max=[x + 0.3, y + 0.3, 0.6],
+            ),
+        )
+
+    def run(x, y, dx, dy, yaw):
+        pack = dict(
+            stage="furniture",
+            intent_contract=contract,
+            scene_geometry=dict(
+                objects=[
+                    record("a", anchor, x, y, yaw),
+                    record("s", subject, x + dx, y + dy, yaw + 180.0),
+                ]
+            ),
+        )
+        return dict(case_pack=pack, results=evaluate_intent_contract_extensions(pack))
+
+    for report, front in [
+        (run(0, 0, 0, 0.7, 0.0), [0, 1]),
+        (run(3, 4, -0.7, 0, 90.0), [-1, 0]),
+    ]:
+        assert report["results"][0]["label"] == "pass"
+        relation = o.native(report, spec, prompt, ("s", "a"), front)
+        assert relation["verification_status"] == "verified_pass"
+        with pytest.raises(ValueError):
+            o.native(report, spec, prompt, ("s", "a"), [-v for v in front])
+    assert run(0, 0, 0, 0.1, 0.0)["results"][0]["label"] != "pass"
+    assert run(0, 0, 0, 0.7, 180.0)["results"][0]["label"] != "pass"

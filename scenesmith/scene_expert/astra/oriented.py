@@ -303,7 +303,7 @@ def _assess(e: dict) -> dict:
             "unknown protection",
         )
         passed = {k for k, v in flags.items() if v}
-        if n > idx:
+        if n > 0:
             damaged |= not protections <= passed
         protections |= passed
         if any(not role for role in ids[n]["primary"]):

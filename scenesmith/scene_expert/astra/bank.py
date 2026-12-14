@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.schemas import PlacementExperience, SuccessCase
@@ -125,6 +126,25 @@ def load(root: Path, version: str | None = None) -> tuple[str, list]:
     return current, rows
 
 
+def publish_directory(stage: Path, target: Path) -> None:
+    """Publish one non-empty sibling atomically. Never retry over a competing slot."""
+    require(
+        stage.parent.samefile(target.parent) and not stage.is_symlink(), "bad stage"
+    )
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4, 0):
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+        try:
+            stage.rename(target)
+            return
+        except PermissionError as exc:
+            # Windows can temporarily hold a new manifest open for indexing.
+            # Only retry the local rename. Never repeat an RPC or a tool.
+            if not delay or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+
+
 def publish(
     root: Path, parent: str, event: dict, review: dict, *, approved_review_sha: str
 ) -> tuple[str, str]:
@@ -159,7 +179,7 @@ def publish(
     if (
         not step
         or review["novel_over_program"] is not True
-        or not review["evidence_confirmed"]
+        or review["evidence_confirmed"] is not True
     ):
         return "NOOP", current
     require(
@@ -221,7 +241,7 @@ def publish(
     )
     # One non-empty directory per predecessor. rename cannot replace an occupied slot.
     try:
-        tmp.rename(root / parent)
+        publish_directory(tmp, root / parent)
     except OSError:
         require(load(root, version)[0] == version, "concurrent publication")
         return "NOOP", version
@@ -278,14 +298,26 @@ def select(root: Path, version: str, arm: str, receiver: dict) -> tuple[str, lis
     )
     _, rows = load(root, version)
     rejected = []
+    require(
+        all(
+            not {
+                row["family"],
+                row["geometry"],
+                row["record"]["source_task_id"],
+            }.intersection(
+                {
+                    receiver["family"],
+                    receiver["geometry"],
+                    receiver["task"],
+                    *receiver.get("excluded", []),
+                }
+            )
+            for row in rows
+        ),
+        "source overlap",
+    )
     for row in reversed(rows):
         case = _verify(row["record"])
-        if (
-            row["family"] == receiver["family"]
-            or row["geometry"] == receiver["geometry"]
-            or case.source_task_id == receiver["task"]
-        ):
-            raise ValueError("source overlap")
         if case.placement_experience.applicability[0] not in receiver["conditions"]:
             rejected.append([row["key"], "condition not met"])
             continue
@@ -368,6 +400,23 @@ def comparison(arms: dict) -> dict:
             and r["damage"] is False
         )
 
+    def actions(group: list | None) -> list | None:
+        # Compare complete ordered actions, never service-generated call identifiers.
+        if group is None:
+            return None
+        require(isinstance(group, list) and group, "missing tool reply")
+        result = []
+        for call in group:
+            name, args = call["name"], call["arguments"]
+            if isinstance(args, str):
+                args = parse(args)
+            require(
+                isinstance(name, str) and name and isinstance(args, dict),
+                "invalid action",
+            )
+            result.append((name, args))
+        return result
+
     def divergence(k: str) -> int | None:
         from itertools import zip_longest
 
@@ -377,7 +426,7 @@ def comparison(arms: dict) -> dict:
                 for n, (a, b) in enumerate(
                     zip_longest(arms["M"]["replies"], arms[k]["replies"])
                 )
-                if digest(a) != digest(b)
+                if digest(actions(a)) != digest(actions(b))
             ),
             None,
         )

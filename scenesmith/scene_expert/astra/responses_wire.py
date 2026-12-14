@@ -381,18 +381,25 @@ class Ledger:
         done = [r for r in rows if r["kind"] == "settled"]
         sent = [r for r in rows if r["kind"] == "sent"]
         called = [t for r in done for t in r["calls"]]
+        sdk = [r["response"] for r in rows if r["kind"] == "sdk"]
         ok = [r["call_id"] for r in rows if r["kind"] == "executed"]
         return dict(
             sent=len(sent),
             settled=len(done),
             pending_unknown=len(sent) - len(done),
+            sdk=len(sdk),
             requested_tools=len(called),
+            tools_by_stage=sorted({(r["stage"], r["role"]) for r in sent}),
+            versions=sorted({r["model"] for r in done}),
+            exposed_requests=[r["seq"] for r in sent if r.get("slot_sha")],
+            delivered_requests=[r["seq"] for r in sent if r.get("delivery_sha")],
             executed_tools=len(ok),
             roles=sorted({r["role"] for r in sent}),
             unvisited=sorted(set(self.limits["roles"]) - {r["role"] for r in sent}),
             clean=bool(sent)
             and len(sent) == len(done)
             and sorted(called) == sorted(ok)
+            and sorted(sdk) == sorted(r["response"] for r in done)
             and not any(r["kind"] == "stop" for r in rows),
             **{
                 k: sum(r[k] for r in done)

@@ -156,7 +156,11 @@ class Runtime:
         self.aio = AsyncOpenAI(
             **options,
             http_client=httpx.AsyncClient(
-                **http, event_hooks={"request": [before], "response": [after]}
+                **http,
+                # Native stages use separate asyncio.run loops. Do not retain a
+                # socket owned by a completed loop for the next stage.
+                limits=httpx.Limits(max_keepalive_connections=0),
+                event_hooks={"request": [before], "response": [after]},
             ),
         )
         token = _active.set(self)
@@ -279,6 +283,27 @@ class Runtime:
                 [c["call_id"] for c in calls],
             )
 
+    def acknowledge(self, response_id: str, model_calls: list | None = None) -> None:
+        """Require SDK and settled HTTP identities to agree before execution."""
+        with self.ledger.transaction() as db:
+            rows = self.ledger.records(db)
+            matched = [
+                r
+                for r in rows
+                if r.get("response") == response_id and r["kind"] == "settled"
+            ]
+            require(
+                len(matched) == 1
+                and not any(
+                    r.get("response") == response_id and r["kind"] == "sdk"
+                    for r in rows
+                ),
+                "SDK receipt mismatch",
+            )
+            row = matched[0]
+            require(row["calls"] == (model_calls or []), "SDK tool group differs")
+            self.ledger.log(db, "sdk", seq=row["seq"], response=response_id)
+
     def wrap_tools(self, agent: Any, scene: Any) -> Any:
         from agents import FunctionTool
         from scenesmith.scene_expert.slow_memory.repair_edits import _objects
@@ -397,7 +422,16 @@ def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
                 model_settings = _settings(
                     model_settings, runtime.ledger.limits["per_output"]
                 )
-                return await super().get_response(model_settings=model_settings, **kw)
+                reply = await super().get_response(model_settings=model_settings, **kw)
+                runtime.acknowledge(
+                    reply.response_id,
+                    [
+                        item.call_id
+                        for item in reply.output
+                        if item.type == "function_call"
+                    ],
+                )
+                return reply
 
         async def stream_response(self, *args: Any, **kwargs: Any) -> Any:
             raise ValueError("streaming outside signed route")
@@ -482,6 +516,7 @@ class Direct:
             if "text" in kw:
                 options["text"] = kw["text"]
             reply = runtime.sync.responses.create(**options)
+            runtime.acknowledge(reply.id)
             if not direct:
                 return reply
             message = SimpleNamespace(content=reply.output_text)
@@ -491,11 +526,13 @@ class Direct:
 
     async def summary(self, **kw: Any) -> Any:
         with self.runtime.decision(self.role, "summary", "summarize"):
-            return await self.runtime.aio.responses.create(
+            reply = await self.runtime.aio.responses.create(
                 **_request(self.runtime.ledger.limits["per_output"]),
                 input=kw["input"],
                 instructions=kw["instructions"],
             )
+            self.runtime.acknowledge(reply.id)
+            return reply
 
 
 def client_for(role: str, factory: Any, **kwargs: Any) -> Any:
