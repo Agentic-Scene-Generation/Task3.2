@@ -19,7 +19,8 @@ from scenesmith.scene_expert.slow_memory import repair_policy as policy
 
 @pytest.mark.skipif(not os.getenv("A_WORKER"), reason="pinned CPU fixture")
 @pytest.mark.parametrize("reasoning", [True, False])
-def test_continuous(tmp_path, monkeypatch, reasoning):
+@pytest.mark.parametrize("mode", ["history", "same", "split", "refresh"])
+def test_continuous(tmp_path, monkeypatch, reasoning, mode):
     from agents import Agent, ModelSettings, RunConfig, SQLiteSession
     from agents.models.openai_provider import OpenAIProvider
     from openai import AsyncOpenAI
@@ -34,7 +35,7 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
     from omegaconf import OmegaConf
 
     tmp_path = Path(os.getenv("SCENERSI_Q4_TEST_EVIDENCE", tmp_path)) / (
-        "vision_" + str(int(reasoning))
+        "vision_" + ("" if mode == "history" else mode) + str(int(reasoning))
     )
     tmp_path.mkdir()
     _, _, urls = runpy.run_path(
@@ -82,12 +83,48 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
         objects={}, room_geometry=None, content_hash=lambda: "offline-room"
     )
     owner.scene = scene
+    import numpy as np
+    from agents import FunctionTool
+
+    matrix = np.eye(4)
+    writes, images = [], []
+    if mode != "history":
+        scene.objects["obj"] = SimpleNamespace(
+            object_id="obj",
+            scale_factor=1.0,
+            transform=SimpleNamespace(GetAsMatrix4=lambda: matrix),
+        )
+
+    async def edit(ctx, arguments):
+        matrix[0, 3] = json.loads(arguments)["x"]
+        writes.append(v.version(scene))
+        return json.dumps(dict(object_id="obj", success=True))
+
+    move = FunctionTool(
+        name="move_furniture_tool",
+        description="move",
+        params_json_schema=dict(
+            type="object",
+            properties=dict(object_id=dict(type="string"), x=dict(type="number")),
+            required=["object_id", "x"],
+            additionalProperties=False,
+        ),
+        strict_json_schema=True,
+        on_invoke_tool=edit,
+    )
     directory = tmp_path / "render"
     directory.mkdir()
     for name, url in zip(v.VIEWS, urls, strict=True):
         (directory / f"{name}.png").write_bytes(base64.b64decode(url.split(",", 1)[1]))
 
     def render(*args, **kwargs):
+        if mode == "refresh" and writes:
+            from PIL import Image
+
+            for i, name in enumerate(v.VIEWS):
+                Image.new("RGB", (1536, 1536), color=(12, 88 + i, 140)).save(
+                    directory / f"{name}.png"
+                )
         return directory
 
     observe = VisionTools(
@@ -109,7 +146,7 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
         msg = dict(role="assistant", content="Done.")
         if reasoning:
             msg["reasoning_content"] = f"step-{i}"
-        if i in (0, 2):
+        if i == 0 or (mode == "history" and i == 2) or (mode == "refresh" and i == 3):
             msg.update(
                 content=None,
                 tool_calls=[
@@ -118,6 +155,27 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
                         id=f"observe_{i}",
                         function=dict(name="observe_scene", arguments="{}"),
                     )
+                ],
+            )
+        images.append(request.content.count(b"data:image/"))
+        if mode == "refresh" and i == 4:
+            assert all(u.encode() in request.content for u in v.render_urls(directory))
+            assert all(u.encode() not in request.content for u in urls)
+        if mode != "history" and (
+            i == 2 or (mode, i) in (("split", 3), ("refresh", 4))
+        ):
+            msg.update(
+                content=None,
+                tool_calls=[
+                    dict(
+                        type="function",
+                        id=f"write_{n}",
+                        function=dict(
+                            name=move.name,
+                            arguments=json.dumps(dict(object_id="obj", x=float(n))),
+                        ),
+                    )
+                    for n in ([1, 2] if mode == "same" else [1 if i == 2 else 2])
                 ],
             )
         return httpx.Response(
@@ -131,7 +189,7 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
                     dict(
                         index=0,
                         message=msg,
-                        finish_reason="tool_calls" if i in (0, 2) else "stop",
+                        finish_reason="tool_calls" if msg.get("tool_calls") else "stop",
                     )
                 ],
             ),
@@ -160,7 +218,7 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
                 name="Designer",
                 instructions="Furniture Designer",
                 model=ALIAS,
-                tools=[observe],
+                tools=[observe] if mode == "history" else [observe, move],
                 model_settings=ModelSettings(
                     extra_body=chat_template_kwargs_from_effort("low", ALIAS)
                 ),
@@ -179,11 +237,13 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
                     starting_agent=agent,
                     input=prompt,
                     session=session,
-                    max_turns=3,
+                    max_turns=4,
                 )
                 assert result.final_output == "Done."
                 trace = _extract_agent_result_trace(result, result.final_output)
                 traces.append((did, event, trace["tool_results"]))
+                if step == 1 and mode != "history":
+                    return
             events = await session.get_items()
             outputs = [
                 e["output"] for e in events if e.get("type") == "function_call_output"
@@ -268,6 +328,21 @@ def test_continuous(tmp_path, monkeypatch, reasoning):
                     ).encode(),
                 )
 
+    if mode != "history":
+        if mode == "refresh":
+            asyncio.run(flow())
+            assert images == [0, 2, 2, 0, 2, 0]
+            assert len(set(writes)) == 2
+        else:
+            from openai import APIConnectionError
+
+            with pytest.raises(APIConnectionError) as blocked:
+                asyncio.run(flow())
+            assert isinstance(blocked.value.__cause__, FeedbackError)
+            assert "history" in str(blocked.value.__cause__)
+        assert len(writes) == {"same": 0, "split": 1, "refresh": 2}[mode]
+        assert len(list(tmp_path.rglob("*.edit.json"))) == len(writes)
+        return
     asyncio.run(flow())
     assert len(packets) == 5
     views = v.media(urls)

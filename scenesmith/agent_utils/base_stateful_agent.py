@@ -146,7 +146,8 @@ async def _invoke_routed_agent(
                 from scenesmith.scene_expert.qwen4.designer_session import run_designer
 
                 return await run_designer(
-                    decision_id, run_config, runner_kwargs, getattr(owner, "scene", None)
+                    decision_id, run_config, runner_kwargs, getattr(owner, "scene", None),
+                    initial=event == "request_initial_design",
                 ), decision_id
         return await Runner.run(run_config=run_config, **runner_kwargs), decision_id
 

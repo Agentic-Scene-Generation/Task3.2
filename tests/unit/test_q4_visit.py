@@ -299,6 +299,16 @@ def test_q4_native(tmp_path, monkeypatch, mode):
     pytest.importorskip("pydrake")
     from scenesmith.scene_expert.slow_memory.repair_fork import replay_move, restore
 
+    # Reconstruct historical wire records for the offline multi-edit exporter
+    # using the still-supported initial batch rules. This fixture has static
+    # user images only. Live repair admission is exercised in test_q4_writes.
+    from scenesmith.scene_expert.qwen4 import designer_session as ds
+    old = ds.run_designer
+
+    async def historical(*args, **kwargs):
+        return await old(*args, **dict(kwargs, initial=True))
+
+    monkeypatch.setattr(ds, "run_designer", historical)
     launch, case, con = _setup(tmp_path, mode)
     p = tmp_path / launch["native_scene"] / "room_0"
     s, cfg = _native(p)

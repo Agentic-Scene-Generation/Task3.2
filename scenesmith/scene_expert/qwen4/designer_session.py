@@ -6,6 +6,8 @@ the Runner or its input filter can edit them. Nothing is stored on shared agents
 
 from __future__ import annotations
 
+import asyncio
+from weakref import WeakValueDictionary
 from contextvars import ContextVar
 from pathlib import Path
 import os
@@ -152,10 +154,26 @@ def binding(
     )
 
 
+class _SceneWrites:
+    """Coordinate SDK tasks on one live scene, including failed/no-op edits."""
+
+    def __init__(self, scene: Any) -> None:
+        self.scene = scene
+        self.lock = asyncio.Lock()
+        self.epoch = 0
+
+
+# Committed sessions retain the coordinator while their images can be reused.
+_SCENES: WeakValueDictionary[int, _SceneWrites] = WeakValueDictionary()
+
+
 class DesignerSession:
     """A single-use SDK-to-HTTP state machine, never reused across decisions."""
 
-    def __init__(self, decision: str, instructions: str):
+    def __init__(self, decision: str, instructions: str, *, initial: bool = False):
+        self.initial = initial
+        self.writes = _SceneWrites(None)
+        self.epoch = -1
         self.decision = decision
         self.instructions = instructions
         self.expected = []
@@ -181,6 +199,9 @@ class DesignerSession:
         """Restore only this session's committed history, never agent-global state."""
         self.session = session
         self.scene = scene
+        self.writes = _SCENES.setdefault(id(scene), _SceneWrites(scene))
+        previous, epoch = getattr(session, "_q4_view_epoch", (None, -1))
+        self.epoch = epoch if previous is self.writes else -1
         saved = getattr(session, "_q4_committed", None)
         if saved:
             (
@@ -191,10 +212,27 @@ class DesignerSession:
                 self.urls,
                 self.stale,
             ) = deepcopy(saved)
-            if self.live and self.observations[self.live][
-                "scene_sha256"
-            ] != vision.version(scene):
+            if self.live and not self._current():
                 self.invalidate()
+
+    def _current(self) -> bool:
+        return bool(
+            self.live
+            and not self.stale
+            and self.scene is not None
+            and self.scene is self.writes.scene
+            and self.epoch == self.writes.epoch
+            and vision.version(self.scene)
+            == self.observations[self.live]["scene_sha256"]
+        )
+
+    def _check_write(self, size: int) -> None:
+        if (
+            (not self.initial and (size != 1 or not self.live))
+            or self.stale
+            or (self.live and not self._current())
+        ):
+            raise FeedbackError("history", len(self.expected))
 
     def invalidate(self) -> None:
         """A changed state needs another observation before further edits."""
@@ -205,6 +243,7 @@ class DesignerSession:
     def commit(self) -> None:
         """Retain provenance only after a complete terminal response."""
         if self.session is not None:
+            self.session._q4_view_epoch = (self.writes, self.epoch)
             self.session._q4_committed = deepcopy(
                 (
                     self.expected[1:] + [self.echo],
@@ -303,11 +342,7 @@ class DesignerSession:
             self.outputs = {}
         else:
             raise FeedbackError("history", self.turn)
-        if (
-            self.live
-            and vision.version(self.scene)
-            != self.observations[self.live]["scene_sha256"]
-        ):
+        if self.live and not self._current():
             self.invalidate()
         self.intent = freeze_sdk_turn(
             self.visible(self.expected), tools, tool_choice=choice
@@ -344,11 +379,7 @@ class DesignerSession:
             raise FeedbackError("history", self.turn)
         check_intent(self.intent, raw)
         vision.check_sources(self.root, row, self.expected, self.refs)
-        if (
-            self.live
-            and vision.version(self.scene)
-            != self.observations[self.live]["scene_sha256"]
-        ):
+        if self.live and not self._current():
             raise FeedbackError("history", self.turn)
         row["designer_context"] = dict(
             sources=deepcopy(self.refs),
@@ -418,18 +449,10 @@ class DesignerSession:
         from ..group_accounting import MUTATIONS
 
         names = {name for _, name, _ in calls}
-        if ("observe_scene" in names and len(calls) != 1) or (
-            names & MUTATIONS
-            and (
-                self.stale
-                or (
-                    self.live
-                    and vision.version(self.scene)
-                    != self.observations[self.live]["scene_sha256"]
-                )
-            )
-        ):
+        if "observe_scene" in names and len(calls) != 1:
             raise FeedbackError("history", len(self.expected))
+        if names & MUTATIONS:
+            self._check_write(len(calls))
         self.echo = vision.echo(msg)
         if marker is not None:
             self.restorable.append(len(self.expected))
@@ -437,7 +460,16 @@ class DesignerSession:
 
     def wrap(self, tool: Any) -> Any:
         async def invoke(ctx: Any, arguments: str) -> Any:
-            cid = ctx.tool_call_id
+            cid, batch = ctx.tool_call_id, self.calls
+            if self.initial and self.scene is None:
+                # Stateless initial-design SDK tools have no shared scene.
+                return await locked(ctx, arguments, cid)
+            async with self.writes.lock:
+                if batch is not self.calls or cid != ctx.tool_call_id:
+                    raise FeedbackError("result", len(self.expected))
+                return await locked(ctx, arguments, cid)
+
+        async def locked(ctx: Any, arguments: str, cid: str) -> Any:
             if (
                 self.state != "tools"
                 or self.calls.get(cid) != (tool.name, arguments)
@@ -446,6 +478,7 @@ class DesignerSession:
                 raise FeedbackError("result", len(self.expected))
             self.started.add(cid)
             if tool.name == "observe_scene":
+                self.invalidate()
                 state = vision.version(self.scene)
                 originals = []
 
@@ -465,25 +498,24 @@ class DesignerSession:
                 self.observations[cid] = vision.observation(
                     self.refs[-1], cid, state, urls, text
                 )
+                self.epoch = self.writes.epoch
                 self.live, self.urls, self.stale = cid, urls, False
                 self.results[cid] = text
                 return output
             from ..group_accounting import MUTATIONS
 
-            if (
-                tool.name in MUTATIONS
-                and self.live
-                and vision.version(self.scene)
-                != self.observations[self.live]["scene_sha256"]
-            ):
-                raise FeedbackError("history", len(self.expected))
-            output = await tool.on_invoke_tool(ctx, arguments)
-            if (
-                self.live
-                and vision.version(self.scene)
-                != self.observations[self.live]["scene_sha256"]
-            ):
-                self.invalidate()
+            if tool.name in MUTATIONS:
+                self._check_write(len(self.calls))
+                self.writes.epoch += 1
+                try:
+                    output = await tool.on_invoke_tool(ctx, arguments)
+                finally:
+                    if not self.initial or self.live:
+                        self.invalidate()
+            else:
+                output = await tool.on_invoke_tool(ctx, arguments)
+                if self.live and not self._current():
+                    self.invalidate()
             if not isinstance(output, str):
                 raise FeedbackError("result", len(self.expected) + 1)
             self.results[cid] = output
@@ -493,7 +525,12 @@ class DesignerSession:
 
 
 async def run_designer(
-    decision: str, config: Any, kwargs: dict, scene: Any = None
+    decision: str,
+    config: Any,
+    kwargs: dict,
+    scene: Any = None,
+    *,
+    initial: bool = False,
 ) -> Any:
     """Run a Q4 initial or repair turn without mutating shared agents or the SDK."""
     from agents import Runner, FunctionTool, ItemHelpers, OpenAIChatCompletionsModel
@@ -509,7 +546,7 @@ async def run_designer(
         or not all(isinstance(t, FunctionTool) for t in agent.tools)
     ):
         raise FeedbackError("schema", -1)
-    guard = DesignerSession(decision, agent.instructions)
+    guard = DesignerSession(decision, agent.instructions, initial=initial)
     guard.resume(kwargs.get("session"), scene)
     if guard.history is not None and hasattr(guard.session, "wrapped_session"):
         # Validate even the rows that are about to be masked by TurnTrimmingSession.

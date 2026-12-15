@@ -236,7 +236,8 @@ def test_routed_designer(tmp_path, monkeypatch):
                 return await _invoke_routed_agent(
                     owner,
                     role="designer",
-                    event="request_design_change",
+                    # Frozen wire control has no native scene or renderer.
+                    event="request_initial_design",
                     run_config=config,
                     starting_agent=agent,
                     input=deepcopy(inputs if session is None else inputs[-1:]),
@@ -303,6 +304,7 @@ def test_routed_designer(tmp_path, monkeypatch):
                             (app / f"{d['request_id']}.response.json").read_bytes()
                         ),
                         audit_attempts=True,
+                        q4_initial=True,
                     )
                     for d in dispatches
                 ]
