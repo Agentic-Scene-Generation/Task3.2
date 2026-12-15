@@ -146,3 +146,37 @@ def test_bias_controls() -> None:
             s.bias_audit(PREFIX, bad)
     with pytest.raises(ValueError):
         s.features(True, 1, False)
+
+
+def test_reply_constant_normalization_and_role_isolation() -> None:
+    flags = (True, False, True)
+    matrix = np.array([[0.1, 0.2, 0.4, 0.5], [0.0, -0.2, 0.0, 0.0]])
+    result = s.reply_bias(matrix, flags, "furniture/designer")
+    assert tuple(result) == s.D
+    np.testing.assert_allclose(
+        list(result.values()), np.array([0.8, -0.2]) / np.sqrt(3)
+    )
+    assert s.reply_bias(matrix, flags, "wall_mounted/designer") == {}
+    assert s.action_field((248069, 248068) + s.CHOICE) is None
+    assert s.action_field((248069, 248059) + s.CHOICE) is None
+
+
+def test_against_updates_and_direct_full_kl() -> None:
+    """A's proposed step must mean the same thing after Worker feature encoding."""
+    from scenesmith.scene_expert.slow_memory.opsd import loss
+
+    np.testing.assert_array_equal(loss.projection(), s.permutation())
+    z = np.random.default_rng(7).normal(size=s.V).astype("<f4")
+    np.testing.assert_array_equal(s.project(z), loss.feature(z, loss.projection()))
+    p = np.array([[0.10, 0.15, 0.45, 0.30], [0.24, 0.31, 0.25, 0.20]])
+    q = np.array([[0.23, 0.32, 0.35, 0.10], [0.14, 0.16, 0.36, 0.34]])
+    flags = [(True, False, False), (True, True, True)]
+    w = np.array([0.5, 0.5])
+    matrix, expected = loss.restricted_step(p[:, :2], q[:, :2], np.array(flags), w)
+    changed = p.copy()
+    for i, values in enumerate(flags):
+        bias = s.reply_bias(matrix, values, "furniture/designer")
+        changed[i, :2] *= np.exp(list(bias.values()))
+        changed[i] /= changed[i].sum()
+    actual = float(w @ (q * np.log(p / changed)).sum(axis=1))
+    assert actual < 0 and abs(actual - expected) < 1e-14

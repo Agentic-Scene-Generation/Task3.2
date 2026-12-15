@@ -35,8 +35,11 @@ def action_field(prefix: tuple[int, ...]) -> str | None:
     if 248069 not in prefix or prefix.count(248058) != 1:
         return None
     start = prefix.index(248058)
-    if prefix[:start].count(248069) != 1 or any(
-        t in (248059, 248068, 248069) for t in prefix[start:]
+    if (
+        prefix[:start].count(248069) != 1
+        or 248068 in prefix[prefix.index(248069) + 1 : start]
+        or 248059 in prefix[:start]
+        or any(t in (248059, 248068, 248069) for t in prefix[start:])
     ):
         return None
     tail = prefix[start:]
@@ -234,7 +237,25 @@ def features(new_view: bool, unique: bool, unbound: bool) -> np.ndarray:
     require(
         all(type(v) is bool for v in (new_view, unique, unbound)), "unknown features"
     )
-    return np.array([1, new_view, unique, unbound], dtype=np.float64)
+    phi = np.array([1, new_view, unique, unbound], dtype=np.float64)
+    return phi / np.linalg.norm(phi)
+
+
+def reply_bias(
+    matrix: np.ndarray, flags: tuple[bool, bool, bool], role: str
+) -> dict[int, float]:
+    """Compute once per reply. These values also affect reasoning and formatting."""
+    if role != "furniture/designer":
+        return {}
+    require(
+        matrix.shape == (len(D), 4)
+        and matrix.dtype.kind == "f"
+        and np.isfinite(matrix).all(),
+        "bias matrix",
+    )
+    values = matrix @ features(*flags)
+    require(np.isfinite(values).all(), "bias overflow")
+    return dict(zip(D, values.tolist(), strict=True))
 
 
 def bias_audit(

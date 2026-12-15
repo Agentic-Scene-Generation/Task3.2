@@ -214,3 +214,18 @@ def test_independent_replays(tmp_path: Path) -> None:
                 ),
                 stream,
             )
+
+
+def test_synthetic_reader_rejects_live_authority_and_broken_session() -> None:
+    from scenesmith.scene_expert.qwen4 import audit_b_fixture as reader
+
+    with pytest.raises(ValueError, match="synthetic only"):
+        reader.read_fixture(dict(scope="synthetic offline only", approved=True), "M")
+    with pytest.raises(ValueError, match="history order"):
+        reader._views([dict(role="user", content=[])])
+    assert rc.geometry_digest(
+        {"a": dict(scale=1.0, pose=[[-0.0]])}
+    ) == rc.geometry_digest({"a": dict(scale=1.0, pose=[[0.0]])})
+    assert rc.geometry_digest(
+        {"a": dict(scale=1.0, pose=[[1e-16]])}
+    ) != rc.geometry_digest({"a": dict(scale=1.0, pose=[[0.0]])})
