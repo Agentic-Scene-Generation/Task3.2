@@ -30,7 +30,7 @@ def _read_json(raw: bytes) -> dict:
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]], *, strict: bool = False) -> dict:
+def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]], *, strict: bool = False, frames: dict | None = None, initial: set | None = None) -> dict:
     """Read only this decision's terminal-sealed SDK tool outputs."""
     terminal = run / "policy_exit.json"
     results = {}
@@ -45,18 +45,26 @@ def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]], *, strict: 
             raise ValueError("SDK receipt outside visit")
         payload = _read_json(verified_bytes(path, sha))
         decision = payload.get("decision_id")
-        if decision not in decisions or decision not in path.name or not target(
-            payload.get("stage"), payload.get("agent_role"), payload.get("event")
-        ):
+        route = payload.get("stage"), payload.get("agent_role"), payload.get("event")
+        if decision not in decisions or decision not in path.name:
+            continue
+        if decision in (initial or set()):
+            if route != ("furniture","designer","request_initial_design"):
+                raise ValueError("foreign initial trace")
+        elif not target(*route):
             continue
         for item in (payload.get("agent_trace") or {}).get("tool_results", []):
             key = (decision, item.get("tool_call_id"))
-            if strict and (key not in issued or key in results or not isinstance(item.get("output"), str)):
+            value = item.get("output")
+            if frames and key in frames:
+                from ..qwen4.observation import sdk_confirmation
+                value = sdk_confirmation(value, frames[key])
+            if strict and (key not in issued or key in results or not isinstance(value, str)):
                 from ..qwen4.designer_feedback import FeedbackError
 
                 raise FeedbackError("result", len(results))
             if key in issued:
-                _record_return(results, key, item["output"])
+                _record_return(results, key, value)
     return results
 
 
@@ -87,7 +95,11 @@ def native_tool_results(
     issued = [(row["decision_id"], a["id"]) for row in calls for a in row["actions"]]
     if len(issued) != len(set(issued)):
         raise ValueError("duplicate issued tool ID within a decision")
-    results = _sdk_returns(run, case, set(issued), strict=require_sdk)
+    frames, initial = {}, set()
+    if require_sdk:
+        from ..qwen4.observation import issued_frames
+        frames, initial = issued_frames(run, case, calls)
+    results = _sdk_returns(run, case, set(issued), strict=require_sdk, frames=frames, initial=initial)
     if require_sdk:
         # Never promote a follow-up's own content into an independent native receipt.
         # visit._feedback checks completeness in order and reports the first bad slot.
@@ -127,12 +139,14 @@ def native_tool_results(
     return results
 
 
-def read_call(root: Path, dispatch: dict, response: dict, *, audit_attempts: bool = False) -> dict:
+def read_call(root: Path, dispatch: dict, response: dict, *, audit_attempts: bool = False, q4_initial: bool = False) -> dict:
     """Recover student-visible input and one complete assistant output; never label a scene."""
     case, rid = dispatch["case_id"], dispatch["request_id"]
+    initial = (q4_initial and "designer_context" in dispatch
+               and (dispatch["stage"],dispatch["role"],dispatch["event"]) == ("furniture","designer","request_initial_design"))
     if (
         dispatch.get("repair_policy_schema") != SCHEMA
-        or not target(dispatch["stage"], dispatch["role"], dispatch["event"])
+        or not (initial or target(dispatch["stage"], dispatch["role"], dispatch["event"]))
         or (response["case_id"], response["request_id"]) != (case, rid)
         or response["http_status"] != 200
     ):
@@ -194,6 +208,7 @@ def read_call(root: Path, dispatch: dict, response: dict, *, audit_attempts: boo
             }
         )
     return {
+        **({"initial_audit_only": True} if initial else {}),
         "request_id": rid,
         "decision_id": dispatch["decision_id"],
         "prompt": request["messages"],

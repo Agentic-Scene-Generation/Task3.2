@@ -1,4 +1,4 @@
-"""One invocation of the native, non-streaming Q4 furniture repair Designer.
+"""One invocation of the native, non-streaming Q4 furniture Designer.
 
 The SDK input is untrusted at serialization. Project independent events before
 the Runner or its input filter can edit them. Nothing is stored on shared agents.
@@ -7,6 +7,10 @@ the Runner or its input filter can edit them. Nothing is stored on shared agents
 from __future__ import annotations
 
 from contextvars import ContextVar
+from pathlib import Path
+import os
+from . import observation as vision
+from ..slow_memory.repair_edits import _digest
 from copy import deepcopy
 from dataclasses import asdict, replace
 from types import SimpleNamespace
@@ -48,13 +52,31 @@ def _content(value: Any, position: int) -> str | list:
     return parts
 
 
-def initial_messages(instructions: str, events: list) -> list:
+def initial_messages(
+    instructions: str, events: list, *, require_user: bool = True
+) -> list:
     """Project only supported native events, retaining call argument spelling."""
     if not isinstance(instructions, str) or not instructions.strip():
         raise FeedbackError("history", 0)
     messages = [dict(content=instructions, role="system")]
+    marker = None
     for i, event in enumerate(events, 1):
         kind = event.get("type")
+        if kind == "reasoning":
+            summary = event.get("summary")
+            if (
+                marker is not None
+                or event.get("encrypted_content")
+                or event.get("content")
+                or not isinstance(summary, list)
+                or len(summary) != 1
+                or summary[0].get("type") != "summary_text"
+                or not isinstance(summary[0].get("text"), str)
+                or not summary[0]["text"]
+            ):
+                raise FeedbackError("history", i)
+            marker = summary[0]["text"]
+            continue
         if kind == "function_call":
             call = dict(
                 id=event["call_id"],
@@ -86,7 +108,15 @@ def initial_messages(instructions: str, events: list) -> list:
         else:
             # No unverified loss of reasoning summaries, references or multimodal outputs.
             raise FeedbackError("history", i)
-    if messages[-1]["role"] != "user":
+        if marker is not None:
+            if (
+                messages[-1]["role"] != "assistant"
+                or "reasoning_content" in messages[-1]
+            ):
+                raise FeedbackError("history", i)
+            messages[-1]["reasoning_content"] = marker
+            marker = None
+    if marker is not None or (require_user and messages[-1]["role"] != "user"):
         raise FeedbackError("history", len(messages))
     return messages
 
@@ -113,6 +143,11 @@ def binding(
         previous_response_sha256=previous,
         results_sha256=_hash(list(results.items())),
         projected=projected,
+        **(
+            {"context_sha256": _digest(row["designer_context"])}
+            if "designer_context" in row
+            else {}
+        ),
         intent_sha256=_hash(sorted(row["designer_intent"].items())),
     )
 
@@ -131,11 +166,120 @@ class DesignerSession:
         self.previous = None
         self.turn = 0
         self.state = "new"
+        self.refs = []
+        self.observations = {}
+        self.live = None
+        self.scene = None
+        self.history = None
+        self.session = None
+        self.root = Path(os.getenv("SCENEEXPERT_ROUTING_CAPTURE_ROOT", "."))
+        self.urls = []
+        self.stale = False
+        self.trim_verified = False
+
+    def resume(self, session: Any, scene: Any) -> None:
+        """Restore only this session's committed history, never agent-global state."""
+        self.session = session
+        self.scene = scene
+        saved = getattr(session, "_q4_committed", None)
+        if saved:
+            (
+                self.history,
+                self.refs,
+                self.observations,
+                self.live,
+                self.urls,
+                self.stale,
+            ) = deepcopy(saved)
+            if self.live and self.observations[self.live][
+                "scene_sha256"
+            ] != vision.version(scene):
+                self.invalidate()
+
+    def invalidate(self) -> None:
+        """A changed state needs another observation before further edits."""
+        self.live = None
+        self.urls = []
+        self.stale = True
+
+    def commit(self) -> None:
+        """Retain provenance only after a complete terminal response."""
+        if self.session is not None:
+            self.session._q4_committed = deepcopy(
+                (
+                    self.expected[1:] + [self.echo],
+                    self.refs,
+                    self.observations,
+                    self.live,
+                    self.urls,
+                    self.stale,
+                )
+            )
+
+    def inputs(self, events: list, allow_trim: bool = True) -> list:
+        """Check native event history before reducing it for Chat serialization."""
+        # A retained current observation must still have both images. Native
+        # cross-turn masking is safe only after the raw SQLite comparison.
+        live = self.live
+        if (
+            live
+            and self.trim_verified
+            and self.observations[live]["decision_id"] != self.decision
+        ):
+            live = None
+        items = vision.normalized(
+            events, self.observations, live, allow_trim=allow_trim
+        )
+        messages = initial_messages(self.instructions, items, require_user=False)
+        if _ordered(messages) != _ordered(self.expected):
+            raise FeedbackError(
+                "history",
+                next(
+                    (
+                        i
+                        for i, (m, n) in enumerate(zip(messages, self.expected))
+                        if _ordered(m) != _ordered(n)
+                    ),
+                    len(messages),
+                ),
+            )
+        return items
+
+    def visible(self, messages: list) -> list:
+        """Insert at the matching tool result, before any later user text."""
+        self.slot = None
+        if self.live:
+            self.slot = next(
+                i + 1
+                for i, m in enumerate(messages)
+                if m.get("tool_call_id") == self.live
+            )
+            return (
+                messages[: self.slot]
+                + [vision.carrier(self.urls)]
+                + messages[self.slot :]
+            )
+        return messages
 
     def start(self, events: list) -> None:
         if self.state != "new":
             raise FeedbackError("history", 0)
-        self.expected = initial_messages(self.instructions, deepcopy(events))
+        items = vision.normalized(
+            deepcopy(events),
+            self.observations,
+            None if self.trim_verified else self.live,
+            allow_trim=self.trim_verified,
+        )
+        self.expected = initial_messages(self.instructions, items)
+        if self.history is not None and _ordered(self.expected[1:-1]) != _ordered(
+            self.history
+        ):
+            raise FeedbackError("history", 0)
+        self.restorable = [
+            i for i, m in enumerate(self.expected) if "reasoning_content" in m
+        ]
+        if self.restorable and not self.refs:
+            raise FeedbackError("history", self.restorable[0])
         self.seen = history_ids(self.expected)
         self.state = "ready"
 
@@ -159,7 +303,15 @@ class DesignerSession:
             self.outputs = {}
         else:
             raise FeedbackError("history", self.turn)
-        self.intent = freeze_sdk_turn(self.expected, tools, tool_choice=choice)
+        if (
+            self.live
+            and vision.version(self.scene)
+            != self.observations[self.live]["scene_sha256"]
+        ):
+            self.invalidate()
+        self.intent = freeze_sdk_turn(
+            self.visible(self.expected), tools, tool_choice=choice
+        )
         if len(self.intent.images) > 2:
             raise FeedbackError("encoding", self.intent.images[2][0])
         self.enabled = {t.name for t in tools}
@@ -185,12 +337,24 @@ class DesignerSession:
                     i,
                 )
         self.state = "projected"
-        return messages
+        return self.visible(messages)
 
     def dispatch(self, row: dict, raw: bytes) -> None:
         if self.state != "projected" or row["decision_id"] != self.decision:
             raise FeedbackError("history", self.turn)
         check_intent(self.intent, raw)
+        vision.check_sources(self.root, row, self.expected, self.refs)
+        if (
+            self.live
+            and vision.version(self.scene)
+            != self.observations[self.live]["scene_sha256"]
+        ):
+            raise FeedbackError("history", self.turn)
+        row["designer_context"] = dict(
+            sources=deepcopy(self.refs),
+            slot=self.slot,
+            observation=self.observations.get(self.live),
+        )
         self.rid = row["request_id"]
         row["designer_intent"] = asdict(self.intent)
         row["designer_binding"] = binding(
@@ -207,7 +371,21 @@ class DesignerSession:
         (choice,) = _read_json(raw)["choices"]
         msg = choice["message"]
         self.previous = sha(raw)
+        self.refs.append(
+            dict(
+                position=len(self.expected),
+                decision_id=self.decision,
+                request_id=rid,
+                turn=self.turn,
+                response_sha256=self.previous,
+            )
+        )
         self.turn += 1
+        marker = msg.get("reasoning_content")
+        if "reasoning_content" in msg and (
+            not isinstance(marker, str) or not marker or marker != marker.strip()
+        ):
+            raise FeedbackError("echo", len(self.expected))
         if not msg.get("tool_calls"):
             if (
                 choice["finish_reason"] != "stop"
@@ -216,6 +394,14 @@ class DesignerSession:
                 or not msg["content"].strip()
             ):
                 raise FeedbackError("echo", len(self.expected))
+            if set(msg) - {
+                "role",
+                "content",
+                "reasoning_content",
+                "tool_calls",
+            } or msg.get("tool_calls") not in (None, []):
+                raise FeedbackError("echo", len(self.expected))
+            self.echo = vision.echo(msg)
             self.state = "done"
             return
         if (
@@ -224,30 +410,33 @@ class DesignerSession:
             or set(msg) - {"role", "content", "tool_calls", "reasoning_content"}
         ):
             raise FeedbackError("echo", len(self.expected))
-        marker = msg.get("reasoning_content")
-        if "reasoning_content" in msg and (
-            not isinstance(marker, str) or not marker or marker != marker.strip()
-        ):
-            raise FeedbackError("echo", len(self.expected))
         calls = validated_batch(msg, self.enabled, self.seen, len(self.expected))
         self.calls = {cid: (name, args) for cid, name, args in calls}
         self.results = {}
         self.started = set()
         self.reply = msg
-        self.echo = dict(
-            role="assistant",
-            tool_calls=[
-                dict(id=cid, type="function", function=dict(name=name, arguments=args))
-                for cid, name, args in calls
-            ],
-        )
+        from ..group_accounting import MUTATIONS
+
+        names = {name for _, name, _ in calls}
+        if ("observe_scene" in names and len(calls) != 1) or (
+            names & MUTATIONS
+            and (
+                self.stale
+                or (
+                    self.live
+                    and vision.version(self.scene)
+                    != self.observations[self.live]["scene_sha256"]
+                )
+            )
+        ):
+            raise FeedbackError("history", len(self.expected))
+        self.echo = vision.echo(msg)
         if marker is not None:
-            self.echo["reasoning_content"] = marker
             self.restorable.append(len(self.expected))
         self.state = "tools"
 
     def wrap(self, tool: Any) -> Any:
-        async def invoke(ctx: Any, arguments: str) -> str:
+        async def invoke(ctx: Any, arguments: str) -> Any:
             cid = ctx.tool_call_id
             if (
                 self.state != "tools"
@@ -256,7 +445,45 @@ class DesignerSession:
             ):
                 raise FeedbackError("result", len(self.expected))
             self.started.add(cid)
+            if tool.name == "observe_scene":
+                state = vision.version(self.scene)
+                originals = []
+
+                def capture(directory: Path) -> list[str]:
+                    urls = vision.render_urls(directory)
+                    originals.extend(urls)
+                    return urls
+
+                token = vision.CAPTURE.set(capture)
+                try:
+                    output = await tool.on_invoke_tool(ctx, arguments)
+                finally:
+                    vision.CAPTURE.reset(token)
+                urls, text = vision.callback_parts(output)
+                if originals != urls or not urls or state != vision.version(self.scene):
+                    raise FeedbackError("encoding", len(self.expected))
+                self.observations[cid] = vision.observation(
+                    self.refs[-1], cid, state, urls, text
+                )
+                self.live, self.urls, self.stale = cid, urls, False
+                self.results[cid] = text
+                return output
+            from ..group_accounting import MUTATIONS
+
+            if (
+                tool.name in MUTATIONS
+                and self.live
+                and vision.version(self.scene)
+                != self.observations[self.live]["scene_sha256"]
+            ):
+                raise FeedbackError("history", len(self.expected))
             output = await tool.on_invoke_tool(ctx, arguments)
+            if (
+                self.live
+                and vision.version(self.scene)
+                != self.observations[self.live]["scene_sha256"]
+            ):
+                self.invalidate()
             if not isinstance(output, str):
                 raise FeedbackError("result", len(self.expected) + 1)
             self.results[cid] = output
@@ -265,8 +492,10 @@ class DesignerSession:
         return replace(tool, on_invoke_tool=invoke)
 
 
-async def run_designer(decision: str, config: Any, kwargs: dict) -> Any:
-    """Use the original Runner, native tools, session and provider for one Q4 repair."""
+async def run_designer(
+    decision: str, config: Any, kwargs: dict, scene: Any = None
+) -> Any:
+    """Run a Q4 initial or repair turn without mutating shared agents or the SDK."""
     from agents import Runner, FunctionTool, ItemHelpers, OpenAIChatCompletionsModel
 
     agent = kwargs["starting_agent"]
@@ -281,6 +510,15 @@ async def run_designer(decision: str, config: Any, kwargs: dict) -> Any:
     ):
         raise FeedbackError("schema", -1)
     guard = DesignerSession(decision, agent.instructions)
+    guard.resume(kwargs.get("session"), scene)
+    if guard.history is not None and hasattr(guard.session, "wrapped_session"):
+        # Validate even the rows that are about to be masked by TurnTrimmingSession.
+        original = await guard.session.wrapped_session.get_items()
+        guard.expected = [
+            dict(content=guard.instructions, role="system")
+        ] + guard.history
+        guard.inputs(original, allow_trim=False)
+        guard.trim_verified = True
     client = model._client.with_options(max_retries=0)
 
     async def create(**options: Any) -> Any:
@@ -296,7 +534,17 @@ async def run_designer(decision: str, config: Any, kwargs: dict) -> Any:
     class Model(OpenAIChatCompletionsModel):
         async def get_response(self, **kw: Any) -> Any:
             guard.prepare(kw["tools"], kw["model_settings"].tool_choice)
-            return await super().get_response(**kw)
+            kw["input"] = guard.inputs(kw["input"])
+            response = await super().get_response(**kw)
+            events = [
+                o.model_dump(mode="json", exclude_none=True) for o in response.output
+            ]
+            actual = initial_messages(guard.instructions, events, require_user=False)[
+                1:
+            ]
+            if _ordered(actual) != _ordered([guard.echo]):
+                raise FeedbackError("echo", len(guard.expected))
+            return response
 
     own = Model(ALIAS, Client())
     events = ItemHelpers.input_to_new_input_list(deepcopy(kwargs["input"]))
@@ -317,6 +565,7 @@ async def run_designer(decision: str, config: Any, kwargs: dict) -> Any:
         result = await Runner.run(run_config=replace(config, model=own), **kwargs)
         if guard.state != "done":
             raise FeedbackError("history", guard.turn)
+        guard.commit()
         return result
     finally:
         guard.state = "closed"

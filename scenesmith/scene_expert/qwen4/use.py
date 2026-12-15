@@ -19,7 +19,7 @@ READERS = {
     "receiver": ["receiver_audit"],
     "candidate_collection": ["qwen_reply_review"],
 }
-PROPOSAL = "5b53d1e4dba02042b3f9a2e1474b6081bbda529f3d7eb9794d9fdbdcb42a073d"
+PROPOSAL = "c756e7125daf0bc0b2a4251042a913d8b889c45a76b755a61655fcf84265e9b6"
 
 
 def development(plan: dict) -> bool:

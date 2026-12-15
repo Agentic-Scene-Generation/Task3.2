@@ -223,10 +223,11 @@ def _feedback(rows: list, results: dict, *, outbound: list | None = None) -> Non
         if outbound is not None:
             turns = outbound[cursor : cursor + len(block)]
             verify_exchange(
-                [read_intent(record) for record, _ in turns],
-                [raw for _, raw in turns],
+                [read_intent(entry[0]) for entry in turns],
+                [entry[1] for entry in turns],
                 [r["assistant"] for r in block],
                 returns,
+                slots=[entry[2] if len(entry) == 3 else None for entry in turns],
             )
         else:
             for i, row in enumerate(block[:-1]):
@@ -269,6 +270,12 @@ def verify_dispatches(
         else:
             positions = []
         ordinal = turn
+        slot = None
+        if "designer_context" in dispatch:
+            from .observation import replay
+
+            positions = sorted(replay(run, dispatch, row["prompt"]))
+            slot = dispatch["designer_context"]["slot"]
         sealed = dispatch.get("designer_binding", {})
         restored = sealed.get("projected", [])
         if (
@@ -292,7 +299,7 @@ def verify_dispatches(
         wire = verified_bytes(
             run / dispatch["request_body"]["path"], row["request_sha256"]
         )
-        outbound.append((dispatch["designer_intent"], wire))
+        outbound.append((dispatch["designer_intent"], wire, slot))
         previous = row
     _feedback(rows, results, outbound=outbound)
 
@@ -405,12 +412,31 @@ def reviewed_q4(
     require(index == report["index"], "foreign Worker inventory")
     rows = []
     dispatches = []
+    from ..slow_memory.repair_policy import designer_route
+
+    continuous = any(
+        r["path"].endswith("/qwen4/observation.py")
+        for r in plan.get("source_files", [])
+    )
     for entry in index:
-        if target(entry["stage"], entry["role"], entry["event"]):
+        if target(entry["stage"], entry["role"], entry["event"]) or (
+            continuous and designer_route(entry)
+        ):
             rid = entry["request_id"]
             dispatch = _json(app / f"{rid}.dispatch.json")
             received = _json(app / f"{rid}.response.json")
-            row = read_call(run, dispatch, received, audit_attempts=True)
+            if continuous:
+                require(
+                    "designer_context" in dispatch
+                    and all(
+                        dispatch[k] == entry[k]
+                        for k in ("stage", "role", "event", "decision_id")
+                    ),
+                    "missing Designer context",
+                )
+            row = read_call(
+                run, dispatch, received, audit_attempts=True, q4_initial=continuous
+            )
             require(
                 row["response_sha256"] == entry["response_sha256"]
                 and row["request_sha256"] == entry["request_sha256"]
@@ -426,7 +452,7 @@ def reviewed_q4(
         f"q4_edits/{case}/{row['decision_id']}.{_digest(a['id'])}.edit.json"
         for row in rows
         for a in row["actions"]
-        if a["name"] in MUTATIONS
+        if not row.get("initial_audit_only") and a["name"] in MUTATIONS
     }
     require(
         writes == {path for path in expected if path.startswith("q4_edits/")},
@@ -444,7 +470,7 @@ def reviewed_q4(
         _feedback(rows, results)
     else:
         verify_dispatches(run, rows, dispatches, results, launch)
-    return rows
+    return [row for row in rows if not row.get("initial_audit_only")]
 
 
 def seal_bank(

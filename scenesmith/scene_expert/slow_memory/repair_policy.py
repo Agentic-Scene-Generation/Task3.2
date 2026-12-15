@@ -64,13 +64,21 @@ def store_body(root: Path, case: str, request_id: str, kind: str, body: bytes) -
     }
 
 
+def designer_route(row: dict) -> bool:
+    """Bind initial Q4 turns too, without changing the repair-only policy target."""
+    return (row["stage"] == "furniture" and row["role"] == "designer"
+            and row["event"] in ("request_initial_design", "request_design_change"))
+
+
 def capture_request(root: Path, policy: dict, row: dict, request) -> None:
     expected = model_for(policy, row["stage"], row["role"], row["event"])
     body = json.loads(request.content)
     if body.get("model") != expected:
         raise ValueError("repair protocol wire model differs from the assigned role")
     row.update(repair_policy_schema=SCHEMA, requested_model=expected)
-    if target(row["stage"], row["role"], row["event"]):
+    if target(row["stage"], row["role"], row["event"]) or (
+        request.extensions.get("q4_dispatch") is row and designer_route(row)
+    ):
         if (
             not request.url.path.endswith("/chat/completions")
             or body.get("stream")

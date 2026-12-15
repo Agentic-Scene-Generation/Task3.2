@@ -7,7 +7,7 @@
     "path": "tmp/sceneexpert_loop/unsigned_hard_observation_v3/remaining.json",
     "sha256": "8a6f6da4e7525d60e2ef834bdd34ca8e05f3c8090ac8b592c71d4a0cefa18b70"
   },
-  "proposal_sha256": "9c5fa78318434f3a5707076357b864225ea575ee422c17321055a3cc94028e12",
+  "proposal_sha256": "ad8e15516a4fad943047d853ec30b09330bc033065cb56b13b853311797e032f",
   "entries": [
     {
       "case_id": "461",
@@ -24,7 +24,7 @@
         1,
         1
       ],
-      "attempt_id": "a_preview_461_v1",
+      "attempt_id": "a_preview_461_v2",
       "split": null,
       "training": false,
       "official_test": false,
@@ -32,15 +32,18 @@
       "raw_row_sha256": "386f12dafc0425f2c5ea5af02b4157c41a028879aa6bdf58825f2155aa53ded4",
       "excluded": {
         "sceneeval500": [
-          473,
-          478,
           179,
           325,
-          334
+          334,
+          473,
+          474,
+          478
         ],
         "extended": [
           132,
-          133
+          133,
+          134,
+          147
         ]
       }
     }

@@ -132,19 +132,22 @@ async def _invoke_routed_agent(
         owner.logger.output_dir, stage=owner.agent_type.value, role=role, event=event
     ) as decision_id:
         if (os.getenv("SCENEEXPERT_NATURAL_VISIT_ROOT") and owner.agent_type.value == "furniture"
-                and role == "designer" and event == "request_design_change"):
+                and role == "designer" and event in ("request_initial_design", "request_design_change")):
             from scenesmith.scene_expert.slow_memory.repair_edits import journal_edits
             root = Path(os.environ["SCENEEXPERT_ROUTING_CAPTURE_ROOT"])
             launch = json.loads((root / "policy_run_receipt.json").read_bytes())
             case = launch["target"]["case_id"]
-            runner_kwargs["starting_agent"] = journal_edits(
-                runner_kwargs["starting_agent"], getattr(owner, "scene", None),
-                root / "application_dispatch" / case, decision_id,
-            )
+            if event == "request_design_change":
+                runner_kwargs["starting_agent"] = journal_edits(
+                    runner_kwargs["starting_agent"], getattr(owner, "scene", None),
+                    root / "application_dispatch" / case, decision_id,
+                )
             if "q4_visit" in launch:
                 from scenesmith.scene_expert.qwen4.designer_session import run_designer
 
-                return await run_designer(decision_id, run_config, runner_kwargs), decision_id
+                return await run_designer(
+                    decision_id, run_config, runner_kwargs, getattr(owner, "scene", None)
+                ), decision_id
         return await Runner.run(run_config=run_config, **runner_kwargs), decision_id
 
 

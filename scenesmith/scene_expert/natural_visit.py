@@ -410,6 +410,10 @@ def required_sources(plan: dict) -> set[str]:
             f"scenesmith/scene_expert/qwen4/{name}"
             for name in ("visit.py", "designer_feedback.py", "designer_session.py", "designer_intent.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
         )
+        required.update({"scenesmith/scene_expert/qwen4/observation.py",
+                         "scenesmith/furniture_agents/tools/vision_tools.py",
+                         "scenesmith/scene_expert/native_completion.py",
+                         "scenesmith/agent_utils/intra_turn_image_filter.py"})
     if dev or {"use_purpose", "use_review", "allowed_consumers"}.intersection(plan):
         required.add("scenesmith/scene_expert/qwen4/use.py")
     if dev:

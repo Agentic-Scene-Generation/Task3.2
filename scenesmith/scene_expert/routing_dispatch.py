@@ -121,8 +121,8 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)
     if "q4_visit" in launch:
-        from .slow_memory.repair_policy import target
-        if target(row["stage"], row["role"], row["event"]):
+        from .slow_memory.repair_policy import designer_route
+        if designer_route(row):
             from .qwen4.designer_session import ACTIVE
             session = ACTIVE.get()
             if session is None:

@@ -170,11 +170,17 @@ class VisionTools:
         # Collect images and return them directly.
         outputs: list[ToolOutputImage | ToolOutputText] = []
 
-        for img_path in sorted(images_dir.glob("*.png")):
-            img_base64 = encode_image_to_base64(img_path)
-            outputs.append(
-                ToolOutputImage(image_url=f"data:image/png;base64,{img_base64}")
-            )
+        from scenesmith.scene_expert.qwen4.observation import CAPTURE
+
+        capture = CAPTURE.get()
+        if capture is not None:
+            outputs.extend(ToolOutputImage(image_url=url) for url in capture(images_dir))
+        else:
+            for img_path in sorted(images_dir.glob("*.png")):
+                img_base64 = encode_image_to_base64(img_path)
+                outputs.append(
+                    ToolOutputImage(image_url=f"data:image/png;base64,{img_base64}")
+                )
 
         # Add confirmation message.
         num_images = len(outputs)

@@ -236,6 +236,8 @@ def verify_exchange(
     requests: list[bytes],
     assistants: list[dict],
     returns: list[dict[str, str]],
+    *,
+    slots: list[int | None] | None = None,
 ) -> list[dict]:
     """Compare a complete isolated decision with independently frozen per-turn inputs."""
     if not requests or not len(intents) == len(requests) == len(assistants) == len(
@@ -251,6 +253,10 @@ def verify_exchange(
             messages = body["messages"]
         except (KeyError, TypeError, ValueError, RecursionError):
             raise FeedbackError("history", -1) from None
+        # Remove only the independently replayed visual projection for prefix
+        # comparison. check_intent below still validates the unmodified bytes.
+        if slots is not None and slots[i] is not None:
+            messages.pop(slots[i])
         if not isinstance(returns[i], dict):
             raise FeedbackError("result", -1)
         receipt = {}

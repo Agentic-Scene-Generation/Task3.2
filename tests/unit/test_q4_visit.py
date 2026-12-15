@@ -271,25 +271,21 @@ async def _route(endpoint, p, s, cfg):
             return did
 
         async def initial():
-            with routing.routed_invocation(
-                p.parent,
-                stage="furniture",
-                role="designer",
-                event="request_initial_design",
-            ):
-                async with httpx.AsyncClient(
-                    event_hooks=routing.async_dispatch_hooks(), trust_env=False
-                ) as http:
-                    reply = await http.post(
-                        endpoint + "/chat/completions",
-                        json=dict(
-                            model=q.ALIAS,
-                            messages=[dict(role="user", content="fixture initial")],
-                            stream=False,
-                            **q.chat_template_kwargs_from_effort("low", q.ALIAS),
-                        ),
-                    )
-                    reply.raise_for_status()
+            result, _ = await _invoke_routed_agent(
+                owner, role="designer", event="request_initial_design",
+                run_config=RunConfig(
+                    model_provider=OpenAIProvider(openai_client=client, use_responses=False),
+                    tracing_disabled=True,
+                ),
+                starting_agent=Agent(
+                    name="Designer", instructions="fixture initial", tools=tools,
+                    model=q.ALIAS, model_settings=ModelSettings(
+                        extra_body=q.chat_template_kwargs_from_effort("low", q.ALIAS)
+                    ),
+                ),
+                input="Inspect the room.", max_turns=1,
+            )
+            assert result.final_output == "stop"
 
         owner._request_initial_design_impl = initial
         owner._request_design_change_impl = request
