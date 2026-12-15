@@ -120,6 +120,15 @@ def _begin(root: Path, launch: dict, request: Any, context: dict | None) -> None
     if "repair_policy" in launch:
         from scenesmith.scene_expert.slow_memory.repair_policy import capture_request
         capture_request(root, launch["repair_policy"], row, request)
+    if "q4_visit" in launch:
+        from .slow_memory.repair_policy import target
+        if target(row["stage"], row["role"], row["event"]):
+            from .qwen4.designer_session import ACTIVE
+            session = ACTIVE.get()
+            if session is None:
+                raise ValueError("missing Q4 Designer session")
+            session.dispatch(row, request.content)
+            request.extensions["designer_session"] = session
     _write(root, row["case_id"], request_id, "dispatch", row)
     observer = REPAIR_OBSERVER.get()
     if observer is not None:
@@ -155,6 +164,11 @@ def _respond(root: Path, response: Any) -> None:
                 **extra,
             },
         )
+
+        if session := response.request.extensions.get("designer_session"):
+            if response.status_code != 200:
+                raise ValueError("unsuccessful Q4 response")
+            session.receive(request_id, response.content)
 
 
 def async_dispatch_hooks() -> dict:

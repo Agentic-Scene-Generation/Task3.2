@@ -1,4 +1,4 @@
-"""Read-only preview of unsigned development additions. Never a launch or split."""
+"""Unsigned preview of unsigned development additions. Never a launch or split."""
 
 from __future__ import annotations
 
@@ -179,11 +179,133 @@ def unsigned_development(root: Path) -> dict:
             model=ALIAS,
             bundle_sha256=BUNDLE_SHA,
             template_sha256=TEMPLATE_SHA,
-            designer_effort=effort("furniture","designer"),
+            designer_effort=effort("furniture", "designer"),
             preserve_thinking=True,
         ),
-        render=dict(engine="EEVEE", resolution=1536, samples=4, views=["top","side"]),
+        render=dict(engine="EEVEE", resolution=1536, samples=4, views=["top", "side"]),
     )
+
+
+def prepare_development(history: Path, processor_tree: Path, destination: Path) -> dict:
+    """Build unsigned 461 materials in a new directory, never a launch or approval."""
+    from ..bank_admission import BANK_FILES, verify_bank_bytes
+    from ..memory.store import FastMemoryStore
+    from ..replay_provenance import bound_json
+    from ..slow_memory.repair_index import preregister, preflight_semantics
+    from ..slow_memory.repair_policy import SCHEMA, model_for
+    from ..slow_memory.paired import digest
+    from . import contract as q, processor, protection, visit
+
+    plan = unsigned_development(history)
+    target = plan["target"]
+    require(
+        target["case_id"] == "461"
+        and target["purpose"] == "paired_engineering_only"
+        and target["training"] is False
+        and target["parent_sha256"] is None,
+        "not the registered engineering control",
+    )
+    (row,) = [
+        r for r in official_rows(history / SOURCE) if r["ID"] == target["case_id"]
+    ]
+    require(row_sha256(row) == target["raw_row_sha256"], "wrong original annotation")
+    prompt = row["Description"]
+    baseline = bound_json(history, protection.BASELINE, "observation schema")
+    spec = baseline["repair_observation"]
+    spec["template_sha256"] = q.TEMPLATE_SHA
+    spec["protections"] = [
+        "door_clearance",
+        "navigable_access",
+        "inside_room",
+        "no_new_collision",
+        "tool_chest_against_back_wall_close_to_door",
+        "stool_in_front_of_workbench",
+        "low_shelf_beside_stool",
+        "no_regression_of_established_relations",
+    ]
+    pred = spec["semantics"]["primary"]["predicate"]
+    pred["subjects"]["category"] = "workbench"
+    pred["targets"]["category"] = "window"
+    observation = preregister(
+        spec, prompt, {"primary": ["workbench positioned near a small window"]}
+    )
+    preflight_semantics(observation, prompt)
+    require(
+        observation["prompt_sha256"] == target["prompt_sha256"],
+        "wrong development prompt",
+    )
+    compat = "q4_processor/tokenizer-compat"
+    mapping = processor.verify(processor_tree, compat)
+    mapping.update(template_sha256=q.TEMPLATE_SHA)
+    destination.mkdir(exist_ok=False)
+    bank = destination / "cold"
+    bank.mkdir()
+    FastMemoryStore(str(bank))
+    hashes = {name: q.file_sha(bank / name) for name in BANK_FILES}
+    verify_bank_bytes(bank, hashes)
+    require(
+        all(not (bank / n).stat().st_size for n in hashes if n != "manifest.json"),
+        "nonempty cold bank",
+    )
+    (projector,) = [
+        p["sha256"] for p in q.bundle()["parts"] if p["role"] == "projection"
+    ]
+    policy = dict(
+        schema=SCHEMA,
+        condition="base",
+        base_model=q.ALIAS,
+        base_sha256=q.BUNDLE_SHA,
+        processor_sha256=mapping["processor_sha256"],
+        fast_sha256=digest(hashes),
+        mmproj_sha256=projector,
+    )
+    require(
+        model_for(policy, "furniture", "designer", "request_design_change") == q.ALIAS,
+        "policy drift",
+    )
+    path = destination / "behavior.json"
+    with path.open("x", encoding="utf-8") as f:
+        json.dump(policy, f, sort_keys=True)
+    ref = dict(path=path.name, sha256=q.file_sha(path))
+    require(
+        bound_json(destination, ref, "unsigned behavior") == policy, "unreadable policy"
+    )
+    plan.update(
+        behavior_policy=ref,
+        policy_content_sha256=row_sha256(policy),
+        memory_dir=bank.name,
+        memory_sha256=hashes,
+        budget=baseline["budget"],
+        processor_path=compat,
+        inclusion_probability=target["inclusion_probability"],
+        repair_observation=observation,
+        checks=dict(
+            returned=["workbench_near_small_window", *observation["protections"]],
+            final=[
+                "all_original_counts_attributes_relations",
+                "workbench_near_small_window",
+                "pegboard_above_workbench",
+                "hammer_and_screwdriver_side_by_side_on_workbench",
+                "nails_and_paint_on_low_shelf",
+                "fluorescent_light_on_ceiling",
+                "no_severe_scene_damage",
+                "furniture_preserved",
+                *observation["protections"],
+            ],
+        ),
+    )
+    plan["q4_visit"].update(
+        schema=visit.VERSION,
+        profile=q.profile(),
+        views=["top", "side"],
+        render=dict(engine="EEVEE", pixels=1536, samples=4),
+        stage_budget=visit._budget(),
+        attempts=1,
+        mapping=mapping,
+    )
+    with (destination / "unsigned.json").open("x", encoding="utf-8") as f:
+        json.dump(plan, f, ensure_ascii=False, indent=2)
+    return plan
 
 
 if __name__ == "__main__":

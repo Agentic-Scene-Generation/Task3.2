@@ -238,6 +238,65 @@ def _feedback(rows: list, results: dict, *, outbound: list | None = None) -> Non
         cursor += len(block)
 
 
+def verify_dispatches(
+    run: Path, rows: list, dispatches: list, results: dict, launch: dict
+) -> None:
+    """Rebind each dispatch to its attempt, prior raw reply and independent SDK returns."""
+    from ..prospective_sources import verified_bytes
+    from .designer_session import binding
+    from .designer_feedback import FeedbackError, _ordered
+
+    outbound = []
+    previous = None
+    positions = []
+    ordinal = -1
+    for row, dispatch in zip(rows, dispatches, strict=True):
+        rid = row["request_id"]
+        did = row["decision_id"]
+        turn = 0
+        outputs = {}
+        prior_sha = None
+        if previous and previous["decision_id"] == did:
+            turn = ordinal + 1
+            prior_sha = previous["response_sha256"]
+            outputs = {
+                a["id"]: results[did, a["id"]]
+                for a in previous["actions"]
+                if (did, a["id"]) in results
+            }
+            if "reasoning_content" in previous["assistant"]:
+                positions.append(len(previous["prompt"]))
+        else:
+            positions = []
+        ordinal = turn
+        sealed = dispatch.get("designer_binding", {})
+        restored = sealed.get("projected", [])
+        if (
+            not dispatch.get("designer_intent")
+            or any(
+                dispatch[k] != launch[k]
+                for k in ("plan_sha256", "arm", "job_uid", "worker_uid")
+            )
+            or dispatch["case_id"] != launch["target"]["case_id"]
+            or dispatch["decision_id"] != did
+            or dispatch["request_id"] != rid
+            or dispatch["request_sha256"] != row["request_sha256"]
+            or restored != sorted(set(restored))
+            or not set(restored).issubset(positions)
+            or _ordered(sorted(sealed.items()))
+            != _ordered(
+                sorted(binding(dispatch, turn, prior_sha, outputs, restored).items())
+            )
+        ):
+            raise FeedbackError("history", turn)
+        wire = verified_bytes(
+            run / dispatch["request_body"]["path"], row["request_sha256"]
+        )
+        outbound.append((dispatch["designer_intent"], wire))
+        previous = row
+    _feedback(rows, results, outbound=outbound)
+
+
 def reviewed_q4(
     run: Path, launch: dict, report: dict, assignment: dict, policy: dict
 ) -> list:
@@ -345,7 +404,7 @@ def reviewed_q4(
     )
     require(index == report["index"], "foreign Worker inventory")
     rows = []
-    outbound = None if launch["source"] == "engineering_control" else []
+    dispatches = []
     for entry in index:
         if target(entry["stage"], entry["role"], entry["event"]):
             rid = entry["request_id"]
@@ -358,12 +417,7 @@ def reviewed_q4(
                 and [a["id"] for a in row["actions"]] == entry["call_ids"],
                 "Q4 payload drift",
             )
-            if outbound is not None:
-                # dispatch is sealed by application_artifact_sha256. read_call verified
-                # the relative path. Never synthesize the absent intent from the wire.
-                from ..prospective_sources import verified_bytes
-                wire = verified_bytes(run / dispatch["request_body"]["path"], row["request_sha256"])
-                outbound.append((dispatch.get("designer_intent"), wire))
+            dispatches.append(dispatch)
             rows.append(row)
     from ..group_accounting import MUTATIONS
     from ..slow_memory.repair_edits import _digest
@@ -378,7 +432,18 @@ def reviewed_q4(
         writes == {path for path in expected if path.startswith("q4_edits/")},
         "missing or extra Q4 edit",
     )
-    _feedback(rows, native_tool_results(rows, run, case, require_sdk=True), outbound=outbound)
+    results = native_tool_results(rows, run, case, require_sdk=True)
+    # The historical simulator had no send guard. Only its old source manifest
+    # may omit both records. All real visits and all upgraded receipts are strict.
+    legacy = launch["source"] == "engineering_control" and not any(
+        r["path"].endswith("/designer_session.py") for r in plan.get("source_files", [])
+    )
+    if legacy and all(
+        "designer_intent" not in d and "designer_binding" not in d for d in dispatches
+    ):
+        _feedback(rows, results)
+    else:
+        verify_dispatches(run, rows, dispatches, results, launch)
     return rows
 
 

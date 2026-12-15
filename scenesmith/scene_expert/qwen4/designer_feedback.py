@@ -181,6 +181,56 @@ def check_intent(intent: "TurnIntent", raw: bytes) -> dict:
     return checked
 
 
+def history_ids(messages: list[dict]) -> set[str]:
+    """Require every historical batch to close in issue order before a new turn."""
+    seen: set[str] = set()
+    pending = []
+    for i, message in enumerate(messages):
+        try:
+            role = message["role"]
+            if pending:
+                if (
+                    role != "tool"
+                    or message["tool_call_id"] != pending.pop()
+                    or not isinstance(message["content"], str)
+                    or not message["content"].strip()
+                    or message.get("tool_calls")
+                ):
+                    raise FeedbackError("history", i)
+            elif role == "tool":
+                raise FeedbackError("history", i)
+            elif message.get("tool_calls"):
+                if role != "assistant":
+                    raise FeedbackError("history", i)
+                ids = [_call(c)[0] for c in message["tool_calls"]]
+                if len(ids) != len(set(ids)) or seen.intersection(ids):
+                    raise FeedbackError("history", i)
+                seen.update(ids)
+                pending = ids[::-1]
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise FeedbackError("history", i) from None
+    if pending:
+        raise FeedbackError("history", len(messages))
+    return seen
+
+
+def validated_batch(
+    reply: dict, enabled: set[str], seen: set[str], position: int
+) -> list:
+    """Validate the full batch before exposing any single action to a callback."""
+    try:
+        _, calls = _echo(reply)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise FeedbackError("echo", position) from None
+    if any(name not in enabled for _, name, _ in calls):
+        raise FeedbackError("schema", position)
+    ids = [cid for cid, _, _ in calls]
+    if len(ids) != len(set(ids)) or seen.intersection(ids):
+        raise FeedbackError("echo", position)
+    seen.update(ids)
+    return calls
+
+
 def verify_exchange(
     intents: list,
     requests: list[bytes],
@@ -209,6 +259,8 @@ def verify_exchange(
                 prior, assistants[i - 1], messages, returns[i - 1]
             )
         checked = check_intent(intents[i], raw)
+        if i == 0:
+            seen = history_ids(messages)
         reply = assistants[i]
         if not isinstance(reply, dict) or reply.get("role") != "assistant":
             raise FeedbackError("echo", len(messages))
@@ -230,17 +282,8 @@ def verify_exchange(
             ):
                 raise FeedbackError("echo", len(messages))
         else:
-            try:
-                _, calls = _echo(reply)
-            except (ValueError, TypeError, KeyError, RecursionError):
-                raise FeedbackError("echo", len(messages)) from None
             enabled = {tool["function"]["name"] for tool in body["tools"]}
-            for cid, name, _ in calls:
-                if name not in enabled:
-                    raise FeedbackError("schema", len(messages))
-                if cid in seen:
-                    raise FeedbackError("echo", len(messages))
-                seen.add(cid)
+            validated_batch(reply, enabled, seen, len(messages))
         report.append(
             dict(
                 transition=receipt,

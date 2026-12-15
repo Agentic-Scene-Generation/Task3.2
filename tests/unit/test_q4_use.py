@@ -300,6 +300,20 @@ def check_reference(root, launch, sample, replay, pin):
         terminal_sha256=pin,
     )
     ref = reply_reference(**params)
+    from scenesmith.scene_expert.qwen4.candidates import _check_reviewed_call
+
+    call, = sample["calls"]
+    _check_reviewed_call(call, ref)
+    for key in ("assistant", "tools", "actions"):
+        changed_call = deepcopy(call)
+        if key == "assistant":
+            changed_call[key]["tool_calls"][0]["function"]["arguments"] += " "
+        elif key == "tools":
+            changed_call[key][0] = dict(reversed(list(changed_call[key][0].items())))
+        else:
+            changed_call[key][0]["arguments"]["x"] += 1
+        with pytest.raises(ValueError):
+            _check_reviewed_call(changed_call, ref)
     assert (
         ref["schema"] == "scenersi.q4.fixture_reference.v1" and ref["action_count"] == 2
     )

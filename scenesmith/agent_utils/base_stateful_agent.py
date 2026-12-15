@@ -141,6 +141,10 @@ async def _invoke_routed_agent(
                 runner_kwargs["starting_agent"], getattr(owner, "scene", None),
                 root / "application_dispatch" / case, decision_id,
             )
+            if "q4_visit" in launch:
+                from scenesmith.scene_expert.qwen4.designer_session import run_designer
+
+                return await run_designer(decision_id, run_config, runner_kwargs), decision_id
         return await Runner.run(run_config=run_config, **runner_kwargs), decision_id
 
 
