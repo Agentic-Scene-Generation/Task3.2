@@ -193,6 +193,37 @@ class TestHistoryProbe(unittest.TestCase):
                     p, events, prompt, urls, prefix_sha256=pin, trial=trial
                 )
 
+            for name, change in [
+                (
+                    "shared_tool_description",
+                    lambda a, f: f.update(description="Side only."),
+                ),
+                ("shared_strict_flag", lambda a, f: f.update(strict=False)),
+                (
+                    "shared_property_order",
+                    lambda a, f: f["parameters"].update(
+                        properties=dict(reversed(f["parameters"]["properties"].items()))
+                    ),
+                ),
+                (
+                    "shared_required_order",
+                    lambda a, f: f["parameters"]["required"].reverse(),
+                ),
+                ("shared_sampling", lambda a, f: a.update(temperature=1.5)),
+                (
+                    "shared_template",
+                    lambda a, f: a["chat_template_kwargs"].update(
+                        preserve_thinking=False
+                    ),
+                ),
+                ("shared_unknown", lambda a, f: a.update(custom_option=True)),
+                ("shared_tool_choice", lambda a, f: a.update(tool_choice="auto")),
+                ("extra_tool", lambda a, f: a["tools"].append(a["tools"][0])),
+            ]:
+                bad = copy.deepcopy(pairs)
+                for req, _ in bad:
+                    change(req, req["tools"][0]["function"])
+                reject(name, lambda bad=bad: verify(bad))
             reject("missing_request", lambda: verify(pairs[:1]))
             reject("reversed_turns", lambda: verify(pairs[::-1]))
             reject("extra_request", lambda: verify(pairs + pairs[:1]))
@@ -225,6 +256,34 @@ class TestHistoryProbe(unittest.TestCase):
                 bad[1][0]["messages"][:-2] = copy.deepcopy(bad[0][0]["messages"])
                 reject(name, lambda bad=bad: verify(bad))
             for name, change in [
+                (
+                    "extra_assistant_text",
+                    lambda p: p[1][0]["messages"][-2].update(content="extra"),
+                ),
+                (
+                    "extra_reasoning",
+                    lambda p: p[0][1]["choices"][0]["message"].update(
+                        reasoning_content="hidden"
+                    ),
+                ),
+                (
+                    "extra_echo_field",
+                    lambda p: p[1][0]["messages"][-2].update(refusal=None),
+                ),
+                (
+                    "extra_tool_field",
+                    lambda p: p[1][0]["messages"][-1].update(name="other"),
+                ),
+                (
+                    "extra_final_field",
+                    lambda p: p[1][1]["choices"][0]["message"].update(audio={}),
+                ),
+                (
+                    "one_turn_tool_change",
+                    lambda p: p[0][0]["tools"][0]["function"].update(
+                        description="changed"
+                    ),
+                ),
                 (
                     "wrong_schema",
                     lambda p: p[0][0]["tools"][0]["function"]["parameters"][

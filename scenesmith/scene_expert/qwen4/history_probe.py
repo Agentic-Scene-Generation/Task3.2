@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .audit import read_ordered
-from .contract import ALIAS, check_request, digest, require, sha
+from .contract import ALIAS, ARGS, TEMPLATE_SHA, check_request, digest, require, sha
 from .probe import check_loop
 
 # Independent expectation for the unmodified, read-only calibration agent.
@@ -16,6 +16,50 @@ INSTRUCTIONS = (
     "read-only verification tool once before deciding on a repair. "
     "After verification, return a concise public repair recommendation."
 )
+
+
+def ordered_sha(value: object) -> str:
+    """Bind JSON member order, array order and scalar types, independent of spacing."""
+    return sha(
+        json.dumps(
+            value, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode()
+    )
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate JSON member")
+    return result
+
+
+def _intent(turn: int) -> dict:
+    """Mirror the pinned verify_views SDK declaration before seeing a request.
+
+    Auto is explicit only on the initial turn. No per-request sampling overrides
+    are allowed. Server defaults are bound separately, never inferred from output.
+    """
+    parameters = {
+        "properties": {
+            key: {"title": key.title(), "type": "integer"} for key in ("top", "side")
+        },
+        "required": ["top", "side"],
+        "title": "verify_views_args",
+        "type": "object",
+        "additionalProperties": False,
+    }
+    function = {
+        "name": "verify_views",
+        "description": "Read the two supplied observations by zero-based top and side indices.",
+        "parameters": parameters,
+        "strict": True,
+    }
+    return {
+        "model": ALIAS,
+        **({"tool_choice": "auto"} if turn == 0 else {}),
+        "tools": [{"type": "function", "function": function}],
+        "chat_template_kwargs": {"reasoning_effort": "off", "preserve_thinking": True},
+    }
 
 
 def history_items(raw: bytes, expected_sha256: str) -> list[dict]:
@@ -42,7 +86,7 @@ def _messages(events: list[dict]) -> list[dict]:
         and first["content"].strip(),
         "invalid first observation",
     )
-    result = [first]
+    result = [{"role": "user", "content": first["content"]}]
     seen = set()
     for call, answer in zip(events[1::2], events[2::2], strict=True):
         cid = call["call_id"]
@@ -68,7 +112,7 @@ def _messages(events: list[dict]) -> list[dict]:
             [
                 {
                     "role": "assistant",
-                    "tool_calls": [{"type": "function", "id": cid, "function": fn}],
+                    "tool_calls": [{"id": cid, "type": "function", "function": fn}],
                 },
                 {"role": "tool", "tool_call_id": cid, "content": answer["output"]},
             ]
@@ -88,7 +132,11 @@ def freeze_prefix(events: list[dict], prompt: str, urls: list[str]) -> dict:
         "missing distinct views or prompt",
     )
     return {
-        "schema": "scenersi.q4.history_probe.v1",
+        "schema": "scenersi.q4.history_probe.v2",
+        "intent_sha256": ordered_sha([_intent(0), _intent(1)]),
+        "instructions_sha256": sha(INSTRUCTIONS.encode()),
+        "server_args_sha256": ordered_sha(ARGS),
+        "template_sha256": TEMPLATE_SHA,
         "events_sha256": digest(events),
         "prompt_sha256": sha(prompt.encode()),
         "views": views,
@@ -126,7 +174,7 @@ def verify_turns(
     require(
         len(messages) == len(expected) + 2
         and messages[0] == {"role": "system", "content": INSTRUCTIONS}
-        and messages[1:-1] == expected,
+        and ordered_sha(messages[1:-1]) == ordered_sha(expected),
         "history omitted, reordered or modified",
     )
     expected_content = [{"type": "text", "text": prompt}] + [
@@ -134,39 +182,44 @@ def verify_turns(
         for url in urls
     ]
     require(
-        messages[-1] == {"role": "user", "content": expected_content},
+        ordered_sha(messages[-1])
+        == ordered_sha({"role": "user", "content": expected_content}),
         "changed current observation",
     )
     require(follow["messages"][:-2] == messages, "history changed on feedback")
-    (tool,) = first["tools"]
-    require(
-        tool["type"] == "function" and tool["function"]["name"] == "verify_views",
-        "unexpected tool",
-    )
-    params = tool["function"]["parameters"]
-    require(
-        params["type"] == "object"
-        and set(params["required"]) == set(params["properties"]) == {"top", "side"}
-        and all(v["type"] == "integer" for v in params["properties"].values())
-        and params.get("additionalProperties") is False,
-        "invalid view tool schema",
-    )
-    for request, response in exchanges:
+    for i, (request, response) in enumerate(exchanges):
+        intent = _intent(i)
+        require(
+            list(request) == ["messages", *intent]
+            and ordered_sha({k: v for k, v in request.items() if k != "messages"})
+            == ordered_sha(intent),
+            "ordered SDK settings changed",
+        )
         check_request(request, "calibration", "calibration")
         require(
-            response["model"] == ALIAS
+            set(response) == {"id", "created", "object", "model", "choices"}
+            and response["object"] == "chat.completion"
+            and response["model"] == ALIAS
             and len(response["choices"]) == 1
+            and set(response["choices"][0]) == {"index", "message", "finish_reason"}
+            and response["choices"][0]["index"] == 0
             and response["choices"][0]["message"]["role"] == "assistant",
             "wrong actor",
         )
-    (call,) = action["choices"][0]["message"]["tool_calls"]
+    assistant = action["choices"][0]["message"]
+    (call,) = assistant["tool_calls"]
     require(
-        call["type"] == "function"
+        set(call) == {"id", "type", "function"}
+        and set(call["function"]) == {"name", "arguments"}
+        and call["type"] == "function"
         and isinstance(call["id"], str)
         and call["id"].strip()
         and call["id"] not in {e["call_id"] for e in events[1::2]}
-        and digest(json.loads(call["function"]["arguments"]))
-        == digest({"top": 0, "side": 1}),
+        and isinstance(call["function"]["arguments"], str)
+        and ordered_sha(
+            json.loads(call["function"]["arguments"], object_pairs_hook=_unique)
+        )
+        == ordered_sha({"top": 0, "side": 1}),
         "reused call or incorrect arguments",
     )
     receipt = json.dumps(
@@ -182,7 +235,42 @@ def verify_turns(
         and sha(final.encode()) == trial["answer_sha256"],
         "invalid execution or terminal artifact",
     )
-    require(follow["messages"][-2]["tool_calls"] == [call], "action echo changed")
+    # Only null and omitted content are interchangeable in this no-text fixture.
+    require(
+        set(assistant) <= {"role", "content", "tool_calls"}
+        and assistant.get("content") is None,
+        "unexpected assistant content",
+    )
+    # SDK serializes the call envelope as id, type, function even if the
+    # server emitted type first. Keep raw argument text and ID unchanged.
+    echo_call = {
+        "id": call["id"],
+        "type": "function",
+        "function": {
+            "name": "verify_views",
+            "arguments": call["function"]["arguments"],
+        },
+    }
+    msg = follow["messages"][-2]
+    require(
+        msg.get("content") is None
+        and ordered_sha({k: v for k, v in msg.items() if k != "content"})
+        == ordered_sha({"role": "assistant", "tool_calls": [echo_call]}),
+        "incomplete or altered assistant echo",
+    )
+    require(
+        set(stop["choices"][0]["message"]) == {"role", "content"},
+        "unexpected terminal fields",
+    )
+    require(
+        follow["messages"][-1]
+        == {"role": "tool", "tool_call_id": call["id"], "content": receipt},
+        "unexpected tool result fields",
+    )
+    require(
+        ordered_sha(follow["messages"][:-2]) == ordered_sha(messages),
+        "changed member order in feedback",
+    )
     check_loop(exchanges, urls, receipt, final)
     return {
         "prefix_sha256": prefix_sha256,
@@ -190,6 +278,7 @@ def verify_turns(
             {
                 "messages": len(req["messages"]),
                 "input_sha256": digest(req),
+                "ordered_input_sha256": ordered_sha(req),
                 "output_sha256": digest(resp),
             }
             for req, resp in exchanges
@@ -264,7 +353,7 @@ def read_probe(
             )
             raw = path.read_bytes()
             require(sha(raw) == row[part + "_sha256"], "changed journal bytes")
-            pair.append(json.loads(raw))
+            pair.append(json.loads(raw, object_pairs_hook=_unique))
         require(
             pair[1]["id"] == row["response_id"]
             and [
