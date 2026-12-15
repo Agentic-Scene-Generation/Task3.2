@@ -80,7 +80,7 @@ TREE = Path(__file__).resolve().parents[3]
 CALIBRATION_370_PLAN_SHA = (
     "78bc7257c3f4c0cc8896e64d14895ff85db3f190ad6b7f6a6b1e35e48643807a"
 )
-PROBE_SCHEMA = "scenersi.qwen4.long_probe.v1"
+PROBE_SCHEMA = "scenersi.qwen4.long_probe.v2"
 PROBE_SCOPES = {
     "structured_history": "q8_long_history_probe",
     "view_order": "q8_view_order_probe",
@@ -846,6 +846,54 @@ def verify_context_budget(
     }
 
 
+def _initial_context(
+    events: list[dict],
+    instructions: str,
+    prompt: str,
+    urls: list[str],
+    tool_resolver: Callable,
+    reserve_tokens: int,
+    processor_path: Path | None,
+) -> tuple:
+    from agents import FunctionTool
+
+    initial_messages = [
+        {"content": instructions, "role": "system"},
+        *_messages(events),
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": prompt}]
+            + [
+                {"type": "image_url", "image_url": {"url": u, "detail": "auto"}}
+                for u in urls
+            ],
+        },
+    ]
+    first_tools = list(tool_resolver(0))
+    if not first_tools or not all(isinstance(t, FunctionTool) for t in first_tools):
+        raise ProbeFault("schema", 0, "expected_enabled_function_tools")
+    first_tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description or "",
+                "parameters": t.params_json_schema,
+                "strict": t.strict_json_schema,
+            },
+        }
+        for t in first_tools
+    ]
+    budget = verify_context_budget(
+        initial_messages,
+        first_tool_defs,
+        urls,
+        reserve_tokens=reserve_tokens,
+        processor_path=processor_path,
+    )
+    return initial_messages, first_tools, budget
+
+
 async def run_structured_history_decision(
     output: Path,
     endpoint: str,
@@ -878,41 +926,14 @@ async def run_structured_history_decision(
     bridge: DesignerRunnerBridge | None = None
     try:
         sdk_history = _sdk_input_from_events(events)
-        initial_messages = [
-            {"content": instructions, "role": "system"},
-            *_messages(events),
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": prompt}]
-                + [
-                    {"type": "image_url", "image_url": {"url": u, "detail": "auto"}}
-                    for u in urls
-                ],
-            },
-        ]
-        first_tools = list(tool_resolver(0))
-        if not first_tools or not all(
-            isinstance(t, FunctionTool) for t in first_tools
-        ):
-            raise ProbeFault("schema", 0, "expected_enabled_function_tools")
-        first_tool_defs = [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description or "",
-                    "parameters": t.params_json_schema,
-                    "strict": t.strict_json_schema,
-                },
-            }
-            for t in first_tools
-        ]
-        budget = verify_context_budget(
-            initial_messages,
-            first_tool_defs,
+        initial_messages, _, budget = _initial_context(
+            events,
+            instructions,
+            prompt,
             urls,
-            reserve_tokens=reserve_tokens,
-            processor_path=processor_path,
+            tool_resolver,
+            reserve_tokens,
+            processor_path,
         )
         bridge = DesignerRunnerBridge(
             initial_messages,
@@ -1654,6 +1675,7 @@ def freeze_probe_plan(inputs: dict[str, Any]) -> dict[str, Any]:
             "instructions",
             "reserve_tokens",
             "processor_path",
+            "expected_answer",
         }
         if mode == "structured_history"
         else {
@@ -1662,6 +1684,7 @@ def freeze_probe_plan(inputs: dict[str, Any]) -> dict[str, Any]:
             "render_manifest",
             "views",
             "target_description",
+            "raw_row_sha256",
             "expected_ab_one_based",
         }
     )
@@ -1759,6 +1782,149 @@ def _live_readonly_tools(hashes: list[str]) -> Callable[[int], list[Any]]:
     return lambda _turn: [verify_views]
 
 
+def verify_probe_task(
+    output: Path,
+    inventory: dict,
+    report: dict,
+    urls: list[str],
+    *,
+    expected_answer: str | None = None,
+) -> None:
+    """Evaluate a sealed probe separately from transport and SDK completion."""
+    from .probe import check_loop
+
+    rows = inventory["index"]
+    require(
+        not (output / "first_fault.json").exists()
+        and not list(output.glob("q8_private/*.failure.json"))
+        and len(rows) == 2
+        and [r["ordinal"] for r in rows] == [0, 1],
+        "expected two fault-free requests",
+    )
+    exchanges = []
+    for row in rows:
+        pair = []
+        for kind in ("request", "response"):
+            path = output / "q8_private" / f"{row['request_id']}.{kind}.bin"
+            raw = path.read_bytes()
+            require(sha(raw) == row[kind + "_sha256"], "changed wire bytes")
+            pair.append(json.loads(raw, object_pairs_hook=_unique_pairs))
+        exchanges.append(pair)
+    (first, reply), (second, end) = exchanges
+    if report["mode"] == "view_order":
+        require(
+            report["passed"] is True
+            and report["verdict"] == "passed_inverted"
+            and rows[0]["decision_id"] != rows[1]["decision_id"],
+            "failed view-order task",
+        )
+        for (request, response), order, views in zip(
+            exchanges, ("order_ab", "order_ba"), (urls, urls[::-1]), strict=True
+        ):
+            actual = [
+                p["image_url"]["url"]
+                for p in request["messages"][-1]["content"]
+                if p["type"] == "image_url"
+            ]
+            choice = response["choices"][0]
+            require(
+                actual == views
+                and choice["finish_reason"] == "stop"
+                and not choice["message"].get("tool_calls")
+                and _parse_one_based_index(choice["message"]["content"])[0]
+                == report["expected"][order],
+                "view or answer drift",
+            )
+        return
+    require(
+        report["mode"] == "structured_history"
+        and report["turns"] == 2
+        and report["request_ids"] == [r["request_id"] for r in rows]
+        and all(r["decision_id"] == report["decision_id"] for r in rows)
+        and report["executed_tool_calls"] == 1
+        and report["history_prefix_calls"] > 0
+        and len(second["messages"]) == len(first["messages"]) + 2,
+        "missing live loop",
+    )
+    hashes = [sha(base64.b64decode(u.split(",", 1)[1], validate=True)) for u in urls]
+    receipt = json.dumps(dict(top=hashes[0], side=hashes[1], status="verified"))
+    answer = end["choices"][0]["message"]["content"]
+    require(
+        isinstance(expected_answer, str)
+        and expected_answer.strip()
+        and answer == expected_answer
+        and sha(answer.encode()) == report["answer_sha256"],
+        "terminal answer mismatch",
+    )
+    check_loop(exchanges, urls, receipt, answer)
+    call = reply["choices"][0]["message"]["tool_calls"][0]
+    args = json.loads(call["function"]["arguments"], object_pairs_hook=_unique_pairs)
+    require(
+        all(type(v) is int for v in args.values())
+        and all(
+            t.get("id") != call["id"]
+            for m in first["messages"]
+            for t in (m.get("tool_calls") or [])
+        ),
+        "invalid indices or reused call ID",
+    )
+
+
+def _probe_inputs(plan: dict) -> tuple:
+    """Verify the actual selected source, images and context before opening a service."""
+    from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
+
+    (row,) = (x for x in official_rows(TREE / SOURCE) if x["ID"] == plan["case_id"])
+    require(
+        row_sha256(row) == plan["raw_row_sha256"]
+        and int(row["ID"]) > 100
+        and row["Difficulty"].lower() == "hard"
+        and plan["split"] == "development",
+        "invalid probe assignment",
+    )
+    views = _verified_file(TREE, plan["render_manifest"])
+    urls = images(views.parent, plan["render_manifest"]["sha256"], plan["views"])
+    hashes = [sha(base64.b64decode(u.split(",", 1)[1], validate=True)) for u in urls]
+    require(len(set(hashes)) == len(hashes) == 2, "duplicate views")
+    if plan["mode"] == "view_order":
+        require(
+            type(plan["expected_ab_one_based"]) is int
+            and plan["expected_ab_one_based"] in (1, 2)
+            and plan["target_description"].strip(),
+            "view-order target",
+        )
+        return urls, hashes, row, None, None
+    events = json.loads(
+        _verified_file(TREE, plan["structured_history"]).read_bytes(),
+        object_pairs_hook=_unique_pairs,
+    )
+    from .processor import verify as verify_processor
+
+    verify_processor(TREE, plan["processor_path"])
+    proc = (TREE / plan["processor_path"]).resolve(strict=True)
+    require(
+        proc.is_relative_to(TREE)
+        and type(plan["reserve_tokens"]) is int
+        and plan["reserve_tokens"] > 0
+        and plan["instructions"].strip()
+        and plan["expected_answer"].strip()
+        and any(m.get("tool_calls") for m in _messages(events)),
+        "missing probe inputs",
+    )
+    _sdk_input_from_events(events)
+    _, _, budget = _initial_context(
+        events,
+        plan["instructions"],
+        row["Description"],
+        urls,
+        _live_readonly_tools(hashes),
+        plan["reserve_tokens"],
+        proc,
+    )
+    require(budget["exact_processor_count"], "processor required")
+    return urls, hashes, row, events, proc
+
+
 def run_live_probe(
     plan: dict[str, Any],
     plan_sha: str,
@@ -1767,7 +1933,6 @@ def run_live_probe(
     log: Path,
 ) -> None:
     """Execute one approved post-370 live GPU probe and stop on first fault."""
-    from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
 
     started = time.monotonic()
     session = identity(uuid4().hex, plan_sha)
@@ -1783,8 +1948,7 @@ def run_live_probe(
         record(log / "plan.json", plan)
         record(log / "allocation.json", allocation)
         output.mkdir(parents=True, exist_ok=False)
-        views_file = _verified_file(TREE, plan["render_manifest"])
-        urls = images(views_file.parent, plan["render_manifest"]["sha256"], plan["views"])
+        urls, hashes, row, events, proc_path = _probe_inputs(plan)
         view_dir = output / "q8_calibration_views"
         view_dir.mkdir()
         for name, url in zip(("00_top.png", "01_side.png"), urls, strict=True):
@@ -1810,23 +1974,7 @@ def run_live_probe(
             record(output / "policy_run_receipt.json", launch)
             os.environ["SCENEEXPERT_ROUTING_CAPTURE_ROOT"] = str(output)
             if plan["mode"] == "structured_history":
-                events = json.loads(
-                    _verified_file(TREE, plan["structured_history"]).read_bytes()
-                )
-                row = next(
-                    x for x in official_rows(TREE / SOURCE) if x["ID"] == plan["case_id"]
-                )
-                require(
-                    row_sha256(row) == plan["raw_row_sha256"],
-                    "prompt row digest mismatch",
-                )
-                proc_rel = plan["processor_path"]
-                proc_path = (TREE / proc_rel).resolve() if proc_rel else None
-                hashes = [
-                    sha(base64.b64decode(u.split(",", 1)[1], validate=True))
-                    for u in urls
-                ]
-                asyncio.run(
+                report = asyncio.run(
                     run_structured_history_decision(
                         output,
                         endpoint,
@@ -1842,7 +1990,7 @@ def run_live_probe(
                     )
                 )
             else:
-                asyncio.run(
+                report = asyncio.run(
                     run_view_order_probe(
                         output,
                         endpoint,
@@ -1859,7 +2007,17 @@ def run_live_probe(
             and digest(source()) == plan["source_sha256"],
             "service receipt or runtime source drifted",
         )
-        terminal["status"] = "wire_verified_pending_review"
+        terminal["wire_verified"] = True
+        terminal["task_passed"] = False
+        try:
+            verify_probe_task(
+                output, inv, report, urls, expected_answer=plan.get("expected_answer")
+            )
+        except Exception as exc:
+            terminal["task_fault"] = type(exc).__name__
+            raise
+        terminal["task_passed"] = True
+        terminal["status"] = "task_verified_pending_review"
     finally:
         terminal["elapsed_seconds"] = time.monotonic() - started
         terminal["attempted_requests"] = len(
@@ -1961,6 +2119,7 @@ def main() -> None:
     require(shutil.disk_usage(TREE).free >= FREE, "output reserve exhausted")
     dependencies()
     if args.action == "preflight":
+        _probe_inputs(plan)
         check_files(ROOT, bundle())
         print(
             json.dumps(

@@ -35,6 +35,8 @@ from scenesmith.scene_expert.qwen4.long_probe import (
     run_structured_history_decision,
     run_view_order_probe,
     seal_probe_inventory,
+    verify_probe_task,
+    _live_readonly_tools,
 )
 from scenesmith.scene_expert.qwen4.mock import mock_gateway
 from scenesmith.scene_expert.qwen4.service import record
@@ -670,7 +672,12 @@ class TestLongProbeGuard(unittest.TestCase):
                             urls_ab=self.urls,
                             expected_ab_one_based=2,
                         )
-                        seal_probe_inventory(root, "long_probe", session, offline=True)
+                        inv = seal_probe_inventory(root, "long_probe", session, offline=True)
+                        if rep["passed"]:
+                            verify_probe_task(root, inv, rep, self.urls)
+                        else:
+                            with self.assertRaises(ValueError):
+                                verify_probe_task(root, inv, rep, self.urls)
                         return rep, (root / "first_fault.json").is_file()
 
         passed_rep, has_fault = asyncio.run(_run_views(("2", "1")))
@@ -721,6 +728,7 @@ class TestLongProbeGuard(unittest.TestCase):
                     "split": "development",
                     "render_manifest": {"path": "render_manifest.json", "sha256": "c" * 64},
                     "views": ["d" * 64, "e" * 64],
+                    "raw_row_sha256": "f" * 64,
                     "target_description": "the oak desk",
                     "expected_ab_one_based": 2,
                 }
@@ -762,3 +770,107 @@ class TestLongProbeGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_history_verdict() -> None:
+    """Transport can succeed with no tool. Only a bound live loop may pass."""
+    from tests.unit.test_q4_history_probe import inputs
+
+    if os.getenv("Q4_ENGINEERING_PREFIX"):
+        events, prompt, urls = inputs()
+    else:
+        events, prompt = _prefix_events(), "Check these views."
+        urls = [_png_data_url(c, (1536, 1536)) for c in [(255, 0, 0), (0, 0, 255)]]
+    hashes = [q.sha(base64.b64decode(u.split(",", 1)[1])) for u in urls]
+    for skip in (True, False):
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            messages = json.loads(request.content)["messages"]
+            call = not skip and messages[-1]["role"] == "user"
+            msg = dict(role="assistant", content="Done.")
+            if call:
+                msg.update(
+                    content=None,
+                    tool_calls=[
+                        dict(
+                            id="v1",
+                            type="function",
+                            function=dict(
+                                name="verify_views", arguments='{"top":0,"side":1}'
+                            ),
+                        )
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=dict(
+                    id=f"test-{len(messages)}",
+                    created=1,
+                    object="chat.completion",
+                    model=q.ALIAS,
+                    choices=[
+                        dict(
+                            index=0,
+                            message=msg,
+                            finish_reason="tool_calls" if call else "stop",
+                        )
+                    ],
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            session = q.identity(uuid4().hex, "b" * 64)
+            with mock_gateway(root, "long_probe", session, handler) as endpoint:
+                record(
+                    root / "policy_run_receipt.json",
+                    dict(
+                        schema_version=q.SCHEMA,
+                        arm="base",
+                        plan_sha256="b" * 64,
+                        identity=session,
+                        endpoint=endpoint,
+                        job_uid="offline",
+                        worker_uid="cpu",
+                        dispatch_capture=dict(
+                            schema_version=CAPTURE_SCHEMA,
+                            cases_by_scene={"scene_000": "long_probe"},
+                        ),
+                    ),
+                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "SCENEEXPERT_ROUTING_CAPTURE_ROOT": tmp,
+                        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+                    },
+                ):
+                    rep = asyncio.run(
+                        run_structured_history_decision(
+                            root,
+                            endpoint,
+                            case_id="long_probe",
+                            instructions="Verify views once and finish.",
+                            events=events,
+                            prompt=prompt,
+                            urls=urls,
+                            tool_resolver=_live_readonly_tools(hashes),
+                            max_turns=2,
+                            reserve_tokens=2048,
+                            processor_path=None,
+                        )
+                    )
+                inv = seal_probe_inventory(root, "long_probe", session, offline=True)
+                if skip:
+                    with unittest.TestCase().assertRaisesRegex(
+                        ValueError, "two fault-free"
+                    ):
+                        verify_probe_task(root, inv, rep, urls, expected_answer="Done.")
+                else:
+                    verify_probe_task(root, inv, rep, urls, expected_answer="Done.")
+                    with unittest.TestCase().assertRaisesRegex(
+                        ValueError, "terminal answer"
+                    ):
+                        verify_probe_task(
+                            root, inv, rep, urls, expected_answer="Different."
+                        )
