@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .obligations import References
 
 from shapely import affinity
 from shapely.errors import GEOSException
@@ -138,6 +141,62 @@ def _scene(scene: Any, cfg: Any) -> dict:
     )
 
 
+def _audit_landing(before: dict, post: dict, roles: dict, rules: dict) -> dict:
+    """Measure actual support intervals without calling the text parser or projector."""
+    sid, aid = roles["subject"], roles["anchor"]
+    fixed = post["objects"][aid]
+    x, y = fixed["front"]
+    frame = [y, -x, x, y, 0.0, 0.0]
+
+    def shape(scene: dict, key: str) -> Polygon:
+        poly = Polygon(scene["objects"][key]["footprint"])
+        return affinity.affine_transform(poly, frame)
+
+    anchor, actual, old = shape(post, aid), shape(post, sid), shape(before, sid)
+    gap = actual.bounds[1] - anchor.bounds[3]
+    lateral = actual.centroid.x - anchor.centroid.x
+    overlap = min(actual.bounds[2], anchor.bounds[2]) - max(
+        actual.bounds[0], anchor.bounds[0]
+    )
+    require(
+        not rules["blocked"]
+        and not rules["locked"]
+        and gap > EPS
+        and gap + EPS >= (rules["minimum"] or 0.0)
+        and overlap > EPS
+        and (not rules["centered"] or abs(lateral) <= EPS),
+        "unmet landing obligation",
+    )
+    obstacles = {k: shape(post, k) for k in post["objects"] if k != sid}
+    barriers = [
+        affinity.affine_transform(Polygon(t["footprint"]), frame)
+        for t in post["walls"] + post["openings"]
+    ]
+    require(
+        all(actual.disjoint(p) for p in [*obstacles.values(), *barriers]),
+        "blocked landing",
+    )
+    neighbors = {}
+    for key in rules["beside"]:
+        peer = obstacles[key]
+        left, low, right, high = peer.bounds
+        require(
+            (
+                max(old.bounds[2], actual.bounds[2]) < left
+                or min(old.bounds[0], actual.bounds[0]) > right
+            )
+            and min(high, actual.bounds[3]) - max(low, actual.bounds[1]) > EPS
+            and actual.distance(peer) <= old.distance(peer) + EPS
+            and all(
+                actual.union(peer).convex_hull.disjoint(p)
+                for p in [*barriers, *(v for k, v in obstacles.items() if k != key)]
+            ),
+            "lost adjacency",
+        )
+        neighbors[key] = actual.distance(peer)
+    return dict(gap_m=gap, lateral_m=lateral, neighbors_m=neighbors, overlap_m=overlap)
+
+
 class GeometrySession:
     """One scene and serial tool stream. Attach only to an offline fork."""
 
@@ -187,40 +246,59 @@ class GeometrySession:
         except INVALID:
             return json.dumps(dict(unavailable=True, version=VERSION))
 
+    def discard_selection(self) -> None:
+        """An incomplete or superseding public prefix must not leave a valid prior move."""
+        self._issued = self._pending = None
+
     def decide(
-        self, packet: dict, cid: str, report: dict, terms: tuple, *, issue: bool = True
+        self,
+        packet: dict,
+        cid: str,
+        report: dict,
+        terms: tuple,
+        *,
+        issue: bool = True,
+        refs: References | None = None,
     ) -> dict:
         """Issue only an action computed from the current, verified observation."""
         self._pending = self._issued = None
         roles = report["bindings"]
         snap = self.verify(packet, cid, roles, report["state"]["output"])
-        result = project(snap, roles, terms, report["public_task"])
+        result = project(snap, roles, terms, report["public_task"], refs=refs)
         if result["action"] == "move":
             from copy import deepcopy
 
             selected = result["choices"][result["program"]]
-            self._pending = (
-                self.last,
-                packet["pre"],
-                result["frozen"],
-                deepcopy(selected),
-            )
+            self._pending = self.last, deepcopy(result), roles.copy()
             if issue:
                 self.select_frozen(result["frozen"], selected["id"])
         return result
 
     def select_frozen(self, frozen: str, candidate: str) -> None:
-        """Arm only the internally computed program, never a shadow alternative."""
+        """The ordinary ticket can authorize only the program."""
         item, self._pending = self._pending, None
         self._issued = None
         require(
-            item
-            and item[0] == self.last
-            and item[2] == frozen
-            and item[3]["id"] == candidate,
+            item and item[0] == self.last and item[1]["frozen"] == frozen,
             "unissued selection",
         )
-        self._issued = item
+        view = item[1]
+        selected = view["choices"][view["program"]]
+        require(candidate == selected["id"], "unissued selection")
+        self._issued = (*item, selected, None, None)
+
+    def arm_fixture(self, batch: Any, arm: str) -> None:
+        """Only the sealed mock executor may authorize a different frozen action."""
+        from .blind import BlindBatch
+
+        item, self._pending = self._pending, None
+        self._issued = None
+        require(
+            type(batch) is BlindBatch and item and item[0] == self.last,
+            "unissued fixture",
+        )
+        label, receipt = batch.claim(self, arm, item[1])
+        self._issued = (*item, item[1]["choices"][label], batch, receipt)
 
     def _consume(self) -> tuple:
         ticket, stamp = self._issued, self.last
@@ -247,7 +325,22 @@ class GeometrySession:
             require(
                 ticket and stamp and ticket[0] == stamp, "unissued or stale projection"
             )
-            _, pre, frozen, selected = ticket
+            _, view, roles, selected, executor, receipt = ticket
+            pre, frozen = view["pre"], view["frozen"]
+            from .provider import current
+
+            runtime = current()
+            if executor is not None:
+                executor.consume(self, runtime, receipt, selected)
+                row.update(origin="checked_fixture", selection=receipt)
+            elif runtime is not None:
+                require(
+                    "selection" not in getattr(runtime, "repair", {}),
+                    "unissued fixture dispatch",
+                )
+            row.update(
+                unit="m", signed_args=selected["args"], constraints=view["constraints"]
+            )
             row.update(
                 pre=pre,
                 frozen=frozen,
@@ -255,6 +348,7 @@ class GeometrySession:
                 expected=digest(selected["args"]),
             )
             args = parse(arguments)
+            row["sent_args"] = args
             row["sent"] = digest(args)
             require(row["expected"] == row["sent"], "unissued parameters")
             before = _scene(self.scene, self.cfg)
@@ -297,6 +391,7 @@ class GeometrySession:
                 and post["reach"]["components"] == 1,
                 "unreconciled native landing",
             )
+            row["measured"] = _audit_landing(before, post, roles, view["rules"])
             row["executed"] = True
             return raw
 
@@ -383,7 +478,14 @@ def _same_position(a: dict, b: dict) -> bool:
     return all(abs(a[k] - b[k]) <= 1e-6 + 1e-5 * abs(b[k]) for k in ("x", "y"))
 
 
-def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
+def project(
+    snap: dict,
+    roles: dict,
+    terms: tuple,
+    prompt: str,
+    *,
+    refs: References | None = None,
+) -> dict:
     """Freeze admissible fixed-yaw floor proposals before consulting any history.
 
     The candidate space is sampled, not a proof of global feasibility. Ordinary
@@ -392,7 +494,7 @@ def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
     from .obligations import compile_floor
 
     objects = snap["objects"]
-    rules = compile_floor(prompt, terms, objects)
+    rules = compile_floor(prompt, terms, objects, refs=refs)
     sid, aid = roles["subject"], roles["anchor"]
     s, a = objects[sid], objects[aid]
     result = dict(
@@ -402,6 +504,8 @@ def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
         missing=[],
         interval=None,
         bounds=snap["room"],
+        access=dict(robot_width=snap["robot_width"], openings=snap["openings"]),
+        anchor_origin=a["origin"][:2],
         support={k: v["floor_contact"] for k, v in objects.items()},
         pre=digest(snap),
         rules=rules,

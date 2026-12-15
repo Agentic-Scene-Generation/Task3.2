@@ -6,6 +6,10 @@ import csv
 import math
 import re
 import sqlite3
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .obligations import References
 from pathlib import Path
 
 from scenesmith.scene_expert.memory.evidence import (
@@ -33,7 +37,13 @@ def _has(name: str, term: str) -> bool:
 
 
 def register(
-    prompt: str, subject: str, target: str, anchor_phrase: str, *, offline: bool = False
+    prompt: str,
+    subject: str,
+    target: str,
+    anchor_phrase: str,
+    *,
+    offline: bool = False,
+    refs: References | None = None,
 ) -> dict:
     """Resolve a single ordered phrase against the real compiler sentence catalog."""
     from scenesmith.scenebenchmark_critic.intent_compiler import prompt_catalog
@@ -45,7 +55,17 @@ def register(
     )
     s, t = category(subject), category(target)
     require(s and t and s != t and not {s, t} & {"door", "window"}, "invalid roles")
-    catalog, _, normalized = prompt_catalog(prompt)
+    if refs is not None:
+        require(
+            offline
+            and refs.prompt == prompt
+            and refs.terms == (subject, target, anchor_phrase),
+            "unbound references",
+        )
+        catalog = {key: row[1] for key, row in refs.clauses.items()}
+        normalized = refs.normalized
+    else:
+        catalog, _, normalized = prompt_catalog(prompt)
     matches = []
     for key, sentence in catalog.items():
         text = sentence.lower()
@@ -53,17 +73,17 @@ def register(
         if offline and phrase not in text and "ahead of" in text:
             phrase = "ahead of"
         before, sep, after = text.partition(phrase)
-        if sep and _has(before, s) and _has(after, anchor_phrase):
+        if sep and _has(before, s) and _has(after, t if refs else anchor_phrase):
             require(
                 phrase not in after
                 and not _has(after, s)
-                and not _has(before, anchor_phrase),
+                and not _has(before, t if refs else anchor_phrase),
                 "ambiguous phrase",
             )
-            matches.append((key, sentence))
+            matches.append((key, refs.clauses[key][0] if refs else sentence))
     aliases = {"workbench": {"bench"}}
     require(
-        len(matches) == 1
+        (bool(matches) if refs else len(matches) == 1)
         and _has(prompt, t)
         and category(anchor_phrase) in {t, *aliases.get(t, set())},
         "unbound ordered phrase",
@@ -88,7 +108,7 @@ def register(
     )
     rule = dict(
         predicate=predicate,
-        spans=[sentence],
+        spans=[raw for _, raw in matches],
         grounding=dict(
             source_id=key,
             normalized_sha256=normalized,

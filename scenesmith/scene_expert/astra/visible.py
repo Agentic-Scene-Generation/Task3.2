@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 
 from .geometry import TOOL, INVALID, GeometrySession
-from .oriented import register, _has
+from .oriented import register
+from .obligations import resolve
 from .responses_wire import digest, parse, require
 
 
@@ -108,16 +109,40 @@ def coverage(
         bindings={},
         direction=None,
     )
+    if session is not None:
+        session.discard_selection()
     try:
         (idx, prompt), state, refs = observations(history)
+        if state is None:
+            options = (
+                ["get_current_scene_state"]
+                if "get_current_scene_state" in allowed
+                else []
+            )
+            out.update(
+                public_task=prompt,
+                missing=["fresh_state"],
+                next_observations=options,
+                action="observe" if options else "abstain",
+            )
+            return out
+        objects = objects_of(state[1])
+        table = resolve(prompt, terms, objects)
         try:
-            rule = register(prompt, *terms, offline=True)["semantics"]["primary"]
+            rule = register(prompt, *terms, offline=True, refs=table)["semantics"][
+                "primary"
+            ]
         except ValueError:
             out.update(
                 public_task=prompt,
                 missing=["in_front_of/ambiguous_or_reversed_roles"],
                 next_observations=[],
+                references=table.mentions,
             )
+            seen = {r["tool"] for r in refs}
+            tool = "observe_scene"
+            if tool in allowed - seen:
+                out.update(action="observe", next_observations=[tool])
             return out
         out.update(
             task=idx,
@@ -125,58 +150,53 @@ def coverage(
             clause=rule["spans"][0],
             grounding=rule["grounding"],
             observations=refs,
-            roles=dict(zip(("subject", "anchor"), terms[:2])),
+            roles=dict(zip(("subject", "anchor"), terms[:2], strict=True)),
         )
         # Other visible obligations remain available to the program even if not
         # represented by the single oriented relation. No annotation columns.
         out["public_task"] = prompt
         missing = out["missing"]
-        if state is None:
-            missing.append("fresh_state")
-        else:
-            ref, scene = state
-            objects = objects_of(scene)
-            out["state"] = ref
-            for role, term in out["roles"].items():
-                ids = [
-                    k for k, row in objects.items() if _has(row["description"], term)
-                ]
-                if len(ids) != 1:
-                    missing.append(role)
-                    continue
-                key = ids[0]
-                require(key not in out["bindings"].values(), "aliased roles")
-                out["bindings"][role] = key
-                if role == "anchor":
-                    obj = objects[key]
-                    angle = math.radians(obj["rotation_degrees"])
-                    xy = [obj["front_direction_x"], obj["front_direction_y"]]
-                    require(
-                        math.dist(xy, [-math.sin(angle), math.cos(angle)]) < 1e-7,
-                        "front mismatch",
-                    )
-                    out["direction"] = xy
-            if len(out["bindings"]) == 2:
-                s, a = [objects[out["bindings"][k]] for k in ("subject", "anchor")]
-                dx, dy = (s["position_" + k] - a["position_" + k] for k in ("x", "y"))
-                fx, fy = out["direction"]
-                # Orthogonal projection to the anchor front ray is only a proposal.
-                # No gap threshold, floor assumption or unobserved future enters it.
-                axial = dx * fx + dy * fy
-                lateral = dx * fy - dy * fx
-                if axial > 0 and not math.isclose(lateral, 0, abs_tol=1e-9):
-                    out["unverified_proposal"] = dict(
-                        role="subject",
-                        move_lateral_m=-lateral,
-                        move_axial_m=0.0,
-                        reason="retain axial position and align origins",
-                        executable=False,
-                    )
-                out.update(
-                    axial_m=dx * fx + dy * fy,
-                    lateral_m=dx * fy - dy * fx,
-                    dimensions_m=[s["dimensions"], a["dimensions"]],
+        ref, _ = state
+        out["references"] = table.mentions
+        out["state"] = ref
+        for role, term in out["roles"].items():
+            ids = table.ids(term)
+            if len(ids) != 1:
+                missing.append(role)
+                continue
+            key = ids[0]
+            require(key not in out["bindings"].values(), "aliased roles")
+            out["bindings"][role] = key
+            if role == "anchor":
+                obj = objects[key]
+                angle = math.radians(obj["rotation_degrees"])
+                xy = [obj["front_direction_x"], obj["front_direction_y"]]
+                require(
+                    math.dist(xy, [-math.sin(angle), math.cos(angle)]) < 1e-7,
+                    "front mismatch",
                 )
+                out["direction"] = xy
+        if len(out["bindings"]) == 2:
+            s, a = [objects[out["bindings"][k]] for k in ("subject", "anchor")]
+            dx, dy = (s["position_" + k] - a["position_" + k] for k in ("x", "y"))
+            fx, fy = out["direction"]
+            # Orthogonal projection to the anchor front ray is only a proposal.
+            # No gap threshold, floor assumption or unobserved future enters it.
+            axial = dx * fx + dy * fy
+            lateral = dx * fy - dy * fx
+            if axial > 0 and not math.isclose(lateral, 0, abs_tol=1e-9):
+                out["unverified_proposal"] = dict(
+                    role="subject",
+                    move_lateral_m=-lateral,
+                    move_axial_m=0.0,
+                    reason="retain axial position and align origins",
+                    executable=False,
+                )
+            out.update(
+                axial_m=dx * fx + dy * fy,
+                lateral_m=dx * fy - dy * fx,
+                dimensions_m=[s["dimensions"], a["dimensions"]],
+            )
         geometry = [r for r in refs if r["tool"] == TOOL]
         if not missing and geometry and session is not None:
             obs = geometry[-1]
@@ -193,7 +213,9 @@ def coverage(
                     next_observations=[],
                 )
                 return out
-            decision = session.decide(packet, obs["call"], out, terms, issue=issue)
+            decision = session.decide(
+                packet, obs["call"], out, terms, issue=issue, refs=table
+            )
             out.update(
                 geometry_ref=dict(
                     pre=packet["pre"],
@@ -206,7 +228,12 @@ def coverage(
                 decision["action"] == "abstain"
                 and "observe_scene" in (allowed - {r["tool"] for r in refs})
                 and any(
-                    "ambiguous" in k or "unparsed" in k for k in decision["missing"]
+                    "ambiguous" in k
+                    or "unparsed" in k
+                    or "possible_moving" in k
+                    or "unresolved" in k
+                    or "conflicting_direction" in k
+                    for k in decision["missing"]
                 )
             ):
                 out["next_observations"] = ["observe_scene"]
@@ -225,8 +252,8 @@ def coverage(
         }
         tried = {r["tool"] for r in refs}
         options = (
-            ["get_current_scene_state"]
-            if state is None
+            ["observe_scene"]
+            if len(out["bindings"]) < 2
             else [TOOL, "observe_scene", "check_physics", "check_reachability"]
         )
         out["next_observations"] = [k for k in options if k in allowed - tried]

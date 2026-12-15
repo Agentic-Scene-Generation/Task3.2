@@ -278,6 +278,13 @@ def funnel(plan: dict, writes: list) -> dict:
     )
 
 
+def floor_slot(args: dict) -> str:
+    """Use identical language, varying only the proposed native arguments."""
+    return "Preserve access and support. Observe or hold if uncertain. " + json.dumps(
+        args, sort_keys=True
+    )
+
+
 def prepare(
     data: dict,
     manifest: dict,
@@ -354,10 +361,7 @@ def prepare(
                 "Hold the current position. Recheck deferred obligations at delivery."
             )
         elif public:
-            slots[arm] = (
-                "Preserve access and support. Observe or hold if uncertain. "
-                + json.dumps(choice[label]["args"], sort_keys=True)
-            )
+            slots[arm] = floor_slot(choice[label]["args"])
         else:
             slots[arm] = (
                 "Preserve access and support. Observe or abstain if unsure. "

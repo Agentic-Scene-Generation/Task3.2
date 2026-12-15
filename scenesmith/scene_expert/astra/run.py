@@ -26,6 +26,7 @@ FILES = (
     "revision.json",
     "sources.json",
     "checks.json",
+    "blind.json",
     "joint.json",
     "outcome.json",
     "accounting.json",
@@ -381,6 +382,8 @@ def main() -> None:
                 raise ValueError("intentional offline failure")
             import pytest
 
+            blind = {}
+
             class Checks:
                 def __init__(self):
                     self.passed = []
@@ -401,6 +404,9 @@ def main() -> None:
                         self.failed.append(report.nodeid)
                     elif report.when == "call":
                         self.passed.append(report.nodeid)
+                        if "test_astra_blind.py::" in report.nodeid:
+                            if raw := dict(report.user_properties).get("blind"):
+                                blind[report.nodeid.rsplit("::", 1)[-1]] = parse(raw)
                         if "test_astra_choices.py::" in report.nodeid:
                             self.choices[report.nodeid] = parse(
                                 dict(report.user_properties)["choice"]
@@ -434,6 +440,7 @@ def main() -> None:
                             "tests/unit/test_astra_fork.py",
                             "tests/unit/test_astra_geometry.py",
                             "tests/unit/test_astra_choices.py",
+                            "tests/unit/test_astra_blind.py",
                             "tests/unit/test_astra_serial.py",
                         ]
                         if focused
@@ -444,12 +451,21 @@ def main() -> None:
                 ],
                 plugins=[checks],
             )
+            write(path / "blind.json", blind)
             write(
                 path / "checks.json",
                 dict(exit_code=int(rc), live_attempted=0, **vars(checks)),
             )
             require(
                 rc == 0
+                and {
+                    "test_blind_forks",
+                    "test_isolated_dispatch",
+                    "test_references",
+                    "test_uncertainty",
+                    "test_common_support",
+                }
+                <= blind.keys()
                 and checks.choices
                 and checks.geometry
                 and checks.fork_audit is not None

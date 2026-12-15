@@ -321,13 +321,17 @@ def test_receivers(tmp_path, room, monkeypatch, record_property):
     assert plan(missing)["rank"] == empty["rank"]
 
 
-async def _paired(room, dx=0.15, future=0.65):
+async def _paired(room, dx=0.15, future=0.65, *, pending=None):
     """Two independent native source replays with one fixed synthetic continuation."""
     from scenesmith.furniture_agents.tools.scene_tools import SceneTools
     from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
 
     build, cfg = room
     paths = {}
+    contract = public(dx)
+    if pending is not None:
+        # Public assignment and per-path move allowance precede both paths.
+        contract.update(pending=pending, budget={k: [1, 1] for k in ("near", "far")})
     initial = None
     for label in ("near", "far"):
         scene = build("source" + str(dx) + label + str(future), dx)
@@ -339,7 +343,7 @@ async def _paired(room, dx=0.15, future=0.65):
         hist = [
             dict(
                 role="user",
-                content=[dict(type="input_text", text=json.dumps(public(dx)))],
+                content=[dict(type="input_text", text=json.dumps(contract))],
             ),
             dict(
                 type="function_call",
@@ -391,7 +395,7 @@ async def _paired(room, dx=0.15, future=0.65):
             )
     from scenesmith.scene_expert.astra.continuation import rebuild
 
-    witness = dict(contract=public(dx), initial=initial, paths=paths)
+    witness = dict(contract=contract, initial=initial, paths=paths)
     return dict(
         fixture=True, family="source", geometry="room1", **witness, **rebuild(**witness)
     )

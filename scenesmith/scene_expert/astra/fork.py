@@ -151,6 +151,10 @@ class Batch:
         if prefix is not None:
             reconstruct(prefix, self.identity, self.pin)
 
+    def proposal_for(self, arm: str) -> str | None:
+        """Ordinary forks admit only the same program proposal for both arms."""
+        return self.proposal
+
     def attach(self, runtime, branch: dict) -> None:
         """Restore receipts independently for each fresh receiver arm."""
         require(branch == self.arms[runtime.arm], "changed arm")
@@ -204,12 +208,12 @@ class Batch:
             require(
                 group
                 and group[1] == initial_seq + 1
-                and self.proposal
+                and self.proposal_for(arm)
                 and len(group[3]) == 1
                 and len(history) - size == len(group[2]) + len(group[3])
                 and all(
                     runtime.calls[cid]
-                    == (group[1], "move_furniture_tool", self.proposal)
+                    == (group[1], "move_furniture_tool", self.proposal_for(arm))
                     and cid in runtime.results
                     for cid in group[3]
                 ),
