@@ -146,6 +146,46 @@ def preview(root: Path, config: dict) -> dict:
     )
 
 
+def unsigned_development(root: Path) -> dict:
+    """Make a non-executable development draft. Never borrow a prior grant or bank."""
+    from ..natural_visit import baseline_stage_budget
+    from .contract import ALIAS, BUNDLE_SHA, TEMPLATE_SHA, effort
+    from .use import DEVELOPMENT, PROPOSAL, READERS
+
+    raw = verified_bytes(Path(__file__).with_name("development_preview.json"), PROPOSAL)
+    result = preview(root, json.loads(raw))
+    (task,) = result["development"].values()
+    purpose = task["purpose"]
+    return dict(
+        schema_version=DEVELOPMENT,
+        approved=False,
+        proposal_sha256=PROPOSAL,
+        history_sha256=result["history_sha256"],
+        campaigns=result["campaigns"],
+        dataset_namespace="sceneeval500",
+        target=dict(task, namespace="sceneeval500"),
+        owner="A",
+        isolated=True,
+        execution_order=["A", "B"],
+        arm_order=["base"],
+        purpose=purpose,
+        use_purpose=purpose,
+        allowed_consumers=READERS[purpose],
+        training_authorized=False,
+        fast_condition="cold_empty",
+        stage_budget=baseline_stage_budget(),
+        q4_visit=dict(
+            training=False,
+            model=ALIAS,
+            bundle_sha256=BUNDLE_SHA,
+            template_sha256=TEMPLATE_SHA,
+            designer_effort=effort("furniture","designer"),
+            preserve_thinking=True,
+        ),
+        render=dict(engine="EEVEE", resolution=1536, samples=4, views=["top","side"]),
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)

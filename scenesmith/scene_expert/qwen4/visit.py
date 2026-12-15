@@ -189,32 +189,53 @@ def _ledger(run: Path) -> list[dict]:
     ]
 
 
-def _feedback(rows: list) -> None:
-    """Require the next request to actually contain all tool feedback in order."""
-    for i, row in enumerate(rows):
-        if not row["actions"]:
-            continue
-        require(
-            i + 1 < len(rows) and rows[i + 1]["decision_id"] == row["decision_id"],
-            "missing Q4 followup",
-        )
-        prompt = rows[i + 1]["prompt"]
-        n = len(row["prompt"])
-        require(
-            prompt[:n] == row["prompt"]
-            and len(prompt) > n + len(row["actions"])
-            and prompt[n]["role"] == "assistant",
-            "missing visible history",
-        )
-        ids = [a["id"] for a in row["actions"]]
-        require(
-            [c["id"] for c in prompt[n]["tool_calls"]] == ids
-            and [
-                (m["role"], m["tool_call_id"]) for m in prompt[n + 1 : n + 1 + len(ids)]
-            ]
-            == [("tool", k) for k in ids],
-            "missing or reordered visible result",
-        )
+def _feedback(rows: list, results: dict, *, outbound: list | None = None) -> None:
+    """Verify continuous decision blocks and independently sealed SDK returns.
+
+    Only old engineering controls lack frozen SDK intent. A genuine visit must
+    supply one pre-dispatch record and the original request bytes for every turn.
+    """
+    from itertools import groupby
+    from .designer_feedback import (
+        FeedbackError,
+        read_intent,
+        verify_exchange,
+        verify_followup,
+    )
+
+    if outbound is not None and len(outbound) != len(rows):
+        raise FeedbackError("history", -1)
+    seen = set()
+    cursor = 0
+    for decision, group in groupby(rows, key=lambda r: r["decision_id"]):
+        if decision in seen:
+            raise FeedbackError("history", cursor)
+        seen.add(decision)
+        block = list(group)
+        returns = [
+            {
+                a["id"]: results[decision, a["id"]]
+                for a in row["actions"]
+                if (decision, a["id"]) in results
+            }
+            for row in block
+        ]
+        if outbound is not None:
+            turns = outbound[cursor : cursor + len(block)]
+            verify_exchange(
+                [read_intent(record) for record, _ in turns],
+                [raw for _, raw in turns],
+                [r["assistant"] for r in block],
+                returns,
+            )
+        else:
+            for i, row in enumerate(block[:-1]):
+                verify_followup(
+                    row["prompt"], row["assistant"], block[i + 1]["prompt"], returns[i]
+                )
+            if block[-1]["actions"] or block[-1]["assistant"].get("tool_calls"):
+                raise FeedbackError("result", len(block[-1]["prompt"]) + 1)
+        cursor += len(block)
 
 
 def reviewed_q4(
@@ -324,6 +345,7 @@ def reviewed_q4(
     )
     require(index == report["index"], "foreign Worker inventory")
     rows = []
+    outbound = None if launch["source"] == "engineering_control" else []
     for entry in index:
         if target(entry["stage"], entry["role"], entry["event"]):
             rid = entry["request_id"]
@@ -336,6 +358,12 @@ def reviewed_q4(
                 and [a["id"] for a in row["actions"]] == entry["call_ids"],
                 "Q4 payload drift",
             )
+            if outbound is not None:
+                # dispatch is sealed by application_artifact_sha256. read_call verified
+                # the relative path. Never synthesize the absent intent from the wire.
+                from ..prospective_sources import verified_bytes
+                wire = verified_bytes(run / dispatch["request_body"]["path"], row["request_sha256"])
+                outbound.append((dispatch.get("designer_intent"), wire))
             rows.append(row)
     from ..group_accounting import MUTATIONS
     from ..slow_memory.repair_edits import _digest
@@ -350,14 +378,7 @@ def reviewed_q4(
         writes == {path for path in expected if path.startswith("q4_edits/")},
         "missing or extra Q4 edit",
     )
-    _feedback(rows)
-    results = native_tool_results(rows, run, case)
-    for i, row in enumerate(rows):
-        for j, a in enumerate(row["actions"]):
-            shown = rows[i + 1]["prompt"][len(row["prompt"]) + 1 + j]["content"]
-            require(
-                results[row["decision_id"], a["id"]] == shown, "Q4 feedback mismatch"
-            )
+    _feedback(rows, native_tool_results(rows, run, case, require_sdk=True), outbound=outbound)
     return rows
 
 

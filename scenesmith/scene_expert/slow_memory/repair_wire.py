@@ -17,10 +17,20 @@ def _body(root: Path, receipt: dict, case: str, rid: str, kind: str) -> dict:
         root.resolve()
     ):
         raise ValueError("repair body belongs to another request")
-    return json.loads(verified_bytes(path, receipt["sha256"]))
+    return _read_json(verified_bytes(path, receipt["sha256"]))
 
 
-def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]]) -> dict:
+def _read_json(raw: bytes) -> dict:
+    def unique(items: list) -> dict:
+        fields = dict(items)
+        if len(items) != len(fields):
+            raise ValueError("duplicate wire field")
+        return fields
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]], *, strict: bool = False) -> dict:
     """Read only this decision's terminal-sealed SDK tool outputs."""
     terminal = run / "policy_exit.json"
     results = {}
@@ -33,7 +43,7 @@ def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]]) -> dict:
             continue
         if not path.is_relative_to(run.resolve()):
             raise ValueError("SDK receipt outside visit")
-        payload = json.loads(verified_bytes(path, sha))
+        payload = _read_json(verified_bytes(path, sha))
         decision = payload.get("decision_id")
         if decision not in decisions or decision not in path.name or not target(
             payload.get("stage"), payload.get("agent_role"), payload.get("event")
@@ -41,6 +51,10 @@ def _sdk_returns(run: Path, case: str, issued: set[tuple[str, str]]) -> dict:
             continue
         for item in (payload.get("agent_trace") or {}).get("tool_results", []):
             key = (decision, item.get("tool_call_id"))
+            if strict and (key not in issued or key in results or not isinstance(item.get("output"), str)):
+                from ..qwen4.designer_feedback import FeedbackError
+
+                raise FeedbackError("result", len(results))
             if key in issued:
                 _record_return(results, key, item["output"])
     return results
@@ -66,12 +80,18 @@ def _ordered_tools(items: list[dict] | None) -> list[dict]:
     return out
 
 
-def native_tool_results(calls: list[dict], run: Path, case: str) -> dict:
+def native_tool_results(
+    calls: list[dict], run: Path, case: str, *, require_sdk: bool = False
+) -> dict:
     """Bind each result to one issued action. Compare SDK and wire when both exist."""
     issued = [(row["decision_id"], a["id"]) for row in calls for a in row["actions"]]
     if len(issued) != len(set(issued)):
         raise ValueError("duplicate issued tool ID within a decision")
-    results = _sdk_returns(run, case, set(issued))
+    results = _sdk_returns(run, case, set(issued), strict=require_sdk)
+    if require_sdk:
+        # Never promote a follow-up's own content into an independent native receipt.
+        # visit._feedback checks completeness in order and reports the first bad slot.
+        return results
     for call in calls:
         ids = {a["id"] for a in call["actions"]}
         if not ids:

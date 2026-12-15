@@ -408,7 +408,7 @@ def required_sources(plan: dict) -> set[str]:
     if "q4_visit" in plan:
         required.update(
             f"scenesmith/scene_expert/qwen4/{name}"
-            for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
+            for name in ("visit.py", "designer_feedback.py", "designer_intent.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
         )
     if dev or {"use_purpose", "use_review", "allowed_consumers"}.intersection(plan):
         required.add("scenesmith/scene_expert/qwen4/use.py")
