@@ -17,7 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scenesmith.scene_expert.choice_fork import embedded_images
 from scenesmith.scene_expert.prospective_sources import verified_bytes
-from scripts.train_sceneexpert_dpo import _load_processor, _normalize_tool_arguments
+from scripts.train_sceneexpert_dpo import (
+    _load_processor,
+    _normalize_tool_arguments,
+    require_multimodal,
+)
 
 
 def processor_digest(model: Path) -> str:
@@ -43,21 +47,25 @@ def processor_digest(model: Path) -> str:
     ).hexdigest()
 
 
-def encode_response(processor, row: dict) -> dict:
+def encode_response(processor, row: dict, *, max_length: int | None = None) -> dict:
     """Mask the complete generation prefix, including all expanded vision tokens."""
     import torch
     from PIL import Image
 
+    require_multimodal(processor)
     messages = _normalize_tool_arguments(row["prompt"])
     (msg,) = _normalize_tool_arguments([row["assistant"]])
-    images = []
+    images, media = [], []
     for part, data, expected in embedded_images(messages):
         with Image.open(BytesIO(data)) as image:
             if Image.MIME[image.format] != expected["mime"]:
                 raise ValueError("image mime differs from wire input")
             images.append(image.convert("RGB"))
+        media.append(expected)
         part.clear()
         part["type"] = "image"
+    if hasattr(processor, "validate_row"):
+        processor.validate_row(row, media, msg)
     kwargs = dict(tools=row["tools"], tokenize=False, **row["chat_template_kwargs"])
     prefix = processor.apply_chat_template(
         messages, add_generation_prompt=True, **kwargs
@@ -81,6 +89,8 @@ def encode_response(processor, row: dict) -> dict:
         )
 
     inputs, pre = encode(complete), encode(prefix)
+    if max_length is not None and inputs["input_ids"].shape[-1] > max_length:
+        raise ValueError("refusing to truncate a complete response")
     n = pre["input_ids"].shape[-1]
     if inputs["input_ids"].shape[-1] <= n or not torch.equal(
         inputs["input_ids"][:, :n], pre["input_ids"]
@@ -95,11 +105,26 @@ def encode_response(processor, row: dict) -> dict:
     stops = (labels[0, n:] == stop).nonzero().flatten()
     if stops.numel() != 1:
         raise ValueError("assistant turn requires one unambiguous stop token")
+    if stops.item() == 0:
+        raise ValueError("empty assistant action")
     end = n + stops.item() + 1
     suffix = tokenizer.decode(inputs["input_ids"][0, end:], skip_special_tokens=False)
     if suffix.strip():
         raise ValueError("unexpected content after assistant stop")
     labels[:, end:] = -100
+    if hasattr(processor, "validate_row"):
+        answer = tokenizer.decode(
+            inputs["input_ids"][0, n:],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        if answer != complete[len(prefix) :] or suffix != "\n":
+            raise ValueError("assistant token round-trip or end boundary mismatch")
+        if (msg.get("content") or "").strip() not in answer or any(
+            "<function=" + call["function"]["name"] + ">" not in answer
+            for call in msg.get("tool_calls") or []
+        ):
+            raise ValueError("processor dropped assistant content")
     inputs["labels"] = labels
     return inputs
 
@@ -151,6 +176,12 @@ def verify_training_base(model: Path, manifest: dict, payload: dict) -> None:
         or manifest["processor_sha256"] != payload["processor_sha256"]
     ):
         raise ValueError("first-round SFT requires the approved base-to-base mapping")
+    if (
+        not model.is_dir()
+        or model.suffix.lower() == ".gguf"
+        or any(model.glob("*.gguf"))
+    ):
+        raise ValueError("expected an independent HF base, GGUF is inference only")
     files = manifest["files"]
     actual = {p.name for p in model.glob("*.safetensors")}
     indices = {p.name for p in model.glob("*.safetensors.index.json")}
@@ -205,7 +236,7 @@ def train(args, data, processor, destination: Path) -> None:
     """One shuffled visit per accepted assignment per epoch, one trajectory per step."""
     import torch
 
-    model = load_adapter_model(args.model, args.seed)
+    model = load_adapter_model(args.trainable_base, args.seed)
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad), lr=args.lr
     )
@@ -229,7 +260,9 @@ def main() -> None:
     parser.add_argument("--export", type=Path, required=True)
     parser.add_argument("--export-sha256", required=True)
     parser.add_argument("--processor-sha256", required=True)
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--processor-path", "--model", type=Path, required=True)
+    parser.add_argument("--trainable-base", type=Path)
+    parser.add_argument("--served-gguf", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--train", action="store_true")
     parser.add_argument("--base-mapping", type=Path)
@@ -239,10 +272,29 @@ def main() -> None:
     args = parser.parse_args()
     payload = json.loads(verified_bytes(args.export, args.export_sha256))
     from scenesmith.scene_expert.slow_memory.reply_export import SCHEMA
+    from scenesmith.scene_expert.qwen4.contract import BUNDLE_SHA
+    from scenesmith.scene_expert.qwen4.processor import COMPAT_SHA
+    from scenesmith.scene_expert.qwen4.encoding import TwoViewEncoder
 
     reviewed = payload.get("schema") == SCHEMA
     if reviewed and args.train:
         parser.error("reviewed reply exports are CPU audit only under this release")
+    q4 = payload.get("base_sha256") == BUNDLE_SHA or args.processor_sha256 == COMPAT_SHA
+    if q4 and (
+        args.train
+        or args.trainable_base
+        or args.processor_sha256 != COMPAT_SHA
+        or not args.served_gguf
+    ):
+        parser.error(
+            "Qwen4 requires bound --served-gguf and processor for CPU audit only"
+        )
+    if not q4 and args.served_gguf:
+        parser.error("--served-gguf requires the reviewed Qwen4 mapping")
+    if not args.train and args.trainable_base:
+        parser.error("an audit never loads training weights")
+    if args.train and not args.trainable_base:
+        parser.error("training requires an explicit --trainable-base")
     if not reviewed and payload.get("schema") != "sceneexpert.success_trajectories.v1":
         raise ValueError("expected a reviewed single-trajectory export")
     rows = payload["replies"] if reviewed else payload["trajectories"]
@@ -251,16 +303,25 @@ def main() -> None:
     if not reviewed and (not rows or any(not r["calls"] for r in rows)):
         raise ValueError("no complete successful repair trajectories")
     if (
-        processor_digest(args.model) != args.processor_sha256
+        processor_digest(args.processor_path) != args.processor_sha256
         or payload["processor_sha256"] != args.processor_sha256
     ):
         raise ValueError("processor differs from the frozen behavior policy")
     os.environ["HF_HUB_OFFLINE"] = "1"
-    processor = _load_processor(
-        {"model": {"multimodal": True, "trust_remote_code": False}}, str(args.model)
-    )
+    if q4:
+        processor = TwoViewEncoder(
+            args.processor_path, args.served_gguf, payload["base_sha256"]
+        )
+    else:
+        processor = _load_processor(
+            {"model": {"multimodal": True, "trust_remote_code": False}},
+            str(args.processor_path),
+        )
     if reviewed:
-        print(json.dumps(audit_reviewed(processor, rows)))
+        report = audit_reviewed(processor, rows)
+        if q4:
+            report["binding"] = processor.binding
+        print(json.dumps(report))
         return
     counts = []
     for row in rows:
@@ -280,7 +341,7 @@ def main() -> None:
         if not math.isfinite(args.lr) or args.lr <= 0:
             parser.error("expected a positive finite learning rate")
         verify_training_base(
-            args.model,
+            args.trainable_base,
             json.loads(verified_bytes(args.base_mapping, args.base_mapping_sha256)),
             payload,
         )
@@ -308,6 +369,7 @@ def main() -> None:
     print(
         json.dumps(
             {
+                **({"binding": processor.binding} if q4 else {}),
                 "trajectories": len(counts),
                 "supervised_tokens_per_trajectory": counts,
                 "trained": args.train,

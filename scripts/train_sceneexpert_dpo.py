@@ -305,6 +305,15 @@ def _select_capacity_pair(processor: Any, dataset: Any) -> tuple[Any, dict[str, 
     }
 
 
+def require_multimodal(processor: Any) -> None:
+    """Fail before templating when AutoProcessor silently returned a tokenizer."""
+    if (not callable(processor) or not callable(getattr(processor, "apply_chat_template", None))
+            or getattr(processor, "tokenizer", None) is None
+            or not callable(getattr(processor, "image_processor", None))):
+        raise ValueError("multimodal processor required, got text-only or incomplete "
+                         + type(processor).__name__)
+
+
 def _load_processor(config: dict[str, Any], model_ref: str) -> Any:
     """Load tokenizer/processor assets only; never load or allocate model weights."""
     from transformers import AutoProcessor, AutoTokenizer
@@ -314,6 +323,8 @@ def _load_processor(config: dict[str, Any], model_ref: str) -> Any:
     processor = cls.from_pretrained(
         model_ref, trust_remote_code=bool(model_cfg.get("trust_remote_code", True)),
     )
+    if model_cfg.get("multimodal", False):
+        require_multimodal(processor)
     tokenizer = getattr(processor, "tokenizer", processor)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

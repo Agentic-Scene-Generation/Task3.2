@@ -420,11 +420,13 @@ def finish(output: Path, launch: dict, *, root: Path | None = None) -> None:
 RESERVED = frozenset({"370", "434", "447", "464"})
 
 
-def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> None:
+def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict,
+            *, step=lambda _: None) -> None:
     """Validate a new PI-bound TRAIN plan without starting a service."""
     from .launch import TREE, HSSD, BASE, source
     from ..policy_pair import _verified_file
 
+    step("visit_binding")
     validate_roots(output, env)
     validate_binding(plan, policy)
     q = plan["q4_visit"]
@@ -449,6 +451,7 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
         and digest(source()) == q["source_sha256"],
         "new cold Q4 TRAIN source required",
     )
+    step("service_acceptance")
     acceptance = _json(_verified_file(root, q["service_acceptance"]))
     require(
         acceptance["scope"] == "q8_service_review"
@@ -461,6 +464,7 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
         ),
         "missing Q4 service acceptance",
     )
+    step("mapping_review")
     mapping = _json(_verified_file(root, q["mapping_review"]))
     require(
         mapping["approved"] is True
@@ -471,6 +475,7 @@ def prepare(root: Path, plan: dict, policy: dict, output: Path, env: dict) -> No
     )
     from .processor import verify
 
+    step("processor_inventory")
     actual = verify(root, plan["processor_path"])
     require(
         all(mapping["mapping"].get(k) == v for k, v in actual.items()),
@@ -550,13 +555,12 @@ def _check_grant(plan, launch, assignment, approval, allocation):
     )
 
 
-def execute(
-    root, args, plan, launch, assignment, case, cmd, env, output, admission, bank
-):
-    """Start only after natural assignment checks and a separate scoped Q4 approval."""
-    from .launch import check_deployment, owned_service, _scene, _space, source
-    from ..policy_pair import _write_terminal
+def read_execution(args, plan: dict, launch: dict, assignment: dict, output: Path,
+                   env: dict, *, step=lambda _: None) -> dict:
+    """Read scoped permissions and actual volume capacity before any subprocess."""
+    from .launch import _space
 
+    step("scoped_grant")
     validate_roots(output, env)
     require(fields(plan), "missing Q4 execution use")
     approval = args.approval.read_bytes()
@@ -566,16 +570,31 @@ def execute(
         sha(args.plan.read_bytes()) == launch["plan_sha256"] and not output.exists(),
         "changed Q4 plan or reused attempt",
     )
+    step("output_reservation")
+    parent = next(p for p in output.parents if p.exists())
+    _space(parent)
+    require(parent.is_dir() and shutil.disk_usage(parent).free >= plan["minimum_free_bytes"],
+            "output reservation")
+    return dict(
+        approval_sha256=sha(approval),
+        allocation_receipt_sha256=sha(allocation),
+    )
+
+
+def execute(
+    root, args, plan, launch, assignment, case, cmd, env, output, admission, bank
+):
+    """Start only after natural assignment checks and a separate scoped Q4 approval."""
+    from .launch import check_deployment, owned_service, _scene, _space, source
+    from ..policy_pair import _write_terminal
+
+    launch.update(read_execution(args, plan, launch, assignment, output, env))
     check_deployment()
     output.parent.mkdir(parents=True, exist_ok=True)
     _space(output.parent)
     require(
         shutil.disk_usage(output.parent).free >= plan["minimum_free_bytes"],
         "output reservation",
-    )
-    launch.update(
-        approval_sha256=sha(approval),
-        allocation_receipt_sha256=sha(allocation),
     )
     output.mkdir(mode=0o700)
     log = output / "q4_service"

@@ -360,22 +360,9 @@ def visit_command(root: Path, plan: dict, sha: str, bank: Path, policy: dict,
     return cmd, env, output
 
 
-def dispatch(root, args, plan, sha):
-    from scenesmith.scene_expert.bank_admission import (
-        certified_plan_bytes,
-        verify_bank_bytes,
-    )
-    from scenesmith.scene_expert.base_worker_observer import (
-        exclusive,
-        model_path,
-        observed_service,
-        reconcile,
-    )
-    from scenesmith.scene_expert.joint_release import file_hash
-    from scenesmith.scene_expert.slow_memory.paired import digest
-
-    from scenesmith.scene_expert.policy_pair import _REQUIRED_SOURCES, _verified_file
-
+def required_sources(plan: dict) -> set[str]:
+    """Return the production source requirements for a signed visit."""
+    from .policy_pair import _REQUIRED_SOURCES
     required = set(_REQUIRED_SOURCES) | {
         "scenesmith/experiments/indoor_scene_generation.py",
         "scenesmith/scene_expert/natural_visit.py",
@@ -384,10 +371,9 @@ def dispatch(root, args, plan, sha):
         "scenesmith/scene_expert/slow_memory/repair_policy.py",
         "configurations/experiment/scene_rsi_community.yaml",
     }
-    from .qwen4.use import development, fields, scope
+    from .qwen4.use import development
 
     dev = development(plan)
-    use = fields(plan)
     if dev or plan.get("purpose") == "natural_first_visit":
         required.update({
             "scenesmith/agent_utils/turn_trimming_session.py", "scenesmith/utils/openai.py",
@@ -424,17 +410,38 @@ def dispatch(root, args, plan, sha):
             f"scenesmith/scene_expert/qwen4/{name}"
             for name in ("visit.py", "contract.py", "launch.py", "service.py", "audit.py", "processor.py", "processor_files.json", "runtime.json")
         )
-    if use:
+    if dev or {"use_purpose", "use_review", "allowed_consumers"}.intersection(plan):
         required.add("scenesmith/scene_expert/qwen4/use.py")
     if dev:
         required.update({"scenesmith/scene_expert/qwen4/preview.py",
                          "scenesmith/scene_expert/qwen4/q8.json",
                          "scenesmith/scene_expert/qwen4/protection.py"})
-    if not required.issubset(ref["path"] for ref in plan["source_files"]):
+    return required
+
+
+def _read_visit(root: Path, args, plan: dict, sha: str, step) -> tuple:
+    """Rebuild the entire input contract without creating output or invoking services."""
+    from .bank_admission import certified_plan_bytes
+    from .base_worker_observer import model_path
+    from .joint_release import file_hash
+    from .slow_memory.paired import digest
+    from .policy_pair import _verified_file
+    from .qwen4.use import development, fields
+
+    step("plan_bytes")
+    raw = args.plan.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha or json.loads(raw) != plan:
+        raise ValueError("changed visit plan")
+    step("purpose")
+    dev, use = development(plan), fields(plan)
+    step("source_inventory")
+    if not required_sources(plan).issubset(ref["path"] for ref in plan["source_files"]):
         raise ValueError("incomplete source-content inventory")
     for ref in plan["source_files"]:
         _verified_file(root, ref)
+    step("target_and_history")
     target, case = selected_target(root, plan)
+    step("semantics_and_policy")
     if "semantics" in plan.get("repair_observation", {}):
         from scenesmith.scene_expert.slow_memory.repair_index import preflight_semantics
 
@@ -451,11 +458,18 @@ def dispatch(root, args, plan, sha):
     from .qwen4.contract import ALIAS
     if (policy["base_model"] == ALIAS) != ("q4_visit" in plan):
         raise ValueError("unbound Q4 behavior policy")
+    step("certified_bank")
     bank = inside(root, plan["memory_dir"])
+    if dev and plan["fast_condition"] == "cold_empty":
+        from .bank_admission import BANK_FILES
+
+        if any((bank / name).stat().st_size for name in BANK_FILES if name != "manifest.json"):
+            raise ValueError("development cold bank contains records or events")
     assigned = {target["case_id"]: case}
     admission = certified_plan_bytes(root, plan, assigned)
     if policy["fast_sha256"] != digest(plan["memory_sha256"]):
         raise ValueError("base policy and frozen fast bank differ")
+    step("command_and_limits")
     cmd, env, output = visit_command(root, plan, sha, bank, policy, admission, bool(use))
     if (
         type(plan["minimum_free_bytes"]) is not int
@@ -474,7 +488,87 @@ def dispatch(root, args, plan, sha):
     if "q4_visit" in plan and not args.inspect:
         from .qwen4.visit import prepare
 
-        prepare(root, plan, policy, output, env)
+        prepare(root, plan, policy, output, env, step=step)
+    return target, case, policy, bank, admission, cmd, env, output, assignment
+
+
+def _read_grant(args, plan: dict, sha: str, step) -> dict:
+    from .qwen4.use import scope
+
+    step("approval")
+    if args.arm != "base" or not args.approval:
+        raise ValueError("one approved base arm required")
+    approval = json.loads(args.approval.read_bytes())
+    step("allocation")
+    if not args.allocation_receipt:
+        raise ValueError("missing actual allocation receipt")
+    allocation = json.loads(args.allocation_receipt.read_bytes())
+    step("scope_and_resources")
+    if (
+        approval.get("approved") is not True
+        or approval.get("authorized_arms") != ["base"]
+        or approval.get("scope") != scope(plan)
+        or approval.get("plan_sha256") != sha
+        or allocation.get("plan_sha256") != sha
+        or allocation.get("arm") != "base"
+        or not all(_safe_id(allocation.get(k)) for k in ("worker_uid", "job_uid"))
+        or any(
+            type(allocation.get(k)) is not int or allocation[k] != v
+            for k, v in dict(
+                replicas=1,
+                restarts=0,
+                gpu_count=1,
+                hard_limit_sec=plan["hard_limit_sec"],
+            ).items()
+        )
+    ):
+        raise ValueError("approval or actual allocation differs from first visit")
+    return allocation
+
+
+def inspect_development(root: Path, plan_path: Path, plan_sha: str,
+                        approval: Path | None, allocation: Path | None) -> dict:
+    """Rehearse development admission up to the first subprocess. Never issue a grant."""
+    from types import SimpleNamespace
+    from .qwen4.use import development
+    from .qwen4.visit import read_execution
+
+    stages = ["plan_bytes"]
+    args = SimpleNamespace(plan=plan_path, approval=approval, allocation_receipt=allocation,
+                           run=True, inspect=False, arm="base")
+    try:
+        plan = json.loads(plan_path.read_bytes())
+        if isinstance(plan, dict) and plan.get("schema") == "scenersi.development.preview.v1":
+            raise ValueError("unsigned preview only, missing reviewed Q4 development plan")
+        if not isinstance(plan, dict) or not development(plan) or "q4_visit" not in plan:
+            raise ValueError("expected a Q4 development plan")
+        stages.clear()
+        target, case, policy, _, admission, _, env, output, assignment = _read_visit(
+            root, args, plan, plan_sha, stages.append
+        )
+        resources = _read_grant(args, plan, plan_sha, stages.append)
+        stages.append("launch_contract")
+        launch = launch_receipt(plan, plan_sha, target, case, output, policy, resources,
+                                json.loads(admission))
+        read_execution(args, plan, launch, assignment, output, env, step=stages.append)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, AttributeError) as exc:
+        return dict(completed=stages[:-1], stopped_at=stages[-1], admitted=False,
+                    reason=str(exc) or type(exc).__name__)
+    return dict(completed=stages, stopped_at="check_deployment", admitted=False,
+                reason="runtime libraries, launch and real execution not tested")
+
+
+def dispatch(root, args, plan, sha):
+    from .bank_admission import verify_bank_bytes
+    from .base_worker_observer import exclusive, model_path, observed_service, reconcile
+    from .joint_release import file_hash
+    from .qwen4.use import development
+
+    dev = development(plan)
+    target, case, policy, bank, admission, cmd, env, output, assignment = _read_visit(
+        root, args, plan, sha, lambda _: None
+    )
+    assigned = {target["case_id"]: case}
     if args.inspect:
         from scenesmith.scene_expert.slow_memory.success_trajectory import export
 
@@ -526,30 +620,7 @@ def dispatch(root, args, plan, sha):
             )
         )
         return 0
-    if args.arm != "base" or not args.approval or not args.allocation_receipt:
-        raise ValueError("one approved and allocated base arm required")
-    approval, allocation = (
-        json.loads(p.read_bytes()) for p in (args.approval, args.allocation_receipt)
-    )
-    if (
-        approval.get("approved") is not True
-        or approval.get("authorized_arms") != ["base"]
-        or approval.get("scope") != scope(plan)
-        or approval.get("plan_sha256") != sha
-        or allocation.get("plan_sha256") != sha
-        or allocation.get("arm") != "base"
-        or not all(_safe_id(allocation.get(k)) for k in ("worker_uid", "job_uid"))
-        or any(
-            type(allocation.get(k)) is not int or allocation[k] != v
-            for k, v in dict(
-                replicas=1,
-                restarts=0,
-                gpu_count=1,
-                hard_limit_sec=plan["hard_limit_sec"],
-            ).items()
-        )
-    ):
-        raise ValueError("approval or actual allocation differs from first visit")
+    allocation = _read_grant(args, plan, sha, lambda _: None)
     if "q4_visit" in plan:
         from .qwen4.visit import execute
 
