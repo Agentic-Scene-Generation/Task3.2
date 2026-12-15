@@ -6,10 +6,10 @@ import argparse
 import csv
 import json
 import os
-from pathlib import Path
 import re
 import time
 import zipfile
+from pathlib import Path
 
 from .bank import EMPTY
 from .oriented import source
@@ -151,7 +151,6 @@ def development_assignment(packet: dict) -> dict:
 
 def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
     """B's only supported research launch is one cold source after a separate PI pin."""
-    from scenesmith.scene_expert.config_utils import resolve_component_flags
     from .provider import reject_overlap
 
     reject_overlap()
@@ -213,6 +212,25 @@ def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
         "unverified SDK pair",
     )
     cfg = packet["resolved_config"]
+    validate_config(cfg, path, origin)
+    scope = dict(
+        run=path.name,
+        arm="X",
+        dir=str(path.resolve()),
+        use=development_assignment(packet),
+        limits=packet["limits"],
+        spec=spec,
+        slot="",
+        rejections=[],
+    )
+    cfg["_astra"] = scope
+    return cfg, scope
+
+
+def validate_config(cfg: dict, path: Path, origin: dict) -> None:
+    """Validate the audited five-stage cold environment and isolate its outputs."""
+    from scenesmith.scene_expert.config_utils import resolve_component_flags
+
     exp = cfg["experiment"]
     with CSV.open(encoding="utf-8-sig", newline="") as f:
         prompt = next(
@@ -276,18 +294,6 @@ def prepare(packet: dict, path: Path, revision_info: dict) -> tuple[dict, dict]:
         section.setdefault("scene_expert", {}).setdefault("memory", {}).update(
             dir=str((path / "memory").resolve()), read_only=True
         )
-    scope = dict(
-        run=path.name,
-        arm="X",
-        dir=str(path.resolve()),
-        use=development_assignment(packet),
-        limits=packet["limits"],
-        spec=spec,
-        slot="",
-        rejections=[],
-    )
-    cfg["_astra"] = scope
-    return cfg, scope
 
 
 def cold(packet_path: Path, path: Path, rev: dict) -> None:
@@ -310,6 +316,7 @@ def cold(packet_path: Path, path: Path, rev: dict) -> None:
     packet = parse(raw)
     cfg, scope = prepare(packet, path, rev)
     from omegaconf import OmegaConf
+
     from scenesmith.experiments.indoor_scene_generation import (
         IndoorSceneGenerationExperiment,
     )

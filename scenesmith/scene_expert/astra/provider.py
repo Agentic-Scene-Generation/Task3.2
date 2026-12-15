@@ -111,7 +111,10 @@ class Runtime:
     ):
         require(
             mode in ("astra", "joint")
-            and arm in ("X", "H", "P", "M", "joint")
+            and (
+                arm in ("X", "H", "P", "M", "joint")
+                or (arm == "Y" and hasattr(ledger, "sending"))
+            )
             and (mode == "joint") == (arm == "joint"),
             "scope",
         )
@@ -197,9 +200,23 @@ class Runtime:
         )
         require(
             transport is not None
-            or self.mode == "astra"
-            and self.arm == "X"
-            and os.getenv("SCENERSI_B_WORKER") == self.run,
+            or (
+                self.mode == "astra"
+                and self.arm == "X"
+                and not hasattr(self.ledger, "sending")
+                and not hasattr(self, "intervention")
+                and os.getenv("SCENERSI_B_WORKER") == self.run
+            )
+            or (
+                hasattr(self, "decision_grant")
+                and self.arm in ("M", "P")
+                and hasattr(self, "intervention")
+                and self.ledger.plan.mode == "decisions"
+                and self.decision_grant
+                == (self.ledger.pin, self.ledger.window.allocation, self.arm, self.run)
+                and self.ledger.window.run == self.run
+                and self.ledger.window.arm == self.arm
+            ),
             "unapproved network",
         )
         self.mock = transport is not None
@@ -210,6 +227,12 @@ class Runtime:
             if hasattr(self, "batch"):
                 await self.batch.stage(self, req)
             self.before(req)
+            if hasattr(self.ledger, "sending"):
+                self.ledger.sending(req.extensions["astra_seq"], req.content)
+
+        def before_sync(req: Any) -> None:
+            require(not hasattr(self.ledger, "sending"), "serial async writer only")
+            self.before(req)
 
         async def after(resp: Any) -> None:
             await resp.aread()
@@ -218,7 +241,7 @@ class Runtime:
         self.sync = OpenAI(
             **options,
             http_client=httpx.Client(
-                **http, event_hooks={"request": [self.before], "response": [self.after]}
+                **http, event_hooks={"request": [before_sync], "response": [self.after]}
             ),
         )
         self.aio = AsyncOpenAI(
@@ -290,6 +313,12 @@ class Runtime:
             "local correlation header",
         )
         body = parse(req.content)
+        slot_sha = None
+        if hasattr(self, "intervention"):
+            require(not self.slot and not hasattr(self, "repair"), "mixed intervention")
+            slot_sha = self.intervention.check(
+                ident, req.content, check_only=check_only
+            )
         if hasattr(self, "repair") and not self.repair_seen:
             from .joint import ordered_digest
 
@@ -351,7 +380,7 @@ class Runtime:
                     if isinstance(r, dict) and r.get("type") == "function_call_output"
                 ],
                 delivery_sha=digest(self.delivery) if delivered else None,
-                slot_sha=digest(self.slot) if visible else None,
+                slot_sha=digest(self.slot) if visible else slot_sha,
             ),
             check_only=check_only,
         )
@@ -385,7 +414,7 @@ class Runtime:
             require(first not in self.groups, "duplicate response item id")
             self.groups[first] = (
                 (ident["stage"], ident["role"]),
-                seq,
+                seq + getattr(self, "prefix_length", 0),
                 [digest(x) for x in reply["output"]],
                 [c["call_id"] for c in calls],
             )
@@ -413,6 +442,7 @@ class Runtime:
 
     def wrap_tools(self, agent: Any, scene: Any) -> Any:
         from agents import FunctionTool
+
         from scenesmith.scene_expert.slow_memory.repair_edits import _objects
 
         def wrap(tool: Any) -> Any:
@@ -559,6 +589,10 @@ def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
                 model_settings = _settings(
                     model_settings, runtime.ledger.limits["per_output"]
                 )
+                if hasattr(runtime, "intervention"):
+                    kw["input"] = runtime.intervention.decorate(
+                        stage, role, event, kw["input"]
+                    )
                 if (
                     hasattr(runtime, "repair")
                     and not runtime.repair_seen
