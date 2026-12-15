@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import time
 import zipfile
 
@@ -388,6 +387,7 @@ def main() -> None:
                     self.fork_audit = None
                     self.continuations = None
                     self.geometry = {}
+                    self.choices = {}
                     self.durations = {}
                     self.skipped = []
                     self.failed = []
@@ -401,6 +401,10 @@ def main() -> None:
                         self.failed.append(report.nodeid)
                     elif report.when == "call":
                         self.passed.append(report.nodeid)
+                        if "test_astra_choices.py::" in report.nodeid:
+                            self.choices[report.nodeid] = parse(
+                                dict(report.user_properties)["choice"]
+                            )
                         if "test_astra_geometry.py::" in report.nodeid:
                             props = dict(report.user_properties)
                             self.geometry[report.nodeid] = parse(
@@ -429,6 +433,7 @@ def main() -> None:
                         [
                             "tests/unit/test_astra_fork.py",
                             "tests/unit/test_astra_geometry.py",
+                            "tests/unit/test_astra_choices.py",
                             "tests/unit/test_astra_serial.py",
                         ]
                         if focused
@@ -445,6 +450,7 @@ def main() -> None:
             )
             require(
                 rc == 0
+                and checks.choices
                 and checks.geometry
                 and checks.fork_audit is not None
                 and not checks.skipped

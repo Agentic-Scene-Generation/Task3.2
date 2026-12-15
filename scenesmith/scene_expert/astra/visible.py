@@ -89,6 +89,7 @@ def coverage(
     allowed: set[str],
     *,
     session: GeometrySession | None = None,
+    issue: bool = True,
 ) -> dict:
     """Audit raw prompts without reading annotations or injecting fixture limits.
 
@@ -109,7 +110,15 @@ def coverage(
     )
     try:
         (idx, prompt), state, refs = observations(history)
-        rule = register(prompt, *terms)["semantics"]["primary"]
+        try:
+            rule = register(prompt, *terms, offline=True)["semantics"]["primary"]
+        except ValueError:
+            out.update(
+                public_task=prompt,
+                missing=["in_front_of/ambiguous_or_reversed_roles"],
+                next_observations=[],
+            )
+            return out
         out.update(
             task=idx,
             prompt_digest=digest(prompt),
@@ -178,7 +187,13 @@ def coverage(
                 "out of order geometry",
             )
             packet = parse(history[obs["result"]]["output"])
-            decision = session.decide(packet, obs["call"], out, terms)
+            if packet.get("unavailable") is True:
+                out.update(
+                    missing=["floor/unsupported_attachment_or_geometry"],
+                    next_observations=[],
+                )
+                return out
+            decision = session.decide(packet, obs["call"], out, terms, issue=issue)
             out.update(
                 geometry_ref=dict(
                     pre=packet["pre"],
@@ -187,6 +202,15 @@ def coverage(
                 ),
                 next_observations=[],
             )
+            if (
+                decision["action"] == "abstain"
+                and "observe_scene" in (allowed - {r["tool"] for r in refs})
+                and any(
+                    "ambiguous" in k or "unparsed" in k for k in decision["missing"]
+                )
+            ):
+                out["next_observations"] = ["observe_scene"]
+                decision["action"] = "observe"
             out.update(decision)
             return out
         missing.extend(

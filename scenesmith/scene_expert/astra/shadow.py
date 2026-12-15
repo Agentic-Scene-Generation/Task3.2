@@ -1,7 +1,4 @@
-"""CPU shadow diagnostic for a floor-supported, centered rectangular front relation.
-
-Only fixture policy, never a source of production recommendations or training rows.
-"""
+"""Offline floor recommendations and paired, synthetic shadow comparisons."""
 
 from __future__ import annotations
 
@@ -154,6 +151,133 @@ def rank(view: dict, source: dict | None) -> dict:
     return out
 
 
+def _floor_rank(view: dict, source: dict | None) -> dict:
+    """Compare only paired interventions supported by the sealed continuation fixture.
+
+    Synthetic future loss is a test oracle, never a delivery label or an
+    authorization to modify the recommendation. With two arms, swapping both
+    labels is the only permutation with no fixed point.
+    """
+    from .continuation import verified
+
+    choices = view["choices"]
+    require(view["frozen"] == digest(choices), "candidate drift")
+    p = min(choices, key=lambda k: round(choices[k]["travel"], 12))
+    require(view["program"] == p, "program drift")
+    report = dict(
+        program=p,
+        selected=p,
+        shadow=p,
+        shuffled=p,
+        calibrated=False,
+        hit=False,
+        advantage=None,
+        original=view["original"],
+        frozen=view["frozen"],
+        delivery=None,
+        scope="synthetic_continuation_only",
+    )
+    if not source or len(choices) < 2 or choices[p]["action"] == "hold":
+        report["fallback"] = "no_history" if not source else "no_comparison"
+        return report
+    # Matching is on relative actions, not the wording of the task. An
+    # unrelated sentence or an immutable anchor cannot disable retrieval.
+    report["fallback"] = "incompatible_or_unverified"
+    try:
+        pair = verified(source)
+        if any(r["damage"] or r["delivered"] is not None for r in pair.values()):
+            return report
+        objects = objects_of(parse(source["initial"]["state"]))
+        boxes = {k: _rect(o) for k, o in objects.items()}
+        x, y = boxes["anchor"][:2]
+        depth = 2 * boxes["subject"][3]
+
+        def relative(name: str) -> list:
+            cx, cy, w, d = boxes[name]
+            return [round(v / depth, 6) for v in (cx - x, cy - y, 2 * w, 2 * d)]
+
+        # The old box continuation has no dependent loads or neighbors.
+        # Do not transfer its cost across a different moving dependency.
+        if view["rules"]["beside"] or any(
+            r["relation"] == "supports" and r["roles"][0] == view["roles"]["subject"]
+            for r in view["rules"]["obligations"]
+        ):
+            report["fallback"] = "dependency_mismatch"
+            return report
+        if view["relative"] != [
+            relative("subject"),
+            relative("anchor"),
+            [relative("peer")],
+        ]:
+            return report
+        labels = {}
+        for label, row in pair.items():
+            hits = [
+                k
+                for k, v in choices.items()
+                if abs(v["lateral"]) < 1e-8
+                and math.isclose(
+                    v["gap"] / view["depth"], row["normalized_gap"], abs_tol=1e-8
+                )
+            ]
+            if len(hits) != 1:
+                return report
+            labels[label] = hits[0]
+        if len(set(labels.values())) != 2 or p not in labels.values():
+            return report
+        # Abstain from estimating any out-of-support action. P wins ties.
+        other = next(k for k in labels.values() if k != p)
+        losses = {labels[name]: row["future_loss"] for name, row in pair.items()}
+        advantage = losses[p] - losses[other]
+        report.update(
+            hit=True,
+            fallback=None,
+            matched=labels,
+            advantage=advantage,
+            shadow=other if advantage > 0 else p,
+            shuffled=other if advantage < 0 else p,
+            history=digest(source),
+            loss=losses,
+        )
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        ArithmeticError,
+    ):
+        return report
+    return report
+
+
+def funnel(plan: dict, writes: list) -> dict:
+    """Count one assigned offline receiver, including abstentions and singletons."""
+    view = plan.get("view", plan.get("public", {}))
+    rank_info = plan.get("rank", {})
+    candidate = view.get("choices", {}).get(rank_info.get("selected"), {})
+    linked = [
+        w
+        for w in writes
+        if w.get("origin") == "checked_program"
+        and w.get("executed") is True
+        and w["pre"] == view.get("pre")
+        and w["frozen"] == view.get("frozen")
+        and w["candidate"] == candidate.get("id")
+    ]
+    return dict(
+        assigned=1,
+        identifiable=int(bool(view.get("rules")) and not view["rules"]["blocked"]),
+        feasible=len(view.get("choices", {})),
+        multiple=int(len(view.get("choices", {})) > 1),
+        hit=int(rank_info.get("hit", False)),
+        shadow_change=int(rank_info.get("shadow") != rank_info.get("program")),
+        actual_change=int(rank_info.get("selected") != rank_info.get("program")),
+        native=int(len(linked) == 1),
+        delivered=None,
+    )
+
+
 def prepare(
     data: dict,
     manifest: dict,
@@ -178,6 +302,14 @@ def prepare(
         and manifest["family"] not in manifest["excluded"],
         "source overlap",
     )
+    *_, history = reconstruct(data, receiver, manifest["prefix_pin"])
+    view = observe(history, receiver["roles"])
+    if view is None:
+        body = parse(data["turns"][-1][0])
+        allowed = {t["name"] for t in body["tools"] if t.get("type") == "function"}
+        report = coverage(
+            history, receiver.get("terms", ()), allowed, session=session, issue=False
+        )
     if source is None:
         from .bank import EMPTY
 
@@ -190,24 +322,21 @@ def prepare(
             and source["fixture"] is True,
             "wrong source",
         )
-    *_, history = reconstruct(data, receiver, manifest["prefix_pin"])
-    view = observe(history, receiver["roles"])
-    if view is None:
-        body = parse(data["turns"][-1][0])
-        allowed = {t["name"] for t in body["tools"] if t.get("type") == "function"}
-        report = coverage(history, receiver.get("terms", ()), allowed, session=session)
-        if report["action"] != "move":
-            return dict(reached=False, arms={}, allocation=3, public=report)
-        # This is an offline geometry control. No history changes the program.
-        result = dict(
-            program="projection",
-            selected="projection",
-            shadow="projection",
-            calibrated=False,
-            hit=False,
-            advantage=None,
-        )
+    public = view is None
+    visible_input = ordered_digest([parse(raw) for raw, _ in data["turns"]])
+    if public:
+        if report["action"] not in ("move", "hold"):
+            return dict(
+                reached=False,
+                arms={},
+                allocation=3,
+                public=report,
+                receiver=receiver,
+                prefix_pin=manifest["prefix_pin"],
+                visible_input=visible_input,
+            )
         view = report
+        result = _floor_rank(view, source)
     else:
         result = rank(view, source)
     # Both branches get the same public choices. An uncalibrated rank never changes the request.
@@ -220,7 +349,11 @@ def prepare(
     ):
         if not label:
             slots[arm] = ""
-        elif label == "projection":
+        elif public and choice[label]["action"] == "hold":
+            slots[arm] = (
+                "Hold the current position. Recheck deferred obligations at delivery."
+            )
+        elif public:
             slots[arm] = (
                 "Preserve access and support. Observe or hold if uncertain. "
                 + json.dumps(choice[label]["args"], sort_keys=True)
@@ -254,7 +387,11 @@ def prepare(
         )
         for k, slot in slots.items()
     }
+    if public and view["action"] == "move":
+        require(session is not None, "no geometry session")
+        session.select_frozen(view["frozen"], choice[result["selected"]]["id"])
     return dict(
+        visible_input=visible_input,
         reached=True,
         arms=arms,
         allocation=3,

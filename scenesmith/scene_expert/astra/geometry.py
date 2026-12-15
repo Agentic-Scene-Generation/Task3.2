@@ -5,18 +5,17 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import math
-import re
 from typing import Any
 
 from shapely import affinity
 from shapely.errors import GEOSException
-from shapely.geometry import LineString, MultiPoint, Polygon, box
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
 from shapely.ops import unary_union
 
 from .responses_wire import digest, parse, require
 
 TOOL = "observe_floor_geometry"
-VERSION = "astra.public_floor.v1"
+VERSION = "astra.public_floor.v2"
 EPS = 1e-8  # metre-scale numerical tolerance, not a task clearance
 INVALID = (
     ValueError,
@@ -114,6 +113,7 @@ def _scene(scene: Any, cfg: Any) -> dict:
             "unsupported attachment",
         )
         item = _body(obj)
+        item["description"] = obj.description
         item["floor_contact"] = (
             None
             if floor is None
@@ -148,7 +148,8 @@ class GeometrySession:
         self.epoch = 0
         self.last = None
         self.used = set()
-        self._issued = None
+        self._issued = self._pending = None
+        self.writes: list[dict] = []
         self.tool = FunctionTool(
             name=TOOL,
             description="Read current floor contact, footprints, reservations and connectivity in metres.",
@@ -162,7 +163,7 @@ class GeometrySession:
         )
 
     async def _invoke(self, ctx: Any, arguments: str) -> str:
-        self.last = None
+        self.last = self._issued = self._pending = None
         try:
             cid = ctx.tool_call_id
             require(
@@ -186,46 +187,137 @@ class GeometrySession:
         except INVALID:
             return json.dumps(dict(unavailable=True, version=VERSION))
 
-    def decide(self, packet: dict, cid: str, report: dict, terms: tuple) -> dict:
+    def decide(
+        self, packet: dict, cid: str, report: dict, terms: tuple, *, issue: bool = True
+    ) -> dict:
         """Issue only an action computed from the current, verified observation."""
-        self._issued = None
+        self._pending = self._issued = None
         roles = report["bindings"]
         snap = self.verify(packet, cid, roles, report["state"]["output"])
         result = project(snap, roles, terms, report["public_task"])
         if result["action"] == "move":
-            self._issued = (
+            from copy import deepcopy
+
+            selected = result["choices"][result["program"]]
+            self._pending = (
                 self.last,
                 packet["pre"],
-                digest(result["choices"]["projection"]["args"]),
+                result["frozen"],
+                deepcopy(selected),
             )
+            if issue:
+                self.select_frozen(result["frozen"], selected["id"])
         return result
 
+    def select_frozen(self, frozen: str, candidate: str) -> None:
+        """Arm only the internally computed program, never a shadow alternative."""
+        item, self._pending = self._pending, None
+        self._issued = None
+        require(
+            item
+            and item[0] == self.last
+            and item[2] == frozen
+            and item[3]["id"] == candidate,
+            "unissued selection",
+        )
+        self._issued = item
+
+    def _consume(self) -> tuple:
+        ticket, stamp = self._issued, self.last
+        self.epoch += 1
+        self.last = self._issued = self._pending = None
+        return ticket, stamp
+
     def checked_move(self, tool: Any) -> Any:
-        """Reject stale, changed or repeated proposals at the offline write boundary."""
+        """Consume on first attempt, including malformed requests and stale scenes."""
         require(tool.name == "move_furniture_tool", "not a native move")
-        wrapped = self.guard_write(tool)
 
         async def invoke(ctx: Any, arguments: str) -> Any:
-            require(
-                self.last
-                and self._issued
-                == (
-                    self.last,
-                    digest(_scene(self.scene, self.cfg)),
-                    digest(parse(arguments)),
-                ),
-                "unissued or stale projection",
+            ticket, stamp = self._consume()
+            row = dict(
+                call=ctx.tool_call_id,
+                tool=tool.name,
+                origin="checked_program",
+                epoch=self.epoch,
+                accepted=False,
+                executed=False,
+                delivery=None,
             )
-            return await wrapped.on_invoke_tool(ctx, arguments)
+            self.writes.append(row)
+            require(
+                ticket and stamp and ticket[0] == stamp, "unissued or stale projection"
+            )
+            _, pre, frozen, selected = ticket
+            row.update(
+                pre=pre,
+                frozen=frozen,
+                candidate=selected["id"],
+                expected=digest(selected["args"]),
+            )
+            args = parse(arguments)
+            row["sent"] = digest(args)
+            require(row["expected"] == row["sent"], "unissued parameters")
+            before = _scene(self.scene, self.cfg)
+            require(digest(before) == pre, "stale projection")
+            row["accepted"] = True
+            raw = await tool.on_invoke_tool(ctx, arguments)
+            reply = parse(raw)
+            post = _scene(self.scene, self.cfg)
+            row.update(post=digest(post), reply=digest(reply))
+            sid = args["object_id"]
+
+            def protected(frame: dict) -> dict:
+                return {
+                    k: v
+                    for k, v in frame.items()
+                    if k not in ("state", "objects", "reach")
+                } | {"objects": {k: v for k, v in frame["objects"].items() if k != sid}}
+
+            landed = post["objects"][sid]
+            old = before["objects"][sid]
+            row["unchanged"] = digest(protected(before)) == digest(protected(post))
+            row["landed"] = landed["origin"]
+            if reply.get("success") is not True:
+                require(row["post"] == pre, "failed move changed state")
+                return raw
+            require(
+                reply.get("object_id") == sid
+                and row["unchanged"]
+                and landed["floor_contact"]
+                and landed["description"] == old["description"]
+                and landed["immutable"] == old["immutable"]
+                and landed["local_offset"] == old["local_offset"]
+                and math.dist(landed["vertical"], old["vertical"]) <= EPS
+                and math.dist(landed["front"], old["front"]) <= EPS
+                and math.dist(landed["origin"][:2], [args["x"], args["y"]]) <= EPS
+                and Polygon(landed["footprint"]).hausdorff_distance(
+                    Polygon(selected["footprint"])
+                )
+                <= EPS
+                and post["reach"]["components"] == 1,
+                "unreconciled native landing",
+            )
+            row["executed"] = True
+            return raw
 
         return replace(tool, on_invoke_tool=invoke)
 
-    def guard_write(self, tool: Any) -> Any:
-        """Wrap a mutating SDK tool so even an attempted write invalidates the read."""
+    def guard_write(self, tool: Any, *, unchecked_fixture: bool = False) -> Any:
+        """Default native moves to checked dispatch. Only explicit negative controls bypass."""
+        if tool.name == "move_furniture_tool" and not unchecked_fixture:
+            return self.checked_move(tool)
 
         async def invoke(ctx: Any, arguments: str) -> Any:
-            self.epoch += 1
-            self.last = None
+            self._consume()
+            self.writes.append(
+                dict(
+                    origin="unchecked_control",
+                    tool=tool.name,
+                    call=ctx.tool_call_id,
+                    epoch=self.epoch,
+                    delivery=None,
+                )
+            )
             return await tool.on_invoke_tool(ctx, arguments)
 
         return replace(tool, on_invoke_tool=invoke)
@@ -283,13 +375,26 @@ def _events(
 
 
 def _endpoints(cut: Any) -> list:
-    from shapely.geometry import Point
-
     return [Point(cut.coords[0]), Point(cut.coords[-1])]
 
 
+def _same_position(a: dict, b: dict) -> bool:
+    """Mirror np.allclose(current, attempted, atol=1e-6) in the native move tool."""
+    return all(abs(a[k] - b[k]) <= 1e-6 + 1e-5 * abs(b[k]) for k in ("x", "y"))
+
+
 def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
-    """Enumerate checked fixed-yaw projections for a fully parsed public clause."""
+    """Freeze admissible fixed-yaw floor proposals before consulting any history.
+
+    The candidate space is sampled, not a proof of global feasibility. Ordinary
+    front requires a positive axial gap and overlapping lateral projections.
+    """
+    from .obligations import compile_floor
+
+    objects = snap["objects"]
+    rules = compile_floor(prompt, terms, objects)
+    sid, aid = roles["subject"], roles["anchor"]
+    s, a = objects[sid], objects[aid]
     result = dict(
         action="abstain",
         choices={},
@@ -297,37 +402,31 @@ def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
         missing=[],
         interval=None,
         bounds=snap["room"],
-        support={k: v["floor_contact"] for k, v in snap["objects"].items()},
+        support={k: v["floor_contact"] for k, v in objects.items()},
+        pre=digest(snap),
+        rules=rules,
+        constraints=digest([rules, roles, snap["version"]]),
+        delivery=None,
+        pending=["operation_face", "stability", "final_access", "deferred_obligations"],
+        original=dict(object_id=sid, x=s["origin"][0], y=s["origin"][1], yaw=None),
     )
 
-    def reject(reason: str) -> dict:
-        return dict(result, missing=[reason])
+    def reject(*reasons: str) -> dict:
+        return dict(result, missing=list(reasons))
 
-    # Do not silently drop other instructions or invent a numeric gap.
-    match = re.fullmatch(
-        r"(?:Place|Position|Move) (?:the |a )?"
-        + re.escape(terms[0])
-        + r" centered in front of (?:the )?"
-        + re.escape(terms[1])
-        + r"(?: with at least ([0-9]+(?:\.[0-9]+)?) m clearance)?\.?",
-        prompt.strip(),
-        re.I,
-    )
-    if not match:
-        return reject("unresolved_public_constraints")
-    sid, aid = roles["subject"], roles["anchor"]
-    objects = snap["objects"]
-    s, a = objects[sid], objects[aid]
-    if not all(result["support"].values()) or s["immutable"]:
+    if rules["blocked"]:
+        return reject(*rules["blocked"])
+    if not all(result["support"].values()):
         return reject("unsupported_or_immutable")
-    room = Polygon(snap["room"])
-    moving = Polygon(s["footprint"])
-    anchor = Polygon(a["footprint"])
-    walls = [Polygon(w["footprint"]) for w in snap["walls"]]
-    fixed = walls + [Polygon(o["footprint"]) for k, o in objects.items() if k != sid]
-    blocked = fixed + [Polygon(z["footprint"]) for z in snap["openings"]]
     if snap["reach"]["components"] != 1:
         return reject("uncertain_access")
+    room = Polygon(snap["room"])
+    shapes = {k: Polygon(v["footprint"]) for k, v in objects.items()}
+    moving, anchor = shapes[sid], shapes[aid]
+    fixed = [Polygon(w["footprint"]) for w in snap["walls"]] + [
+        v for k, v in shapes.items() if k != sid
+    ]
+    blocked = fixed + [Polygon(z["footprint"]) for z in snap["openings"]]
     fx, fy = a["front"]
     ax, ay = anchor.centroid.coords[0]
     sx, sy = moving.centroid.coords[0]
@@ -335,58 +434,180 @@ def project(snap: dict, roles: dict, terms: tuple, prompt: str) -> dict:
     def axial(x: float, y: float) -> float:
         return (x - ax) * fx + (y - ay) * fy
 
-    old = axial(sx, sy)
-    separation = min(axial(*v) for v in moving.exterior.coords) - max(
-        axial(*v) for v in anchor.exterior.coords
+    def side(x: float, y: float) -> float:
+        return (x - ax) * fy - (y - ay) * fx
+
+    def span(shape: Polygon, axis: Any) -> tuple:
+        values = [axis(x, y) for x, y in shape.exterior.coords]
+        return min(values), max(values)
+
+    old, lateral = axial(sx, sy), side(sx, sy)
+    bottom, top = span(moving, axial)
+    half = (top - bottom) / 2
+    width = (span(moving, side)[1] - span(moving, side)[0]) / 2
+    edge = span(anchor, axial)[1]
+    margin = span(anchor, side)[1] + width
+    gap = rules["minimum"]
+    if gap is not None and not math.isfinite(gap):
+        return reject("clearance_m/nonfinite")
+    lower = edge + half + (gap or 0.0)
+    result.update(
+        gap_source="public_clause" if gap is not None else "interior_or_observed",
+        minimum_gap_m=gap,
+        depth=2 * half,
+        initial_lateral=lateral,
+        initial_gap=bottom - edge,
     )
-    # Without an explicit threshold, preserve an observed positive front gap.
-    # Never infer a usable clearance from overlap or a future outcome.
-    gap = float(match.group(1)) if match.group(1) else separation
-    if not math.isfinite(gap) or gap <= 0:
-        return reject("no_positive_gap")
-    result["gap_source"] = "public_clause" if match.group(1) else "preserve_measured"
-    lower = old + gap - separation
-    events = _events((ax, ay), (fx, fy), moving, room, blocked, lower)
-    samples = {lower, max(old, lower)}
-    for left, right in zip(events, events[1:]):
-        samples.update((left + EPS, right - EPS, (left + right) / 2))
-    checked = []
-    for distance in sorted(samples):
-        if distance < lower or not events or distance > events[-1]:
-            continue
-        dx, dy = ax + distance * fx - sx, ay + distance * fy - sy
-        shape = affinity.translate(moving, dx, dy)
-        if not room.covers(shape) or any(shape.intersects(poly) for poly in blocked):
-            continue
-        actual = min(axial(*v) for v in shape.exterior.coords) - max(
-            axial(*v) for v in anchor.exterior.coords
-        )
-        if actual + EPS < gap:
-            continue
-        reach = _free(room, snap["robot_width"], fixed + [shape])
-        if reach["components"] != 1:
-            continue
-        args = dict(
-            object_id=sid, x=s["origin"][0] + dx, y=s["origin"][1] + dy, yaw=None
-        )
-        checked.append(
-            dict(
-                args=args,
-                gap=actual,
-                travel=math.hypot(dx, dy),
-                reach=reach,
-                footprint=_vertices(shape),
+
+    # Protect observed adjacency: keep side and positive side-face overlap,
+    # never increase edge distance or allow another footprint between the pair.
+    def adjacent(shape: Polygon, peer: Polygon) -> bool:
+        lo, hi = span(shape, axial)
+        u, v = span(peer, axial)
+        left, right = span(shape, side)
+        l, r = span(peer, side)
+        old_left, old_right = span(moving, side)
+        return (
+            min(hi, v) - max(lo, u) > EPS
+            and ((right < l and old_right < l) or (left > r and old_left > r))
+            and shape.distance(peer) <= moving.distance(peer) + EPS
+            and not any(
+                p.intersects(shape.union(peer).convex_hull)
+                for p in blocked
+                if not p.equals(peer)
             )
         )
+
+    neighbors = [shapes[k] for k in rules["beside"]]
+    if any(not adjacent(moving, p) for p in neighbors):
+        return reject("beside/unverified_initial_adjacency")
+    # Project obstacle extrema into the anchor frame. Each open side interval
+    # yields a representative ray. Current lateral offset is evaluated first.
+    sides = [0.0]
+    if not rules["centered"]:
+        breaks = {-margin, margin, 0.0}
+        for poly in [room, *blocked]:
+            # Rotating coincident floor boundaries may add non-corner
+            # vertices during intersection. They must not seed extra rays.
+
+            ring = list(poly.exterior.coords)[:-1]
+            for i, v in enumerate(ring):
+                if (
+                    Point(v).distance(
+                        LineString([ring[i - 1], ring[(i + 1) % len(ring)]])
+                    )
+                    <= EPS
+                ):
+                    continue
+                for x in (side(*v) - width, side(*v) + width):
+                    if abs(x) < margin:
+                        breaks.add(x)
+        cuts = sorted(breaks)
+        sides = [
+            lateral,
+            0.0,
+            *((l + r) / 2 for l, r in zip(cuts, cuts[1:]) if r - l > EPS),
+        ]
+    checked = []
+    for x in dict.fromkeys(sides):
+        if abs(x) >= margin - EPS:
+            continue
+        center = (ax + x * fy, ay - x * fx)
+        events = _events(center, (fx, fy), moving, room, blocked, lower)
+        if not events:
+            continue
+        # The last event is where the translated footprint clears the
+        # entire original axial span. It imposes no lower bound on the task.
+        samples = {lower, old, old + 2 * half}
+        for left, right in zip(events, events[1:]):
+            if right - left > EPS:
+                samples.add((left + right) / 2)
+        for distance in sorted(samples):
+            if distance + EPS < lower or distance > events[-1]:
+                continue
+            dx, dy = center[0] + distance * fx - sx, center[1] + distance * fy - sy
+            args = dict(
+                object_id=sid, x=s["origin"][0] + dx, y=s["origin"][1] + dy, yaw=None
+            )
+            hold = _same_position(result["original"], args)
+            if hold:
+                dx = dy = 0.0
+                args = result["original"].copy()
+            elif rules["locked"] or s["immutable"]:
+                continue
+            shape = affinity.translate(moving, dx, dy)
+            actual = span(shape, axial)[0] - edge
+            current = side(*shape.centroid.coords[0])
+            if (
+                actual <= EPS
+                or actual + EPS < (gap or 0.0)
+                or abs(current) >= margin - EPS
+                or (rules["centered"] and abs(current) > EPS)
+                or not room.covers(shape)
+                or any(shape.intersects(p) for p in blocked)
+                or any(not adjacent(shape, p) for p in neighbors)
+            ):
+                continue
+            reach = _free(room, snap["robot_width"], fixed + [shape])
+            if reach["components"] != 1:
+                continue
+            checked.append(
+                dict(
+                    action="hold" if hold else "move",
+                    args=args,
+                    gap=actual,
+                    lateral=current,
+                    travel=math.hypot(dx, dy),
+                    reach=reach,
+                    footprint=_vertices(shape),
+                    neighbors={k: shape.distance(shapes[k]) for k in rules["beside"]},
+                )
+            )
     if not checked:
-        return reject("no_verified_projection")
-    checked.sort(key=lambda v: v["travel"])
-    if checked[0]["travel"] <= EPS:
-        return dict(result, action="hold")
-    return dict(
-        result,
-        action="move",
-        choices={"projection": checked[0]},
-        checked=len(checked),
-        minimum_gap_m=gap,
+        return reject(
+            "fixed/conflicting_move"
+            if s["immutable"] or rules["locked"]
+            else (
+                "beside/no_preserving_position"
+                if neighbors
+                else "no_verified_projection"
+            )
+        )
+    checked.sort(
+        key=lambda v: (
+            round(v["travel"], 12),
+            round(abs(v["lateral"] - lateral), 12),
+            round(v["lateral"], 12),
+            round(v["gap"], 12),
+        )
     )
+    choices = result["choices"]
+    for v in checked:
+        if any(_same_position(v["args"], p["args"]) for p in choices.values()):
+            continue
+        v["id"] = digest([result["pre"], result["constraints"], v])
+        label = "projection" if not choices else f"alternative_{len(choices)}"
+        choices[label] = v
+
+    # Object-only retrieval key in the anchor frame. No room coordinates,
+    # labels or continuation data. The fixture adapter requires exact matches.
+    def descriptor(shape: Polygon) -> list:
+        lo, hi = span(shape, side)
+        b, t = span(shape, axial)
+        return [
+            round(v / (2 * half), 6)
+            for v in ((lo + hi) / 2, (b + t) / 2, hi - lo, t - b)
+        ]
+
+    result["relative"] = [
+        descriptor(moving),
+        descriptor(anchor),
+        sorted(descriptor(poly) for k, poly in shapes.items() if k not in (sid, aid)),
+    ]
+    result.update(
+        action=choices["projection"]["action"],
+        checked=len(checked),
+        frozen=digest(choices),
+        program="projection",
+    )
+    return result

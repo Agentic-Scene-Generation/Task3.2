@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.test_astra_fork import room, ROLES
+from tests.unit.test_astra_fork import ROLES, room as room
 from scenesmith.scene_expert.astra import run, visible
 from scenesmith.scene_expert.astra.geometry import GeometrySession, TOOL
 from scenesmith.scene_expert.astra.responses_wire import digest, sha
@@ -108,7 +108,11 @@ def move(scene, cfg, session, args, checked=False):
     ]
     return json.loads(
         call(
-            session.checked_move(tool) if checked else session.guard_write(tool),
+            (
+                session.checked_move(tool)
+                if checked
+                else session.guard_write(tool, unchecked_fixture=True)
+            ),
             args,
             "move",
         )
@@ -138,7 +142,9 @@ def test_offset_pair(room, record_property):
                 )
                 raw, h, review, witness = read(scene, cfg, texts[case], terms)
                 assert review()["action"] == "abstain" and not review()["choices"]
-                assert "unresolved_public_constraints" in review()["missing"], review()
+                assert any(
+                    "missing_or_ambiguous" in reason for reason in review()["missing"]
+                ), review()
                 anchor = bounds(scene, "anchor")
                 before = bounds(scene, "subject")
                 assert before[0][0] - anchor[1][0] == pytest.approx(0.2)
@@ -284,7 +290,15 @@ def test_floor_controls(room, case, record_property):
         assert move(scene, cfg, session, args)["success"]
         assert move(scene, cfg, session, dict(args, x=0.8, y=0.8))["success"]
     result = decide()
-    valid = case in ("shift", "rotate", "oblique", "multi", "explicit", "measured")
+    valid = case in (
+        "shift",
+        "rotate",
+        "oblique",
+        "multi",
+        "explicit",
+        "measured",
+        "unresolved",
+    )
     audit = dict(
         action=result["action"], missing=result["missing"], choices=result["choices"]
     )
@@ -293,7 +307,9 @@ def test_floor_controls(room, case, record_property):
         proposal = result["choices"]["projection"]
         args = proposal["args"]
         expected = {"explicit": 1.21, "measured": 1.17}.get(case, 1.05)
-        if case != "multi":
+        if case == "unresolved":
+            assert result["minimum_gap_m"] is None and proposal["gap"] > 0.0
+        elif case != "multi":
             assert [args["x"], args["y"]] == pytest.approx(
                 [shift - expected * math.sin(angle), expected * math.cos(angle)],
                 abs=1e-7,
@@ -302,6 +318,11 @@ def test_floor_controls(room, case, record_property):
             assert args["y"] > 1.27
         with pytest.raises(ValueError, match="unissued"):
             move(scene, cfg, session, dict(args, y=args["y"] + 0.1), checked=True)
+        with pytest.raises(ValueError, match="unissued"):
+            move(scene, cfg, session, args, checked=True)
+        # A rejected first attempt also burns the observation. Obtain a fresh one.
+        session, _, decide, _ = read(scene, cfg, text)
+        assert decide()["choices"]["projection"]["args"] == args
         audit["reply"] = move(scene, cfg, session, args, checked=True)
         with pytest.raises(ValueError, match="stale"):
             move(scene, cfg, session, args, checked=True)
@@ -317,13 +338,13 @@ def test_floor_controls(room, case, record_property):
         assert landed["front"] == pytest.approx(pre["objects"]["subject"]["front"])
         audit["post"] = post
     else:
-        assert (
-            result["action"] == ("hold" if case == "hold" else "abstain")
-            and not result["choices"]
+        assert result["action"] == ("hold" if case == "hold" else "abstain") and (
+            result["choices"]["projection"]["action"] == "hold"
+            if case == "hold"
+            else not result["choices"]
         ), result
         reasons = dict(
             unknown="unsupported_or_immutable",
-            unresolved="no_positive_gap",
             door="no_verified_projection",
             concave="no_verified_projection",
             unsupported="unsupported_or_immutable",
@@ -335,28 +356,48 @@ def test_floor_controls(room, case, record_property):
     record_property("control", json.dumps(audit))
 
 
-def test_geometry_prefix(room, tmp_path, record_property):
-    """The signed mock SDK receiver must expose the same public choice to P and M."""
-    import httpx
-    from agents import Agent, Runner, RunConfig
+def sdk_agent(rt, session):
+    from agents import Agent
     from scenesmith.furniture_agents.tools.scene_tools import SceneTools
     from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
-    from scenesmith.scene_expert.astra import bank, provider, shadow
+
+    scene, cfg = session.scene, session.cfg
+    return rt.wrap_tools(
+        Agent(
+            name="designer",
+            instructions="Repair",
+            tools=[
+                SceneTools(scene, cfg).tools["get_current_scene_state"],
+                session.tool,
+                session.checked_move(
+                    FurnitureTools(scene=scene, asset_manager=None, cfg=cfg).tools[
+                        "move_furniture_tool"
+                    ]
+                ),
+            ],
+        ),
+        scene,
+    )
+
+
+def sdk_prefix(scene, cfg, tmp_path, text=TEXT, terms=TERMS):
+    import httpx
+    from agents import Runner, RunConfig
+    from scenesmith.scene_expert.astra import bank, provider
     from scenesmith.scene_expert.astra.fork import seal
     from scenesmith.scene_expert.astra.joint import ordered_digest
     from scenesmith.scene_expert.astra.responses_wire import Ledger
     from tests.unit.test_astra_provider import Runtime, limits, response
 
-    build, cfg = room
-    scene = setup_scene(build, "sdk")
     session = GeometrySession(scene, cfg)
     lim = dict(limits(), input=120000, per_input=30000, cost=1000000, context=35000)
+    lim["roles"]["designer"] = 7
     identity = dict(
         family="target",
         geometry="target-room",
         session="public",
         roles=ROLES,
-        terms=list(TERMS),
+        terms=list(terms),
         budget=lim,
     )
 
@@ -379,22 +420,7 @@ def test_geometry_prefix(room, tmp_path, record_property):
             return httpx.Response(200, json=response(n, [*response(n)["output"], call]))
 
         with rt.bind("fixture", httpx.MockTransport(mock)):
-            agent = rt.wrap_tools(
-                Agent(
-                    name="designer",
-                    instructions="Repair",
-                    tools=[
-                        SceneTools(scene, cfg).tools["get_current_scene_state"],
-                        session.tool,
-                        session.guard_write(
-                            FurnitureTools(
-                                scene=scene, asset_manager=None, cfg=cfg
-                            ).tools["move_furniture_tool"]
-                        ),
-                    ],
-                ),
-                scene,
-            )
+            agent = sdk_agent(rt, session)
             config = RunConfig(
                 model=provider.model_for(
                     rt, "furniture", "designer", "request_design_change"
@@ -403,7 +429,7 @@ def test_geometry_prefix(room, tmp_path, record_property):
             )
             await Runner.run(
                 agent,
-                input=[dict(role="user", content=[dict(type="input_text", text=TEXT)])],
+                input=[dict(role="user", content=[dict(type="input_text", text=text)])],
                 run_config=config,
                 max_turns=3,
             )
@@ -423,6 +449,17 @@ def test_geometry_prefix(room, tmp_path, record_property):
         slot_bytes=350,
         record=bank.EMPTY,
     )
+
+    return data, m, session
+
+
+def test_geometry_prefix(room, tmp_path, record_property):
+    """The signed mock SDK receiver must expose the same public choice to P and M."""
+    from scenesmith.scene_expert.astra import shadow
+
+    build, cfg = room
+    scene = setup_scene(build, "sdk")
+    data, m, session = sdk_prefix(scene, cfg, tmp_path)
 
     def prepare():
         return shadow.prepare(data, m, digest(m), None, tmp_path, session=session)
@@ -444,6 +481,7 @@ def test_geometry_prefix(room, tmp_path, record_property):
                 P=arms["P"]["slot"],
                 M=arms["M"]["slot"],
                 prefix=m["prefix_pin"],
+                visible_input=plan["visible_input"],
                 after_write=False,
             )
         ),

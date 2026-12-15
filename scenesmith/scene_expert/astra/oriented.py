@@ -32,7 +32,9 @@ def _has(name: str, term: str) -> bool:
     return any(tokens[i : i + len(words)] == words for i in range(len(tokens)))
 
 
-def register(prompt: str, subject: str, target: str, anchor_phrase: str) -> dict:
+def register(
+    prompt: str, subject: str, target: str, anchor_phrase: str, *, offline: bool = False
+) -> dict:
     """Resolve a single ordered phrase against the real compiler sentence catalog."""
     from scenesmith.scenebenchmark_critic.intent_compiler import prompt_catalog
 
@@ -46,10 +48,14 @@ def register(prompt: str, subject: str, target: str, anchor_phrase: str) -> dict
     catalog, _, normalized = prompt_catalog(prompt)
     matches = []
     for key, sentence in catalog.items():
-        before, sep, after = sentence.lower().partition("in front of")
+        text = sentence.lower()
+        phrase = "in front of"
+        if offline and phrase not in text and "ahead of" in text:
+            phrase = "ahead of"
+        before, sep, after = text.partition(phrase)
         if sep and _has(before, s) and _has(after, anchor_phrase):
             require(
-                "in front of" not in after
+                phrase not in after
                 and not _has(after, s)
                 and not _has(before, anchor_phrase),
                 "ambiguous phrase",

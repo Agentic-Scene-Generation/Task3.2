@@ -131,6 +131,18 @@ class Batch:
         self.prefix = deepcopy(prefix)
         self.ready = asyncio.Event()
         self.requests = {}
+        self.started = {}
+        self.proposal = None
+        view = fork.get("view", {})
+        if view.get("action") == "move":
+            chosen = view["choices"][fork["rank"]["selected"]]
+            require(
+                fork["rank"]["selected"] == view["program"]
+                and digest(view["choices"]) == view["frozen"] == fork["rank"]["frozen"],
+                "unfrozen move",
+            )
+            self.proposal = digest(chosen["args"])
+        self.followups = {}
         self.tokens = {}
         self.identity = deepcopy(fork.get("receiver"))
         self.pin = fork.get("prefix_pin")
@@ -155,10 +167,7 @@ class Batch:
     async def stage(self, runtime, req) -> None:
         """Account for the whole serialized request including the actual bound slot."""
         arm = runtime.arm
-        require(
-            arm not in self.requests and self.arms[arm] == runtime.repair,
-            "reused or changed branch",
-        )
+        require(self.arms[arm] == runtime.repair, "changed branch")
         runtime.before(req, check_only=True)
         body = parse(req.content)
         n = self.count(req.content)
@@ -169,9 +178,55 @@ class Batch:
             and n + body["max_output_tokens"] <= limits["context"],
             "total token budget",
         )
+        # Only the first calls synchronize across H/P/M. Allow one offline
+        # continuation after the checked tool, never a second decision or slot.
+        if runtime.repair_seen:
+            require(
+                arm in self.started
+                and arm not in self.followups
+                and self.ready.is_set()
+                and runtime.mock,
+                "reused or changed branch",
+            )
+            owner, size, settings, initial_seq = self.started[arm]
+            history = body["input"]
+            require(
+                owner is runtime
+                and ordered_digest({k: v for k, v in body.items() if k != "input"})
+                == settings
+                and ordered_digest(history[:size]) == runtime.repair["history"]
+                and len(history) > size,
+                "drifted follow-up",
+            )
+            # Runtime.before already checked ordered group and tool result digests.
+            # Require exactly its own new response group and all native receipts.
+            group = runtime.groups.get(history[size].get("id"))
+            require(
+                group
+                and group[1] == initial_seq + 1
+                and self.proposal
+                and len(group[3]) == 1
+                and len(history) - size == len(group[2]) + len(group[3])
+                and all(
+                    runtime.calls[cid]
+                    == (group[1], "move_furniture_tool", self.proposal)
+                    and cid in runtime.results
+                    for cid in group[3]
+                ),
+                "unlinked follow-up",
+            )
+            self.followups[arm] = dict(body=ordered_digest(body), tokens=n)
+            return
+        require(arm not in self.requests, "reused or changed branch")
         self.tokens[arm] = n
         if runtime.slot:
             body["input"].pop()
+        self.started[arm] = (
+            runtime,
+            len(body["input"]),
+            ordered_digest({k: v for k, v in body.items() if k != "input"}),
+            max((group[1] for group in runtime.groups.values()), default=0),
+        )
         if self.prefix is not None:
             frozen = parse(self.prefix["turns"][-1][0])
             require(
@@ -191,6 +246,9 @@ class Batch:
 
     async def run(self, dispatch: Callable) -> None:
         """Cancel all waiting arms when any preparation fails."""
-        async with asyncio.TaskGroup() as tasks:
-            for arm, branch in self.arms.items():
-                tasks.create_task(dispatch(arm, deepcopy(branch)))
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for arm, branch in self.arms.items():
+                    tasks.create_task(dispatch(arm, deepcopy(branch)))
+        finally:
+            self.started.clear()
