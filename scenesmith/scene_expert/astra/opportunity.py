@@ -1,20 +1,43 @@
 """Read-only B diagnostics for a reviewed, frozen public floor projection.
 
-No action issuance or retrieval. A ratio measures one role's feasible centre
-area at fixed orientation. It is neither a joint packing nor a delivery score.
+No action issuance or retrieval. Two floor roles require a verified static
+packing before area ranking. No geometric proxy measures delivery.
 """
 
 from __future__ import annotations
 
 import math
-from collections import Counter
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 from shapely.affinity import translate
 from shapely.geometry import MultiPoint, Polygon
 
+from .attribution import (
+    Choices,
+    Decision,
+    Delivery,
+    Name,
+    Observation,
+    Pin,
+    Registration,
+    daily,
+    text_only,
+)
+from .packing import two_centres
 from .responses_wire import digest, require
+
+__all__ = [
+    "Delivery",
+    "Observation",
+    "Panel",
+    "PendingSpace",
+    "Screening",
+    "Transfer",
+    "compare_space",
+    "daily",
+    "freeze_decision",
+]
 
 Point = tuple[float, float]
 Ring = tuple[Point, ...]
@@ -35,6 +58,7 @@ class PendingSpace(BaseModel):
     frame: Literal["floor", "carrier", "fixed_surface"]
     centres: Ring | None
     offsets: Ring | None
+    orientation_known: bool | None = True
 
 
 class Screening(BaseModel):
@@ -49,6 +73,10 @@ class Screening(BaseModel):
     unloaded: bool | None
     domains_complete: bool
     domains: tuple[PendingSpace, ...]
+    # Closed, static, pre-inflated footprints by contract. Set None if the
+    # contact rule is unknown. Coupled path/support constraints need replay.
+    contact: Literal["closed", "strict"] | None = "closed"
+    independent_domains: bool | None = True
 
 
 def _convex(points: Ring) -> Polygon:
@@ -151,7 +179,10 @@ def compare_space(view: dict, snap: dict, review: Screening) -> dict:
         ),
         "residuals": {},
         "status": "no_safe_action",
+        "screened_count": 0,
         "safe_count": 0,
+        "eligible_ids": [],
+        "contact": review.contact,
     }
     if not pool:
         return result
@@ -174,144 +205,202 @@ def compare_space(view: dict, snap: dict, review: Screening) -> dict:
     }
     require(set(labels.values()) == set(range(len(pool))), "unbound projection order")
     actions.sort(key=lambda c: (round(c["travel"], 12), labels[c["id"]]))
+    domains = review.domains
     primary = actions[0]["id"]
-    result.update(
-        program=primary,
-        proposal=primary,
-        safe_count=len(actions),
-        status="single_safe_action",
-    )
-    if len(actions) == 1:
-        return result
+    result.update(program=primary, proposal=primary, screened_count=len(actions))
     if not review.domains_complete:
-        result["status"] = "unknown_domain"
+        result.update(status="unknown_domain", proposal=None)
         return result
-    prior = [_area(d, before) for d in review.domains]
+    if (
+        review.independent_domains is not True
+        or review.contact is None
+        or any(d.orientation_known is not True for d in domains)
+        or len(domains) > 2
+        or (len(domains) == 2 and any(d.frame != "floor" for d in domains))
+    ):
+        result.update(status="unknown_joint_constraints", proposal=None)
+        return result
+    prior = [_area(d, before) for d in domains]
     result["before_m2"] = prior
-    if any(area is None or area <= 0 for area in prior):
+    if any(area is None for area in prior):
+        result["status"] = "unknown_or_zero_denominator"
+        if len(domains) > 1:
+            result["proposal"] = None
+        return result
+    zero = any(area <= 0 for area in prior)
+    if zero and len(domains) == 1:
         result["status"] = "unknown_or_zero_denominator"
         return result
     for candidate in actions:
-        after = [_area(d, _shape(candidate)) for d in review.domains]
-        ratios = [a / b for a, b in zip(after, prior, strict=True)]
-        result["residuals"][candidate["id"]] = {
+        shape = _shape(candidate)
+        after = [_area(d, shape) for d in domains]
+        ratios = None if zero else [a / b for a, b in zip(after, prior, strict=True)]
+        if len(domains) == 2:
+            d1, d2 = domains
+            joint = two_centres(
+                shape,
+                (Polygon(d1.centres), Polygon(d2.centres)),
+                (_convex(d1.offsets), _convex(d2.offsets)),
+                strict=review.contact == "strict",
+            )
+        else:
+            # A zero area alone cannot disprove a boundary placement.
+            joint = {
+                "possible": True if all(after) else None,
+                "reason": "single_area" if after else "no_pending_role",
+            }
+        cid = candidate["id"]
+        result["residuals"][cid] = {
             "after_m2": after,
             "ratios": ratios,
-            "minimum": min(ratios, default=1.0),
+            "minimum": min(ratios, default=1.0) if ratios is not None else None,
+            "joint": joint,
         }
-    # Use the frozen geometric order only on numerical ties. Do not
-    # suppress the denominator when all alternatives lose usable area.
-    best = max(
-        actions, key=lambda c: round(result["residuals"][c["id"]]["minimum"], 12)
+        if joint["possible"] is True:
+            result["eligible_ids"].append(cid)
+    eligible = result["eligible_ids"]
+    result["safe_count"] = len(eligible)
+    if not eligible:
+        result.update(
+            proposal=None,
+            status="no_joint_placement" if len(domains) == 2 else "unknown_placement",
+        )
+        return result
+    if zero:
+        result.update(proposal=eligible[0], status="unknown_or_zero_denominator")
+        return result
+    chosen = max(
+        eligible, key=lambda cid: round(result["residuals"][cid]["minimum"], 12)
     )
-    chosen = best["id"]
     result.update(
         proposal=chosen,
-        status="public_proxy" if prior else "no_pending_domain",
-        diagnostic_alternative=next(c["id"] for c in actions if c["id"] != chosen),
+        status=(
+            "single_safe_action"
+            if len(eligible) == 1
+            else ("public_proxy" if prior else "no_pending_domain")
+        ),
+        diagnostic_alternative=next((cid for cid in eligible if cid != chosen), None),
     )
     return result
 
 
-class Delivery(BaseModel):
-    """PI-adjudicated receipt. The common protocol pins the public pre-state,
-    pool, budget, follow-up policy, seed and matched camera settings.
+class Transfer(BaseModel):
+    """Externally paired history mapped to the receiver's public action digests.
+
+    Each bool refers only to a donor's adjudicated target with intact protection.
+    Admission, compatibility and the action mapping require independent review.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
-    protocol: str = Field(pattern=r"^[0-9a-f]{64}$")
-    # Digest of actual native action, never a shadow recommendation.
-    action: str = Field(pattern=r"^[0-9a-f]{64}$")
-    review: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    target: bool | None
-    protected: bool | None
+    source: tuple[Name, Name, Pin]
+    group: Pin
+    purpose: Pin
+    evidence: Pin
+    outcomes: tuple[tuple[Pin, bool], ...]
 
 
-class Observation(BaseModel):
-    """One pre-registered representative per independent family, including failures."""
+class Panel(BaseModel):
+    """Public purpose, simple lookup answer and complete reviewed donor set."""
 
-    model_config = ConfigDict(
-        strict=True, extra="forbid", frozen=True, allow_inf_nan=False
-    )
-    family: str = Field(min_length=1)
-    visible: bool
-    safe_count: int = Field(ge=0)
-    p: Delivery | None = None
-    m: Delivery | None = None
-    lookup: Delivery | None = None
-    cost: float | None = Field(default=None, ge=0)
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    purpose: Pin
+    lookup: Pin | None
+    pairs: tuple[Transfer, ...]
+
+    def binding(self, registration: Registration, screen: str) -> str:
+        """The external pre-action pin must cover the mapped table and all pairs."""
+        return digest([registration.model_dump(), screen, self.model_dump()])
 
 
-def daily(roster: dict[str, str], rows: dict[str, Observation]) -> dict:
-    """Join by decision ID to a frozen ID -> family roster, not the observed subset.
+def _from_pairs(
+    actions: tuple[str, ...], p: str, pairs: tuple[Transfer, ...], purpose: str | None
+) -> str:
+    """Conservative common-support rule of blind.compare on binary deliveries."""
+    rows = [dict(pair.outcomes) for pair in pairs if pair.purpose == purpose]
+    if not rows or any(p not in row for row in rows):
+        return p
+    # A minimum within families followed by a minimum across them is the
+    # minimum over all records. Repetition can never outweigh one loss.
+    winners = [
+        a for a in actions if all(a in row and row[a] and not row[p] for row in rows)
+    ]
+    return winners[0] if len(winners) == 1 else p
 
-    This is arithmetic over independently verified receipts. No inferred
-    ties, automatic copying of a final state, permission or promotion.
+
+def freeze_decision(
+    registration: Registration,
+    view: dict,
+    snap: dict,
+    review: Screening,
+    *,
+    panel: Panel | None = None,
+    approved_panel: str | None = None,
+) -> Decision:
+    """Compute six read-only suggestions together, without any receiver outcome.
+
+    No transfer means all history variants fall back to enhanced P. A
+    missing shuffled contrast cannot establish attribution. No issuance.
     """
-    n = len(roster)
     require(
-        rows.keys() <= roster.keys()
-        and len(set(roster.values())) == n
-        and all(i and f for i, f in roster.items()),
-        "invalid family roster",
+        type(registration) is Registration
+        and not text_only(registration.source)
+        and registration.pre == review.pre
+        and registration.pool == review.frozen,
+        "unavailable or unrelated public input",
     )
-    scored = {name: Counter() for name in ("p", "lookup")}
-    visible = multi = changed = damage = 0
-    cost = 0.0
-    cost_unknown = n - len(rows)
-    for key, row in rows.items():
-        require(
-            roster[key] == row.family and (row.visible or not row.safe_count),
-            "unbound family or safety check",
+    report = compare_space(view, snap, review)
+    candidates = {c["id"]: c for c in view["choices"].values()}
+    actions = {}
+    for cid in report["eligible_ids"]:
+        c = candidates[cid]
+        kind = "hold" if c["travel"] == 0 else "move"
+        require(c["action"] == kind, "wrong native action kind")
+        actions[cid] = digest(
+            ["hold" if kind == "hold" else "move_furniture_tool", c["args"]]
         )
-        visible += row.visible
-        multi += row.safe_count > 1
-        cost += row.cost or 0.0
-        cost_unknown += row.cost is None
-        if row.m is None:
-            continue
-        m = row.m
-        damage += m.protected is False
-        for name, counts in scored.items():
-            control = getattr(row, name)
-            if control is None or not row.visible or control.protocol != m.protocol:
-                continue
-            if control.action != m.action:
-                if row.safe_count < 2:
-                    continue
-                if name == "p":
-                    changed += 1
-            # Receipt reuse needs a separate PI identity proof. Otherwise abstain.
-            if not m.review or not control.review or control.review == m.review:
-                continue
-            if None in (m.target, m.protected, control.target, control.protected):
-                continue
-            delta = int(m.target and m.protected) - int(
-                control.target and control.protected
+    safe = tuple(actions.values())
+    require(len(set(safe)) == len(safe), "nonunique native action")
+    if panel is None:
+        require(approved_panel is None, "missing panel")
+    else:
+        require(
+            approved_panel == panel.binding(registration, report["screen"]),
+            "unverified transfer panel",
+        )
+        require(
+            len({pair.evidence for pair in panel.pairs}) == len(panel.pairs),
+            "duplicate donor evidence",
+        )
+        for pair in panel.pairs:
+            require(
+                pair.group != registration.group
+                and pair.source[:2] != registration.source[:2]
+                and not text_only(pair.source),
+                "nonindependent source",
             )
-            counts[delta] += 1
-
-    def summary(counts: Counter) -> dict:
-        w, t, l = counts[1], counts[0], counts[-1]
-        u = n - w - t - l
-        return {
-            "w": w,
-            "t": t,
-            "l": l,
-            "u": u,
-            "judged": n - u,
-            "bounds": [(w - l - u) / n, (w - l + u) / n] if n else None,
-        }
-
-    return {
-        "assigned": n,
-        "visible": visible,
-        "multi": multi,
-        "changed": changed,
-        "m_damage": damage,
-        "vs_p": summary(scored["p"]),
-        "vs_lookup": summary(scored["lookup"]),
-        "cost_known": cost,
-        "missing_cost": cost_unknown,
-        "trainable_b": 0,
-    }
+            support = dict(pair.outcomes)
+            require(
+                2 <= len(support) == len(pair.outcomes) and support.keys() <= set(safe),
+                "unmapped or incomplete pair",
+            )
+    choices = None
+    if safe:
+        p = actions[report["proposal"]]
+        lookup = matched = shuffled = p
+        if panel:
+            if panel.lookup in safe:
+                lookup = panel.lookup
+            matched = _from_pairs(safe, p, panel.pairs, panel.purpose)
+            keys = sorted({pair.purpose for pair in panel.pairs})
+            if len(keys) > 1 and panel.purpose in keys:
+                other = keys[(keys.index(panel.purpose) + 1) % len(keys)]
+                shuffled = _from_pairs(safe, p, panel.pairs, other)
+        choices = Choices(
+            p0=safe[0], p=p, lookup=lookup, m=matched, removed=p, shuffled=shuffled
+        )
+    return Decision(
+        **registration.model_dump(),
+        safe_actions=safe,
+        choices=choices,
+        selection=digest([report, approved_panel]),
+    )
