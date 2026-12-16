@@ -67,6 +67,25 @@ class Prices(Frozen):
         return max(self.charge(i, o, 0), self.charge(i, o, i))
 
 
+class UsageMeter(Frozen):
+    """Count provider tokens under an independently approved usage envelope."""
+
+    basis: Literal["owner_authorized_usage"]
+    currency: Literal["TOKENS"]
+    units_per_currency: Literal[1]
+    authorization: Pin
+    usd_budget: PositiveInt
+    usd_cost: None
+
+    def charge(self, i: int, o: int, c: int) -> int:
+        """Include cached inputs once. No dollar conversion is implied."""
+        require(0 <= c <= i and o >= 0, "bad usage")
+        return i + o
+
+    def worst(self, i: int, o: int) -> int:
+        return self.charge(i, o, 0)
+
+
 class Capacity(Frozen):
     """Independent limits on calls, inputs, outputs and money."""
 
@@ -88,7 +107,7 @@ class Segment(Frozen):
     flush_seconds: PositiveInt
     request_seconds: PositiveInt = Field(ge=90)
 
-    def reserve(self, price: Prices) -> Capacity:
+    def reserve(self, price: Prices | UsageMeter) -> Capacity:
         """Hold each role's worst possible calls for the whole segment."""
         n = sum(self.roles.values())
         return Capacity(
@@ -106,7 +125,7 @@ class Campaign(Frozen):
     campaign_id: Name
     model: Literal["gpt-6.2-astra"]
     returned_model: Name
-    prices: Prices
+    prices: Prices | UsageMeter
     available: Capacity
     other_reservations: Capacity
     quota_end: PositiveInt
@@ -127,6 +146,13 @@ class Campaign(Frozen):
     @model_validator(mode="after")
     def check(self) -> Campaign:
         """Reserve the entire path before the first request."""
+        if isinstance(self.prices, UsageMeter):
+            require(
+                self.mode == "prefix_pair" and self.prices.usd_budget <= 10000,
+                "usage scope",
+            )
+        else:
+            require(self.prices.currency != "TOKENS", "reserved usage denomination")
         require(
             self.model == MODEL and set(self.segments) == set(self.order),
             "incomplete reservation",
@@ -342,11 +368,19 @@ class CampaignLedger(Ledger):
                 _append(
                     db, kind="start", arm=window.arm, window=window.model_dump(), at=now
                 )
+        # The shared ledger validates integer weights. In usage mode one input
+        # or output counts as one token, including a cached input exactly once.
+        weights = (
+            dict(input_price=1, output_price=1, cached_price=1, extras=0)
+            if isinstance(plan.prices, UsageMeter)
+            else {}
+        )
         super().__init__(
             self.path,
             {
                 **s.reserve(plan.prices).model_dump(),
                 **plan.prices.model_dump(),
+                **weights,
                 **s.model_dump(),
                 "returned_model": plan.returned_model,
             },

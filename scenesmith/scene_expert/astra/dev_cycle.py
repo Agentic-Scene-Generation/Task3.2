@@ -244,8 +244,15 @@ def check_order(
     raw: bytes, authority: str, registration_data: dict, plan: Campaign, now: float
 ) -> Decision:
     """The independent decision cannot come from the unsigned plan or A lock."""
+    from .campaign_budget import UsageMeter
+
     require(sha(raw) == authority, "independent order decision missing")
     d = Decision.model_validate_json(raw)
+    if isinstance(plan.prices, UsageMeter):
+        require(
+            d.pins.get("billing") == plan.prices.authorization,
+            "usage authorization mismatch",
+        )
     require(
         d.registration == digest(registration_data)
         and d.assignment == registration_data["assignment"]

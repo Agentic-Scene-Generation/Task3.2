@@ -486,6 +486,53 @@ def test_unsigned_envelope(tmp_path: Path) -> None:
 
     plan = create()
     assert plan["bindings"]["seed"] == 46101 and plan["arm"] == "X"
+    meter = dict(
+        basis="owner_authorized_usage",
+        currency="TOKENS",
+        units_per_currency=1,
+        authorization=digest("independent grant"),
+        usd_budget=10000,
+        usd_cost=None,
+    )
+    tokens = dict(cap, cost=cap["input"] + cap["output"])
+    usage = x.Campaign.model_validate(
+        create(prices=meter, available=tokens)["campaign"]
+    )
+    assert usage.prices.charge(10, 2, 7) == 12
+    assert usage.segments["X"].reserve(usage.prices).cost == 408 * (65536 + 24576)
+    from tests.unit.test_astra_campaign import reserve, settle, writer
+    from tests.unit.test_astra_dev_cycle import _lock, _order
+
+    reg = x.prefix_registration(encode(_lock()), sha(encode(_lock())))
+    order = _order(reg, usage)
+    wrong = encode(order)
+    with pytest.raises(ValueError, match="usage authorization mismatch"):
+        x.check_order(wrong, sha(wrong), reg, usage, x.TARGET_CLOSE - 100000)
+    order["pins"]["billing"] = usage.prices.authorization
+    signed = encode(order)
+    x.check_order(signed, sha(signed), reg, usage, x.TARGET_CLOSE - 100000)
+    sample = usage.model_dump()
+    for arm, seg in sample["segments"].items():
+        seg["run"] = "dry_" + arm
+    trial = tmp_path / "meter"
+    trial.mkdir()
+    ledger = writer(trial, plan=x.Campaign.model_validate(sample))
+    seq, wire = reserve(ledger)
+    ledger.sending(seq, wire)
+    assert ledger.balance()["pending_cost"] == 65536 + 6
+    with pytest.raises(ValueError):
+        reserve(ledger)
+    settle(ledger, seq, model=usage.returned_model)
+    assert ledger.balance()["arms"]["X"]["cost"] == 12
+    for bad in (
+        dict(prices=meter, available=cap),
+        dict(prices=dict(meter, usd_cost=0), available=tokens),
+        dict(prices=dict(meter, usd_budget=10001), available=tokens),
+        dict(prices=dict(meter, currency="USD"), available=tokens),
+        dict(prices=meter, available=dict(tokens, requests=817)),
+    ):
+        with pytest.raises(ValueError):
+            create(**bad)
     assert (
         sum(sum(row["roles"].values()) for row in plan["campaign"]["segments"].values())
         == 818

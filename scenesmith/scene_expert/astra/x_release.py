@@ -24,6 +24,7 @@ from .campaign_budget import (
     STOP,
     Segment,
     TARGET_CLOSE,
+    UsageMeter,
 )
 from .dev_cycle import (
     Approval,
@@ -62,7 +63,7 @@ class Inputs(Frozen):
 
     project: Name
     returned_model: Name
-    prices: Prices
+    prices: Prices | UsageMeter
     available: Capacity
     other_reservations: Capacity
     quota_end: PositiveInt
@@ -329,11 +330,22 @@ def materialize(draft: dict, terms: Inputs, now: float) -> dict:
         "lineage unresolved",
     )
     require(
-        terms.prices.currency == "USD"
-        and terms.returned_model.lower() not in {"deployment-version", "test", "mock"}
-        and terms.available.cost <= 10000 * terms.prices.units_per_currency,
-        "invalid billing scope",
+        terms.returned_model.lower() not in {"deployment-version", "test", "mock"},
+        "invalid model revision",
     )
+    if isinstance(terms.prices, UsageMeter):
+        require(
+            terms.available.cost == terms.available.input + terms.available.output
+            and terms.other_reservations.cost
+            == terms.other_reservations.input + terms.other_reservations.output,
+            "expected total token limits",
+        )
+    else:
+        require(
+            terms.prices.currency == "USD"
+            and terms.available.cost <= 10000 * terms.prices.units_per_currency,
+            "invalid billing scope",
+        )
     plan = Campaign(
         **terms.model_dump(exclude={"excluded", "lineage"}),
         campaign_id=draft["campaign_id"],
