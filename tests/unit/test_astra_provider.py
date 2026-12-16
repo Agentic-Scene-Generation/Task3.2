@@ -393,6 +393,49 @@ def test_strict_paths_and_json():
             parse(s)
 
 
+def test_native_planner_pool_closes_before_loop_change(tmp_path):
+    """Check normal, exceptional and subsequent loops with the actual SDK model."""
+    from scenesmith.scene_expert.astra.provider import _stage_client
+
+    rt = Runtime(Ledger(tmp_path / "session.db", limits()), "cold", "X")
+    clients = []
+
+    def factory(*, stage):
+        assert stage
+        client = openai.AsyncOpenAI(
+            api_key="offline", max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: pytest.fail("unexpected network")
+            )),
+        )
+        clients.append(client)
+        return client
+
+    class Planner:
+        async def _run_planner_workflow(self, *, fail=False):
+            for role in ("planner", "designer", "critic"):
+                model = model_for(rt, "furniture", role, "offline")
+                assert model._client is clients[-1] and not model._client.is_closed()
+            assert clients[-1] is not rt.aio
+            if fail:
+                raise ValueError("interrupted")
+            return "returned"
+
+    with rt.bind("offline", httpx.MockTransport(lambda req: pytest.fail("network"))):
+        assert rt._stage_factory is None
+        rt._stage_factory = factory
+        planner = agent_class(Planner)()
+        for fail in (False, True, False):
+            if fail:
+                with pytest.raises(ValueError, match="interrupted"):
+                    asyncio.run(planner._run_planner_workflow(fail=True))
+            else:
+                assert asyncio.run(planner._run_planner_workflow()) == "returned"
+            assert _stage_client.get() is None and clients[-1].is_closed()
+        assert len(set(clients)) == 3 and not rt.aio.is_closed()
+        asyncio.run(rt.aio.close())
+
+
 def test_cold_transport_reports_phase_only(caplog):
     from scenesmith.scene_expert.astra.provider import _transport_status
 

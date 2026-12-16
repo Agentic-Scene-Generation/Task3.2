@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 from uuid import uuid4
 
 from .responses_wire import (
@@ -25,9 +25,10 @@ from .responses_wire import (
 
 _active: ContextVar[Runtime | None] = ContextVar("astra_arm", default=None)
 _decision: ContextVar[dict | None] = ContextVar("astra_decision", default=None)
+_stage_client: ContextVar[tuple | None] = ContextVar("astra_stage_client", default=None)
 
 
-def _connection_transport(*, asynchronous: bool, cold: bool) -> Any:
+def _connection_transport(*, asynchronous: bool, cold: bool, stage: bool = False) -> Any:
     """Retry only socket establishment, never HTTP writes, reads or responses."""
     import httpx
 
@@ -35,9 +36,13 @@ def _connection_transport(*, asynchronous: bool, cold: bool) -> Any:
     # handing a stream to the HTTP protocol. No SDK or application retries.
     options = dict(trust_env=False, retries=5 if cold else 0)
     if asynchronous:
-        # Each native stage owns its asyncio loop, so sockets cannot outlive it.
+        # Only the client closed inside the same planner loop may retain a socket.
         return httpx.AsyncHTTPTransport(
-            **options, limits=httpx.Limits(max_keepalive_connections=0)
+            **options,
+            limits=httpx.Limits(
+                max_keepalive_connections=1 if stage else 0,
+                keepalive_expiry=3.0,
+            ),
         )
     if cold:
         # Structured calls can be separated by minutes of rendering. Match
@@ -319,24 +324,46 @@ class Runtime:
                 event_hooks={"request": [before_sync], "response": [self.after]},
             ),
         )
-        self.aio = AsyncOpenAI(
-            **options,
-            http_client=httpx.AsyncClient(
-                **http,
-                transport=transport or _connection_transport(asynchronous=True, cold=cold),
-                event_hooks={"request": [before], "response": [after]},
-            ),
-        )
+        def async_client(*, stage: bool = False) -> Any:
+            return AsyncOpenAI(
+                **options,
+                http_client=httpx.AsyncClient(
+                    **http,
+                    transport=transport or _connection_transport(
+                        asynchronous=True, cold=cold, stage=stage
+                    ),
+                    event_hooks={"request": [before], "response": [after]},
+                ),
+            )
+
+        self.aio = async_client()
+        self._stage_factory = async_client if cold and not self.mock else None
         token = _active.set(self)
         try:
             yield self
         finally:
             _active.reset(token)
+            self._stage_factory = None
             self.closed = True
             self.sync.close()
             self.groups.clear()
             self.calls.clear()
             self.results.clear()
+
+    @asynccontextmanager
+    async def planner_connection(self) -> AsyncIterator[None]:
+        """Reuse one warm connection within a single native planner loop only."""
+        factory = getattr(self, "_stage_factory", None)
+        if factory is None:
+            yield
+            return
+        require(self is current() and _stage_client.get() is None, "nested stage")
+        async with factory(stage=True) as client:
+            token = _stage_client.set((self, client))
+            try:
+                yield
+            finally:
+                _stage_client.reset(token)
 
     @contextmanager
     def decision(
@@ -858,7 +885,10 @@ def model_for(runtime: Runtime, stage: str, role: str, event: str) -> Any:
             raise ValueError("streaming outside signed route")
             yield
 
-    return BoundModel(MODEL, runtime.aio)
+    stage_client = _stage_client.get()
+    if stage_client is not None:
+        require(stage_client[0] is runtime, "cross-runtime connection")
+    return BoundModel(MODEL, stage_client[1] if stage_client else runtime.aio)
 
 
 def _request(limit: int) -> dict:
@@ -972,6 +1002,10 @@ def agent_class(original: type) -> type:
     from agents import RunConfig, SQLiteSession
 
     class ScopedAgent(original):
+        async def _run_planner_workflow(self, **kwargs: Any) -> Any:
+            async with runtime.planner_connection():
+                return await super()._run_planner_workflow(**kwargs)
+
         def _end_furniture_design_transaction(self, *args: Any, **kw: Any) -> Any:
             from .capture import witness
 
