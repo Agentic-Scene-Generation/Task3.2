@@ -53,6 +53,7 @@ def reconstruct(
     messages, tools = request["messages"], request["tools"]
     check(
         proof["schema"] == "worker.visible_insert.v1"
+        and proof.get("processor_bundle_sha256") == contract.BUNDLE_SHA
         and proof["payload_sha256"] == digest(payload)
         and proof["payload"] == payload.decode()
         and proof["messages_sha256"] == digest(_json(messages))
@@ -109,6 +110,10 @@ def reconstruct(
         return tok.encode(text, add_special_tokens=False).ids
 
     card = encode(payload.decode())
+    check(
+        proof.get("rendered") == [rendered, left + payload.decode() + marker + right],
+        "rendered input mismatch",
+    )
     prefix, suffix = encode(left), encode(marker + right)
     check(
         proof["card_ids"] == card

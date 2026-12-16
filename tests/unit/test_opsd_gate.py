@@ -126,7 +126,7 @@ def test_reencode_worker(tmp_path):
 
     raw = verified_bytes(
         Path(os.environ["A_WORKER_PROOF"]),
-        "57afa8a6e0b010eaa6bf152ff9cc04703d36f15d72fc1954ccdc955c2a8294ae",
+        "74ad5012dfaa66feb75c2db88caafbe2748516d41e6e6a2426e3c5b183512955",
     )
     proof = json.loads(raw)["binding"]
     plan, a, enc, _ = setup(tmp_path)
@@ -162,6 +162,16 @@ def test_reencode_worker(tmp_path):
         re.reconstruct(processor(), request, images, card.visible(), data)
 
     check(proof)
+    for key, value in (
+        ("rendered", proof["rendered"][::-1]),
+        ("processor_bundle_sha256", "0" * 64),
+    ):
+        data = {**proof, key: value}
+        data["encoding_receipt"] = contract.digest(
+            {k: v for k, v in data.items() if k != "encoding_receipt"}
+        )
+        with pytest.raises(ValueError):
+            check(data)
     wrong = json.loads(raw)["binding"]
     wrong["card_ids"][1] += 1
     wrong["teacher"]["ids"][wrong["offset"] + 1] += 1
