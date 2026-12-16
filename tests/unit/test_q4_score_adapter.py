@@ -10,6 +10,7 @@ import pytest
 
 from scenesmith.scene_expert.qwen4 import score_adapter as s
 
+CTX = s.ActionContext(((267, 1687, 62, 15, 16), (267, 1687, 62, 15, 17)), 1, 1)
 PREFIX = (248068, 123, 248069, 198) + s.CHOICE
 
 
@@ -59,7 +60,8 @@ def test_mask_and_reloaded_hook(tmp_path: Path) -> None:
     assert s.raw_hook(z, head, "furniture/critic", PREFIX) is z
     assert s.raw_hook(z, head, role, PREFIX[:-1]) is z
     assert s.raw_hook(z, None, role, PREFIX) is z
-    out = s.raw_hook(z, head, role, PREFIX)
+    assert s.raw_hook(z, head, role, PREFIX) is z
+    out = s.raw_hook(z, head, role, PREFIX, CTX)
     assert np.flatnonzero(out != z).tolist() == [s.D[0]]
     assert out[s.D[0]] - z[s.D[0]] == pytest.approx(1)
     code = """
@@ -68,7 +70,7 @@ from pathlib import Path
 from scenesmith.scene_expert.qwen4 import score_adapter as s
 z = np.random.default_rng(7).normal(size=s.V).astype('<f4')
 head = s.load_head(Path(sys.argv[1]), *sys.argv[2:5])
-out = s.raw_hook(z, head, 'furniture/designer', (248068,123,248069,198)+s.CHOICE)
+out = s.raw_hook(z, head, 'furniture/designer', (248068,123,248069,198)+s.CHOICE,s.ActionContext(((15,),),1,1))
 if s.sha(out.tobytes()) != sys.argv[5]:
     raise ValueError('fresh-process score drift')
 """
@@ -109,14 +111,14 @@ def test_no_splicing_and_missing_mass() -> None:
     b.append(_pos(PREFIX, s.D[1], (0.06, 0.03)))
     a.append(_pos(PREFIX + (s.D[0],), 8, (0.2, 0.3)))
     b.append(_pos(PREFIX + (s.D[1],), 8, (0.2, 0.3)))
-    rep = s.compare(a, b)
-    assert rep["eligible"] == [len(PREFIX)]
+    rep = s.compare(a, b, context=CTX)
+    assert rep["eligible"] == []
     assert rep["diagnostic"] == 1 and rep["aligned"] == len(a) - 1
     row = rep["rows"][-1]
     assert abs(row["conditional_kl"]) < 1e-14
-    assert [row["p_missing"], row["q_missing"]] == pytest.approx([0.1, 0.91])
+    assert row["p_missing"] is row["q_missing"] is None
     b[1] = _pos(PREFIX[:1], 55, ())
-    rep = s.compare(a, b)
+    rep = s.compare(a, b, context=CTX)
     assert rep["aligned"] == 2 and rep["action"] == 1 and rep["eligible"] == []
     assert s.compare(a, a[:-2] + [_pos(PREFIX, s.D[0], (0.4,))])["eligible"] == []
     with pytest.raises(ValueError):
@@ -133,7 +135,31 @@ def test_bias_controls() -> None:
             biased[i] *= np.exp(sign * 0.1)
             observations.append(_pos(PREFIX, 1, tuple((biased / biased.sum())[:4])))
     observations.append(base)
-    assert s.bias_audit(PREFIX, observations)["noise"] == 0
+
+    def full(row: s.Position) -> np.ndarray:
+        outside = 1 - sum(np.exp(list(row.logp.values())))
+        z = np.full(s.V, np.log(outside / (s.V - 4)))
+        for token, value in row.logp.items():
+            z[token] = value
+        return z
+
+    reference = np.stack([full(row) for row in observations])
+    assert s.bias_audit(PREFIX, observations, reference=reference)["noise"] == 0
+    with pytest.raises(ValueError, match="full logits"):
+        s.bias_audit(PREFIX, observations)
+    with pytest.raises(ValueError, match="denominator"):
+        s.bias_audit(PREFIX, observations, reference=reference * 0)
+    # The PI counterexample passes ratio checks even after seven observations.
+    forged = []
+    original = []
+    for j in range(7):
+        mass = np.array([0.04, 0.03, 0.02, 0.01, 0.9])
+        if 2 <= j < 6:
+            mass[(j - 2) // 2] *= np.exp(0.1 if j % 2 == 0 else -0.1)
+        forged.append(_pos(PREFIX, 1, tuple(mass[:4] / mass[:4].sum())))
+        original.append(full(_pos(PREFIX, 1, tuple((mass / mass.sum())[:4]))))
+    with pytest.raises(ValueError, match="denominator"):
+        s.bias_audit(PREFIX, forged, reference=np.stack(original))
     for index, replacement in [
         (2, base),
         (6, observations[2]),
@@ -143,7 +169,7 @@ def test_bias_controls() -> None:
         bad = observations.copy()
         bad[index] = replacement
         with pytest.raises(ValueError):
-            s.bias_audit(PREFIX, bad)
+            s.bias_audit(PREFIX, bad, reference=reference)
     with pytest.raises(ValueError):
         s.features(True, 1, False)
 
