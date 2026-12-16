@@ -236,7 +236,11 @@ class Runtime:
             "unapproved network",
         )
         self.mock = transport is not None
-        options = dict(base_url=BASE, api_key=key, max_retries=0, timeout=90)
+        # Give a slow reply time to arrive on the original connection. Leave
+        # room to validate and commit it before the signed absolute deadline.
+        segment = getattr(self.ledger, "seg", None)
+        timeout = segment.request_seconds - 30 if segment is not None else 90
+        options = dict(base_url=BASE, api_key=key, max_retries=0, timeout=timeout)
         http = dict(trust_env=False, follow_redirects=False, transport=transport)
 
         async def before(req: Any) -> None:

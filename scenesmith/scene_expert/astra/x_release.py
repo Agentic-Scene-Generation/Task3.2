@@ -91,7 +91,7 @@ def limits(campaign: str) -> dict[str, Segment]:
             per_output=24576,
             seconds=14400 if arm in SEEDS else 900,
             start_seconds=180 if arm in SEEDS else 60,
-            request_seconds=120,
+            request_seconds=330 if arm in SEEDS else 120,
             flush_seconds=120,
         )
         for arm in "XYMP"

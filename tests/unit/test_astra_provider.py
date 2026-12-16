@@ -393,6 +393,22 @@ def test_strict_paths_and_json():
             parse(s)
 
 
+def test_cold_wait_uses_signed_deadline_without_retries(tmp_path):
+    from scenesmith.scene_expert.astra.x_release import limits as segments
+
+    campaign = segments("offline")
+    assert campaign["X"].request_seconds == campaign["Y"].request_seconds == 330
+    for arm, expected in (("X", 300), ("M", 90), ("P", 90)):
+        ledger = Ledger(tmp_path / (arm + ".db"), limits())
+        ledger.seg = campaign[arm]
+        with Runtime(ledger, "offline", arm).bind(
+            "offline", httpx.MockTransport(lambda req: pytest.fail("network"))
+        ) as rt:
+            assert rt.sync.timeout == rt.aio.timeout == expected
+            assert rt.sync.max_retries == rt.aio.max_retries == 0
+            asyncio.run(rt.aio.close())
+
+
 def test_timeout_does_not_retry_or_refund(tmp_path):
     hit = []
 
