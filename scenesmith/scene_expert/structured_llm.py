@@ -232,6 +232,14 @@ class SceneExpertStructuredLLMClient:
         last_reasoning = ""
         response_adapter = TypeAdapter(response_model)
         response_schema = response_adapter.json_schema()
+        if isinstance(self._client, Direct) and role == "task_compiler":
+            # Astra strict mode cannot represent the internal open-ended
+            # requirement_sources map. Keep full validation on receipt.
+            from .schemas import SceneTaskSpec
+            from .task_compiler import _task_compiler_wire_schema
+
+            if response_model is SceneTaskSpec:
+                response_schema = _task_compiler_wire_schema()
         response_name = getattr(response_model, "__name__", "StructuredResponse")
         decision = structured_dispatch_identity(self._debug_path, stage=stage, role=role, event=event)
 

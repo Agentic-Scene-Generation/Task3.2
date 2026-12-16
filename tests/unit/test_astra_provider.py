@@ -80,6 +80,41 @@ def isolated(monkeypatch):
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
 
 
+def test_strict_compiler_uses_only_generated_fields(tmp_path):
+    """Exercise the structured client through the SDK request hook and back."""
+    from scenesmith.scene_expert.structured_llm import SceneExpertStructuredLLMClient
+    from scenesmith.scene_expert.task_compiler import (
+        TaskCompiler,
+        _TASK_COMPILER_WIRE_FIELDS,
+    )
+
+    seen = []
+
+    def wire(req):
+        body = parse(req.content)
+        validate_body(body, 4096)
+        seen.append(body["text"]["format"]["schema"])
+        payload = dict.fromkeys(_TASK_COMPILER_WIRE_FIELDS, [])
+        payload.update(room_type="workshop", style="industrial")
+        reply = response(1)
+        reply["output"][0]["content"][0]["text"] = json.dumps(payload)
+        return httpx.Response(200, json=reply)
+
+    ledger = Ledger(tmp_path / "wire.db", limits())
+    runtime = Runtime(ledger, "synthetic", "X")
+    with runtime.bind("fake", httpx.MockTransport(wire)):
+        client = SceneExpertStructuredLLMClient(
+            model=MODEL, profiles={"task_compiler": {"max_tokens": 768}}
+        )
+        compiler = TaskCompiler(model=MODEL, llm_client=client)
+        spec = compiler.compile("Industrial maintenance workshop")
+    assert len(seen) == 1
+    assert set(seen[0]["properties"]) == set(_TASK_COMPILER_WIRE_FIELDS)
+    assert spec.compiler_status == "ok" and spec.requirement_sources == {}
+    assert compiler.last_trace["status"] == "ok"
+    assert ledger.report()["sent"] == ledger.report()["settled"] == 1
+
+
 @pytest.mark.parametrize("case", ["461", "467"])
 def test_agent_and_direct(tmp_path, case):
     from agents import Agent, Runner, RunConfig, ModelSettings, function_tool

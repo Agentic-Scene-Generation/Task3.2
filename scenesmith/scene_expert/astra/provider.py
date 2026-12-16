@@ -442,6 +442,46 @@ class Runtime:
     def after(self, resp: Any) -> None:
         resp.read()
         seq = resp.request.extensions["astra_seq"]
+        if hasattr(self.ledger, "sending"):
+            # The SDK wraps hook failures as connection errors. Keep a minimal
+            # transport receipt even if validation rejects the response below.
+            # Never let a receipt authorize execution or clear a reservation.
+            try:
+                result = parse(resp.content)
+            except (ValueError, UnicodeError):
+                result = {}
+            if not isinstance(result, dict):
+                result = {}
+
+            def fields(key: str) -> dict:
+                value = result.get(key)
+                return value if isinstance(value, dict) else {}
+
+            def label(value: Any) -> str | None:
+                import re
+
+                if isinstance(value, str) and re.fullmatch(r"[\w.\[\]-]{1,96}", value):
+                    return value
+                return None
+
+            with self.ledger.transaction() as db:
+                self.ledger.log(
+                    db,
+                    "http_receipt",
+                    seq=seq,
+                    http=resp.status_code,
+                    status=label(result.get("status")),
+                    model=label(result.get("model")),
+                    error=label(fields("error").get("code")),
+                    parameter=label(fields("error").get("param")),
+                    incomplete=label(fields("incomplete_details").get("reason")),
+                    response_sha=sha(resp.content),
+                    usage={
+                        k: fields("usage")[k]
+                        for k in ("input_tokens", "output_tokens", "total_tokens")
+                        if type(fields("usage").get(k)) is int
+                    },
+                )
         require(resp.status_code == 200, "http " + str(resp.status_code))
         if hasattr(self, "capture_dir"):
             with (self.capture_dir / "reply.json").open("xb") as f:

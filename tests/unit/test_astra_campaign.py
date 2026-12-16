@@ -140,6 +140,33 @@ def settle(
         ledger.log(db, "sdk", response=uid, seq=seq)
 
 
+def test_incomplete_http_receipt_preserves_the_fence(tmp_path: Path) -> None:
+    import httpx
+    from scenesmith.scene_expert.astra.provider import Runtime
+
+    ledger = writer(tmp_path)
+    seq, body = reserve(ledger)
+    ledger.sending(seq, body)
+    req = httpx.Request("POST", "https://example.invalid", content=body)
+    req.extensions["astra_seq"] = seq
+    resp = httpx.Response(200, request=req, json={
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{"text": "private body"}],
+        "usage": {"output_tokens": 6},
+    })
+    with pytest.raises(ValueError, match="incomplete or filtered"):
+        Runtime(ledger, "dry_X", "X").after(resp)
+    with ledger.transaction() as db:
+        receipt, = [r for r in ledger.records(db) if r["kind"] == "http_receipt"]
+    assert receipt["incomplete"] == "max_output_tokens"
+    assert receipt["usage"] == {"output_tokens": 6}
+    assert "private body" not in json.dumps(receipt)
+    assert ledger.balance()["pending_unknown"] == 1
+    with pytest.raises(ValueError):
+        reserve(ledger)
+
+
 def test_partition_and_closed_arms(tmp_path: Path) -> None:
     plan = terms()
     assert plan.prices.worst(18, 6) == 9
