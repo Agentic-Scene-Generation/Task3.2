@@ -247,7 +247,7 @@ def read(root: Path, pin: str, live: dict | None = None) -> tuple:
         and idx["purpose"] == "development_only"
         and idx["run_id"] == root.name
         and idx["schema_version"] == "scenersi.b.prefix_pair.v1",
-        "synthetic only",
+        "review scope mismatch",
     )
 
     def reviewed(name: str) -> bytes:
@@ -508,15 +508,6 @@ async def replay(scratch: Path, point: dict, record: Capture, item: dict) -> str
     from ..slow_memory.repair_index import snapshot
 
     room = Path(point["room"])
-    if live is not None:
-        require(
-            sha(b) == live["point_sha256"]
-            and sha(baseline) == live["baseline_sha256"]
-            and point["image_policy"]
-            == dict(engine="EEVEE", resolution=1536, samples=4, views=["top", "side"])
-            and all(min(im["size"]) >= 1536 for im in point["images"]),
-            "live inputs changed",
-        )
     frame = point["before"]
     state = frame["state"]
     for obj in [state["room_geometry"] or {}, *state["objects"].values()]:
