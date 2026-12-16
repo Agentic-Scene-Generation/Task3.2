@@ -161,6 +161,28 @@ def test_native_designer_wire_matches_sdk_lookup(tmp_path):
         runtime.wrap_tools(agent.clone(tools=raw + [floor.tools["add_door"]]), None)
 
 
+def test_direct_images_keep_bytes_and_match_native_encoding():
+    from scenesmith.scene_expert.astra.provider import _inputs
+
+    original = [
+        "data:image/png;base64,/9j/4AAQ",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;base64,/9j/4AAQ",
+    ]
+    parts = [
+        {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+        for url in original
+    ]
+    encoded = _inputs([{"role": "user", "content": parts}])[0]["content"]
+    assert [item["image_url"] for item in encoded] == [
+        original[2],
+        original[1],
+        original[2],
+    ]
+    assert all(item["detail"] == "high" for item in encoded)
+    assert [item["image_url"]["url"] for item in parts] == original
+
+
 def test_cold_release_admits_native_scene_analyzer(tmp_path):
     """Exercise both small-object selections through the real B request hook."""
     from scenesmith.agent_utils.vlm_service import VLMService

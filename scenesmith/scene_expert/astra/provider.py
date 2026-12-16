@@ -916,9 +916,14 @@ def _inputs(messages: list) -> list:
             for part in msg["content"]:
                 if part["type"] == "image_url":
                     image = part["image_url"]
+                    url = image["url"]
+                    # SceneAnalyzer labels its JPEG-encoded renders as PNG.
+                    # FF D8 FF is the JPEG signature, encoded as /9j/ in base64.
+                    if url.startswith("data:image/png;base64,/9j/"):
+                        url = url.replace("data:image/png;", "data:image/jpeg;", 1)
                     part.update(
                         type="input_image",
-                        image_url=image["url"],
+                        image_url=url,
                         detail=image.get("detail", "auto"),
                     )
                 elif part["type"] == "text":
