@@ -59,6 +59,22 @@ def test_prefix_coverage(tmp_path):
     z = np.random.default_rng(42).normal(size=s.V).astype("<f4")
     u = np.random.default_rng(41).normal(size=(s.V, w.RANK)).astype("<f4")
     report = []
+    reference = z.tobytes()
+    zero = np.zeros_like(u)
+    for prefix in (ids[:37], ids[:24], ids[:1]):
+        assert (
+            w.raw_hook(z, zero, "furniture/designer", prefix, context).tobytes()
+            == reference
+        )
+        assert (
+            w.raw_hook(z, u, "furniture/critic", prefix, context).tobytes() == reference
+        )
+        w.raw_hook(z, u, "furniture/designer", prefix, context)
+        assert (
+            w.raw_hook(z, None, "furniture/designer", prefix, context).tobytes()
+            == reference
+        )
+
     for field, value, expected in (
         ("x", "0.8", 37),
         ("y", "1.7", 50),
@@ -162,6 +178,7 @@ def test_reencode_worker(tmp_path):
         re.reconstruct(processor(), request, images, card.visible(), data)
 
     check(proof)
+    _readout_control(tmp_path, plan, a, enc, card, proof, request, images)
     for key, value in (
         ("rendered", proof["rendered"][::-1]),
         ("processor_bundle_sha256", "0" * 64),
@@ -198,6 +215,211 @@ def test_reencode_worker(tmp_path):
                     native=proof["native_verified"],
                     student=len(proof["student"]["ids"]),
                     teacher=len(proof["teacher"]["ids"]),
+                )
+            )
+        )
+
+
+def _readout_control(tmp_path, plan, a, enc, card, proof, request, images):
+    """CPU positions from the independent encoding, fabricated scores, no model."""
+    from scenesmith.scene_expert.slow_memory.opsd import (
+        readout as r,
+        teacher as t,
+        reencode as re,
+    )
+
+    root = tmp_path / "readout"
+    root.mkdir()
+    (root / "q4_processor").symlink_to(processor().parent, target_is_directory=True)
+
+    def emit(name, data):
+        (root / name).write_bytes(data)
+        return s.digest(data)
+
+    for side, image in zip(("top", "side"), images, strict=True):
+        emit(f"0.{side}.png", image)
+    policy = change(plan.policy, tools=proof["tools_sha256"])
+    cal = change(
+        s.read(tmp_path / "calibration.json", plan.calibration, t.Calibration),
+        policy=policy.pin,
+        card=card.pin,
+    )
+    plan = change(plan, policy=policy, card=card.pin, calibration=cal.pin)
+    emit("calibration.json", cal.wire())
+    emit("plan.json", plan.wire())
+    emit("card.json", card.wire())
+
+    def layout(role):
+        data = proof[role]
+        return change(
+            a.prompt,
+            **{
+                k: tuple(
+                    tuple(row) if isinstance(row, list) else row for row in data[k]
+                )
+                for k in ("ids", "positions", "spans", "views")
+            },
+        )
+
+    x = encode(fragment())
+    y = encode(fragment(x="0.8"))
+    obs = s.Observation(
+        visible_ids=("stool_01", "stool_02"), observed_version=1, current_version=1
+    )
+    p = layout("student")
+    steps = c.gate_steps(p.pin, x, obs, processor())
+    sample = change(
+        a,
+        policy=policy.pin,
+        plan=plan.pin,
+        prompt=p,
+        observation=obs,
+        request=emit("0.request", json.dumps(request).encode()),
+        generated=x,
+        steps=steps,
+        mask=c.select(steps, True),
+    )
+    emit("0.student", sample.wire())
+    enc = change(
+        enc,
+        policy=policy.pin,
+        card=card.pin,
+        sample=sample.pin,
+        offset=proof["offset"],
+        card_ids=tuple(proof["card_ids"]),
+        payload_sha256=s.digest(card.visible()),
+        prompt=layout("teacher"),
+        worker_binding=emit("0.binding", json.dumps(proof).encode()),
+    )
+    enc = change(enc, encoding_receipt=enc.commitment(p))
+    emit("0.teacher", enc.wire())
+    with pytest.raises(ValueError, match="native positions unavailable"):
+        re.verify_binding(root, 0, sample, enc, card.visible())
+    j = 37
+    assert x[:j] == y[:j] and x[j] != y[j] and {x[j], y[j]} <= set(steps[j].legal)
+
+    def trace(role, ids):
+        teacher = role == "teacher"
+        prompt = enc.prompt if teacher else p
+        row = r.Readback.Score(
+            j=j,
+            row=len(prompt.ids) + j - 1,
+            effective_prefix=list(c.prefixes(prompt, ids))[j],
+            generated_prefix=w.digest(list(ids[:j])),
+            logp=((x[j], -0.3), (y[j], -1.5)),
+        )
+        rows = (row,)
+        if not teacher:
+            # Cover the full student denominator, including singleton legal sets.
+            rows = tuple(
+                (
+                    row
+                    if i == j
+                    else r.Readback.Score(
+                        j=i,
+                        row=len(prompt.ids) + i - 1,
+                        effective_prefix=steps[i].prefix,
+                        generated_prefix=w.digest(list(ids[:i])),
+                        logp=((ids[i], -0.2),),
+                    )
+                )
+                for i in sample.mask
+            )
+        return r.Readback(
+            role=role,
+            attempt=role,
+            sample=sample.pin,
+            policy=sample.policy,
+            prompt=prompt.pin,
+            tools=policy.tools,
+            observation=obs.pin,
+            encoding=enc.pin if teacher else None,
+            generated=ids,
+            domain=w.LOCAL,
+            scores=rows,
+        )
+
+    student = trace("student", x)
+    repeat = trace("repeat", x)
+    teacher = trace("teacher", y)
+
+    def check(q, control=repeat):
+        pins = r.Pins(
+            plan=plan.pin,
+            sample=sample.pin,
+            encoding=enc.pin,
+            **{
+                t.role: emit(f"0.{t.role}.scores", t.wire())
+                for t in (student, control, q)
+            },
+        )
+        return r.inspect_readout(root, 0, pins)
+
+    report = check(teacher)
+    summary = report["teacher"]
+    assert (
+        report["zero_signal"]
+        and report["repeat_checked"] == len(sample.mask)
+        and report["repeat"]["score_rows"][0]["conditional_kl"] == 0
+    )
+    assert (
+        report["offline"]
+        and not report["training_authorized"]
+        and report["execution_evidence"] is None
+    )
+    assert (
+        summary["first_difference"] == j
+        and summary["field"] == "x"
+        and summary["generation"] == "legal_split"
+    )
+    assert summary["covered"] == 1 and summary["uncovered"] == len(sample.mask) - 1 > 0
+    assert (
+        not summary["score_rows"][0]["full_normalizer"]
+        and summary["changed_common_top"] == 0
+    )
+    row = teacher.scores[0]
+    flipped = change(row, logp=((x[j], -1.5), (y[j], -0.3)))
+    same = check(change(teacher, scores=(flipped,), generated=x))["teacher"]
+    assert (
+        same["generation"] == "same"
+        and same["changed_common_top"] == 1
+        and same["score_rows"][0]["conditional_kl"] > 0
+    )
+    assert not check(teacher, change(repeat, scores=()))["zero_signal"]
+    drift = change(repeat.scores[0], logp=((x[sample.mask[0]], -0.21),))
+    assert not check(teacher, change(repeat, scores=(drift, *repeat.scores[1:])))[
+        "zero_signal"
+    ]
+    for bad in (
+        change(teacher, tools="0" * 64),
+        change(teacher, observation="0" * 64),
+        change(teacher, domain=w.RAW),
+        change(teacher, attempt=student.attempt),
+        change(teacher, scores=(change(row, row=row.row - 1),)),
+        change(
+            teacher,
+            scores=(change(row, effective_prefix=steps[j].prefix),),
+        ),
+        change(teacher, scores=(change(row, generated_prefix="0" * 64),)),
+        change(teacher, scores=(change(row, logp=(row.logp[1],) * 2),)),
+    ):
+        with pytest.raises(ValueError):
+            check(bad)
+    for alt, kind in (
+        (y[:j], "unequal_length"),
+        ((0,) + y[1:], "outside_gate"),
+        (x[:j] + (248059,), "outside_gate"),
+    ):
+        stopped = check(change(teacher, generated=alt, scores=()))["teacher"]
+        assert stopped["generation"] == kind and stopped["covered"] == 0
+    if out := os.getenv("SCENERSI_Q4_TEST_EVIDENCE"):
+        (Path(out) / "readout.json").write_text(
+            json.dumps(
+                dict(
+                    synthetic=True,
+                    zero_reference=True,
+                    split_without_top_change=report,
+                    top_change_without_split=same,
                 )
             )
         )

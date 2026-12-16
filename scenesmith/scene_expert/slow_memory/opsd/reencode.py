@@ -146,6 +146,14 @@ def verify_binding(
     root: Path, index: int, sample: Sample, enc: Encoding, payload: bytes
 ) -> None:
     """Reject CPU-only reference positions in a real update, even if hashes match."""
+    native, _ = verify_layout(root, index, sample, enc, payload)
+    check(native, "native positions unavailable")
+
+
+def verify_layout(
+    root: Path, index: int, sample: Sample, enc: Encoding, payload: bytes
+) -> tuple[bool, str]:
+    """Check the shared layout. Report position provenance and exact tool-schema pin."""
     check(enc.worker_binding is not None, "missing independent binding")
     proof = _read_json(verified_bytes(root / f"{index}.binding", enc.worker_binding))
     request = _read_json(verified_bytes(root / f"{index}.request", sample.request))
@@ -153,10 +161,6 @@ def verify_binding(
         (root / f"{index}.{side}.png").read_bytes() for side in ("top", "side")
     )
     reconstruct(root / "q4_processor/tokenizer-compat", request, images, payload, proof)
-    check(
-        proof["native_verified"] is True and proof["position_source"] == "native_q8",
-        "native positions unavailable",
-    )
     check(
         enc.offset == proof["offset"] and list(enc.card_ids) == proof["card_ids"],
         "card mismatch",
@@ -166,3 +170,7 @@ def verify_binding(
             check(
                 proof[name][k] == prompt.model_dump(mode="json")[k], "sample alignment"
             )
+    return (
+        proof["native_verified"] is True and proof["position_source"] == "native_q8",
+        proof["tools_sha256"],
+    )
