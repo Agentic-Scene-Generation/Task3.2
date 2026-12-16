@@ -123,18 +123,19 @@ def role_limits(cfg: dict, ceiling: int) -> dict:
     return result
 
 
-def compose_x(path: Path, origin: dict) -> dict:
-    """Resolve dependencies and the exact source prompt before any service starts."""
+def native_config() -> dict:
+    """Mirror the Hydra run name and registry keys normally injected by main.py."""
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
-    from ..config_utils import resolve_component_flags
 
     with initialize_config_dir(
         version_base=None, config_dir=str(Path("configurations").resolve())
     ):
         cfg = compose(
             config_name="config",
+            return_hydra_config=True,
             overrides=[
+                "+name=scenersi_b_461",
                 "experiment=scene_rsi_community",
                 "llm.model_id=" + MODEL,
                 "openai.reasoning_provider=openai",
@@ -143,7 +144,22 @@ def compose_x(path: Path, origin: dict) -> dict:
                 "paths.hssd_data_dir=" + os.environ["SCENEEXPERT_HSSD_DATA_DIR"],
             ],
         )
-        d = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+        choices = cfg.hydra.runtime.choices
+        task = OmegaConf.masked_copy(cfg, [k for k in cfg if k != "hydra"])
+        d = OmegaConf.to_container(task, resolve=True, throw_on_missing=True)
+        for key in ("experiment", *(stage + "_agent" for stage in STAGES)):
+            choice = choices[key]
+            require(isinstance(choice, str) and choice, "missing Hydra choice " + key)
+            d[key]["_name"] = choice
+    return d
+
+
+def compose_x(path: Path, origin: dict) -> dict:
+    """Resolve dependencies and the exact source prompt before any service starts."""
+    from omegaconf import OmegaConf
+    from ..config_utils import resolve_component_flags
+
+    d = native_config()
     exp = d["experiment"]
     with CSV.open(encoding="utf-8-sig", newline="") as f:
         (text,) = [

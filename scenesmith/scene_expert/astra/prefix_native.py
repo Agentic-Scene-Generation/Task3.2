@@ -549,6 +549,8 @@ def generate(ledger: CampaignLedger, cfg: dict, binding: dict) -> str:
     os.environ.update(
         SCENERSI_B_WORKER=ledger.window.run,
         SCENERSI_B_SCOPE=digest(scope),
+        # A private AFS TMPDIR can exceed the Unix socket path limit of forkserver.
+        SCENEEXPERT_MP_START_METHOD="spawn",
         TMPDIR=str(root / "tmp"),
         XDG_CACHE_HOME=str(root / "cache"),
     )

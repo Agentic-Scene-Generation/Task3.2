@@ -441,6 +441,22 @@ def test_maximal_read_window(tmp_path: Path) -> None:
     assert not reconstruct(rows, payloads, {})
 
 
+def test_cold_native_registry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A resolved B config must support native trace and all five worker factories."""
+    from scenesmith.experiments.indoor_scene_generation import (
+        IndoorSceneGenerationExperiment,
+    )
+    from scenesmith.scene_expert.astra.x_release import STAGES, native_config
+
+    monkeypatch.setenv("SCENEEXPERT_HSSD_DATA_DIR", str(tmp_path))
+    cfg = native_config()
+    assert cfg["name"] and "hydra" not in cfg
+    assert cfg["experiment"]["_name"] == "scene_rsi_community"
+    for stage in STAGES:
+        registry = getattr(IndoorSceneGenerationExperiment, f"compatible_{stage}_agents")
+        assert callable(registry[cfg[stage + "_agent"]["_name"]])
+
+
 def test_unsigned_envelope(tmp_path: Path) -> None:
     """Only arithmetic and rejection checks. Never create approval or credential files."""
     from scenesmith.scene_expert.astra import x_release as x
