@@ -209,6 +209,28 @@ class Step(Record):
     ]
     support: Hash
     active: bool
+    # Exact alternatives derived before the token. Empty only for closed gates
+    # and the separate unrestricted arithmetic control.
+    field: Key | None = None
+    legal: tuple[Token, ...] = ()
+
+    @model_validator(mode="after")
+    def branches(self) -> Step:
+        check(
+            len(set(self.legal)) == len(self.legal)
+            and bool(self.legal) == (self.field is not None)
+            and (not self.legal or self.active),
+            "invalid legal support",
+        )
+        return self
+
+
+class Observation(Record):
+    """Pre-reply Worker snapshot. Version numbers come from the scene controller."""
+
+    visible_ids: tuple[Key, ...]
+    observed_version: Nat
+    current_version: Nat
 
 
 class Sample(Record):
@@ -228,6 +250,7 @@ class Sample(Record):
     controller_trace: Hash
     prompt: Prompt
     observation_current: bool
+    observation: Observation | None = None
     generated: tuple[Token, ...] = Field(min_length=1)
     steps: tuple[Step, ...]
     mask: tuple[Nat, ...]

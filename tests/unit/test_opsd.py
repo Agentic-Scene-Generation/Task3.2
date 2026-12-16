@@ -145,21 +145,25 @@ def setup(
         mask=c.select(steps, True),
     )
     c.seal(root, plan, sample.wire(), sample.pin, 0, 5)
+    payload = card.visible()
+    k = len(payload)
     teacher = change(
         prompt,
-        ids=(0, 34, 35, 1, 2),
-        positions=tuple((i,) * 3 for i in range(5)),
-        spans=((3, 4), (4, 5)),
+        ids=(0, *payload, 1, 2),
+        positions=tuple((i,) * 3 for i in range(k + 3)),
+        spans=((1 + k, 2 + k), (2 + k, 3 + k)),
     )
     enc = t.Encoding(
         sample=sample.pin,
         card=card.pin,
         policy=policy.pin,
         offset=1,
-        card_ids=(34, 35),
+        card_ids=tuple(payload),
+        payload_sha256=s.digest(payload),
         prompt=teacher,
         encoding_receipt=h(21),
     )
+    enc = change(enc, encoding_receipt=enc.commitment(prompt))
     permit = u.Permit(
         version="opsd.update.v1",
         purpose="opsd_offline_control",
@@ -220,7 +224,9 @@ def test_alignment(tmp_path):
     plan, sample, enc, permit = setup(tmp_path, ("observe",) * 129)
     reqs = list(t.align(sample, enc, plan.card))
     assert len(reqs) == 8 and all(len(r.rows) == 16 for r in reqs)
-    assert reqs[0].rows[0].student_row == 2 and reqs[0].rows[0].teacher_row == 4
+    assert reqs[0].rows[0].student_row == 2 and reqs[0].rows[0].teacher_row == 2 + len(
+        enc.card_ids
+    )
     assert reqs[-1].forced == sample.generated[:127] and len(sample.generated) == 129
     with pytest.raises(FileExistsError):
         c.seal(tmp_path, plan, sample.wire(), sample.pin, 0, 5)
@@ -236,7 +242,9 @@ def test_alignment(tmp_path):
     for bad in (
         change(enc, prompt=change(enc.prompt, receipts=h(44))),
         change(enc, card=h(99)),
-        change(enc, prompt=change(enc.prompt, positions=((3,) * 3,) * 5)),
+        change(
+            enc, prompt=change(enc.prompt, positions=((3,) * 3,) * len(enc.prompt.ids))
+        ),
         change(enc, prompt=change(enc.prompt, views=enc.prompt.views[::-1])),
     ):
         with pytest.raises(ValueError):
@@ -320,6 +328,16 @@ def test_loss_and_candidate(tmp_path):
     result = run()
     assert result["status"] == "offline_candidate" and not result["promoted"]
     assert result["after"] < result["before"] and result["tokens"] == 4
+    assert result["teacher_gap_before"] == 4 and result["student_flip_after"] == 0
+    assert [r["fp32"]["student_before"] for r in result["positions"]] == [
+        30266,
+        120891,
+        236368,
+        209232,
+    ]
+    assert not any(r["fp32"]["student_flip_after"] for r in result["positions"])
+    assert result["native_action_changed"] is result["delivered"] is None
+    assert "changed_argmax" not in result
     with pytest.raises(FileExistsError):
         run()
     out = tmp_path / "ledger" / plan.pin
@@ -555,8 +573,93 @@ def test_worker_prefix_gate(tmp_path):
         change(a.steps[0], segment="tool"),
     )
     valid = change(a, generated=tokens, steps=steps, mask=(len(tokens) - 1,))
-    c.check_native_mask(valid)
+    with pytest.raises(ValueError, match="current observation"):
+        c.check_native_mask(valid)
     with pytest.raises(ValueError):
         c.check_native_mask(change(valid, observation_current=False))
     with pytest.raises(ValueError):
         c.check_native_mask(change(valid, generated=tokens[1:]))
+
+
+def test_wrong_tokens_with_same_card(tmp_path):
+    plan, sample, enc, permit = setup(tmp_path)
+    bad_ids = (36, 37, *enc.card_ids[2:])
+    wrong = change(
+        enc, card_ids=bad_ids, prompt=change(enc.prompt, ids=(0, *bad_ids, 1, 2))
+    )
+    with pytest.raises(ValueError, match="commitment"):
+        list(t.align(sample, wrong, plan.card))
+    wrong = change(wrong, encoding_receipt=wrong.commitment(sample.prompt))
+    (tmp_path / "0.teacher").write_bytes(wrong.wire())
+    with pytest.raises(ValueError, match="codec"):
+        u.load_batch(tmp_path, change(permit, encodings=(wrong.pin,)))
+
+
+def test_crossing_and_legal_jacobian(tmp_path):
+    plan, a, enc, _ = setup(tmp_path, ("parameter",))
+    step = change(a.steps[0], legal=(0, 1), field="x")
+    a = change(a, steps=(step,))
+    batch = ((a, change(enc, sample=a.pin)),)
+    parent = np.zeros((s.V, 8), dtype="<f4")
+
+    def boundary(request):
+        x, y = fixture_scores(request)
+        x.logits[:] = np.linspace(-1, 0, s.V)
+        x.logits[0, :2] = [1, 0.9]
+        y.logits[0, 1] = 100
+        return x, y
+
+    def score(weights):
+        return l.evaluate(batch, plan.card, l.projection(), parent, weights, boundary)
+
+    start = score(parent)
+    assert not start.gradient[2:].any()
+    end = score((parent - start.gradient / start.bound).astype("<f4"))
+    assert end.kl < start.kl and end.rounded_kl < start.rounded_kl
+    for row in (end.positions[0], end.positions[0]["fp32"]):
+        assert row["teacher_gap_before"] and row["student_flip_after"]
+        assert row["legal_margin_before"] < 0 < row["legal_margin_after"]
+        assert row["teacher_logp_delta"] > 0
+    if report := os.getenv("SCENERSI_Q4_TEST_EVIDENCE"):
+        (Path(report) / "crossing.json").write_text(json.dumps(end.positions))
+
+
+@pytest.mark.parametrize("failure", [None, "ValueError"])
+def test_review_boundary(tmp_path, failure):
+    from scenesmith.scene_expert.slow_memory.opsd import entry as e
+
+    e.write_review(
+        tmp_path,
+        dict(owner="A"),
+        (
+            dict(
+                status="offline_candidate",
+                positions=[
+                    dict(
+                        teacher_preferred=999999,
+                        teacher_gap_before=True,
+                        student_flip_after=False,
+                        fp32=dict(teacher_gap_before=True, student_flip_after=False),
+                    )
+                ],
+            )
+            if not failure
+            else {}
+        ),
+        failure,
+    )
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "config.json",
+        "metrics.json",
+        "summary.json",
+        "audit.json",
+        "trace.json",
+        "run.log",
+        "evidence_index.json",
+    }
+    data = json.loads((tmp_path / "evidence_index.json").read_bytes())
+    assert len(data["files"]) == 6 and data["missing_reason"]
+    for name, pin in data["files"].items():
+        raw = (tmp_path / name).read_bytes()
+        assert b"teacher_preferred" not in raw and s.digest(raw) == pin
+    assert json.loads((tmp_path / "metrics.json").read_bytes())["delivered"] is None

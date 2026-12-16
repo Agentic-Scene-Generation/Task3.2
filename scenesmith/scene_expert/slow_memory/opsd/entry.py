@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Literal
@@ -10,7 +11,7 @@ import numpy as np
 
 from ...prospective_sources import verified_bytes
 from .loss import Scores
-from .schema import Hash, Job, Nat, Record, V, check, read
+from .schema import Hash, Job, Nat, Record, V, check, read, digest
 from .teacher import Request, align
 from .update import Permit, load_batch, update
 
@@ -124,6 +125,61 @@ class Authorization(Record):
     expiry: Nat
 
 
+def write_review(
+    directory: Path, config: dict, result: dict, failure: str | None = None
+) -> None:
+    """Publish aggregate fields only. Raw rows, weights and prompts stay private."""
+    status = "blocked" if failure else result["status"]
+    reason = failure or (
+        "no_native_resampling" if status.endswith("review") else status
+    )
+    positions = result.get("positions", ())
+    metrics = {
+        key: result.get(key)
+        for key in (
+            "before",
+            "after",
+            "fp32_before",
+            "fp32_after",
+            "L",
+            "gradient_norm",
+            "tokens",
+        )
+    }
+    if positions:
+        for key in ("teacher_gap_before", "student_flip_after"):
+            metrics[key] = sum(r[key] for r in positions)
+            metrics["fp32_" + key] = sum(r["fp32"][key] for r in positions)
+    metrics.update(native_action_changed=None, delivered=None)
+    records = {
+        "config.json": config,
+        "summary.json": dict(status=status, promoted=False, missing_reason=reason),
+        "metrics.json": metrics,
+        "audit.json": dict(
+            failure=failure,
+            manifest=result.get("manifest"),
+            scores=result.get("scores"),
+            native_resampled=False,
+        ),
+        "trace.json": dict(
+            positions=len(positions), private_rows_omitted=True, events=[status]
+        ),
+        "run.log": status + (" " + failure if failure else "") + "\n",
+    }
+    index = {}
+    for name, value in records.items():
+        raw = (
+            value
+            if isinstance(value, str)
+            else json.dumps(value, allow_nan=False, sort_keys=True)
+        ).encode()
+        with (directory / name).open("xb") as out:
+            out.write(raw)
+        index[name] = digest(raw)
+    with (directory / "evidence_index.json").open("x") as out:
+        json.dump(dict(files=index, private="excluded", missing_reason=reason), out)
+
+
 def execute(tree: Path, kind: str, job: Job, pin: str) -> dict:
     """Inner ACP entry after the independent PI launcher verifies source.sha256."""
     control = tree / "control"
@@ -153,14 +209,19 @@ def execute(tree: Path, kind: str, job: Job, pin: str) -> dict:
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     review = out / "review"
     review.mkdir(mode=0o700)
+    config = dict(
+        owner=release.owner,
+        source=release.source,
+        permit=auth.permit,
+        job=job.model_dump(),
+        release=pin,
+    )
     try:
         result = update(root, tree.parent / "opsd_ledger", auth.permit, job)
     except Exception as exc:
-        (review / "run.log").write_text("blocked " + type(exc).__name__ + "\n")
+        write_review(review, config, {}, type(exc).__name__)
         raise
-    import json
-
-    (review / "summary.json").write_text(json.dumps(result, allow_nan=False))
+    write_review(review, config, result)
     return result
 
 

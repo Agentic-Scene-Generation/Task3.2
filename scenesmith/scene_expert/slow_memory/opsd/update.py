@@ -63,6 +63,10 @@ def load_batch(root: Path, permit: Permit) -> tuple:
         read(root / f"{i}.teacher", pin, Encoding)
         for i, pin in enumerate(permit.encodings)
     )
+    from .teacher import verify_payload
+
+    for i, (sample, encoding) in enumerate(zip(samples, enc, strict=True)):
+        verify_payload(root, i, plan, sample, encoding, card)
     u = np.frombuffer(
         verified_bytes(root / "parent.f32", plan.policy.parent_u), dtype="<f4"
     ).reshape(V, RANK)
@@ -124,6 +128,7 @@ def update(
 
     def finish(reason: str, **metadata: object) -> dict:
         result = dict(status=reason, promoted=False, **metadata)
+        result.update(native_action_changed=None, delivered=None)
         with (out / "receipt.json").open("x") as f:
             json.dump(result, f, allow_nan=False)
         return result
@@ -140,12 +145,17 @@ def update(
     norm = float(np.linalg.norm(start.gradient))
     check(np.isfinite(norm), "gradient norm")
     if start.bound <= 0 or norm <= permit.noise_gradient or start.kl <= permit.noise_kl:
-        return finish("noop_noise", kl=start.kl, norm=norm)
+        return finish("noop_noise", kl=start.kl, norm=norm, positions=start.positions)
     candidate = (parent - start.gradient / start.bound).astype("<f4")
     end = forward(candidate)
     check(start.score_sha == end.score_sha, "nonrepeatable scores")
     if min(start.kl - end.kl, start.rounded_kl - end.rounded_kl) <= permit.noise_kl:
-        return finish("rollback_no_descent", before=start.kl, after=end.kl)
+        return finish(
+            "rollback_no_descent",
+            before=start.kl,
+            after=end.kl,
+            positions=end.positions,
+        )
     for key, data in (
         ("parent.f32", parent),
         ("candidate.f32", candidate),
@@ -177,7 +187,11 @@ def update(
         fp32_after=end.rounded_kl,
         L=start.bound,
         gradient_norm=norm,
-        changed_argmax=start.changed,
+        positions=end.positions,
+        teacher_gap_before=sum(row["teacher_gap_before"] for row in end.positions),
+        student_flip_after=sum(row["student_flip_after"] for row in end.positions),
+        native_action_changed=None,
+        delivered=None,
         tokens=start.tokens,
         scores=start.score_sha,
     )
@@ -198,7 +212,8 @@ def update(
         check(
             proof.score_sha == start.score_sha
             and proof.kl == target.kl
-            and proof.rounded_kl == target.rounded_kl,
+            and proof.rounded_kl == target.rounded_kl
+            and proof.positions == target.positions,
             "reload or rollback failure",
         )
     authorized()

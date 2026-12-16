@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import Literal
+from pathlib import Path
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .schema import Hash, Nat, Plan, Prompt, Record, Sample, Token, check
+from .schema import Hash, Nat, Plan, Prompt, Record, Sample, Token, check, digest
 from .collect import prefixes
 
 
@@ -76,6 +77,45 @@ class Encoding(Record):
     card_ids: tuple[Token, ...]
     prompt: Prompt
     encoding_receipt: Hash
+    payload_sha256: Hash
+    worker_binding: Hash | None = None
+
+    def commitment(self, student: Prompt) -> str:
+        """Commit both prompt layouts and the insertion, including the original proof."""
+        import json
+
+        return digest(
+            json.dumps(
+                [
+                    self.card,
+                    self.policy,
+                    self.payload_sha256,
+                    student.pin,
+                    self.offset,
+                    self.card_ids,
+                    self.prompt.pin,
+                    self.worker_binding,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        )
+
+
+def verify_payload(
+    root: Path, index: int, plan: Plan, sample: Sample, enc: Encoding, card: Card
+) -> None:
+    """Rebuild from the independent card before any scorer sees the batch."""
+    payload = card.visible()
+    check(
+        card.pin == plan.card == enc.card and digest(payload) == enc.payload_sha256,
+        "card payload",
+    )
+    if plan.purpose == "opsd_offline_control" and enc.worker_binding is None:
+        check(enc.card_ids == tuple(payload), "control byte codec")
+    else:
+        from .reencode import verify_binding
+
+        verify_binding(root, index, sample, enc, payload)
 
 
 @dataclass(frozen=True)
@@ -107,6 +147,7 @@ def align(s: Sample, enc: Encoding, card_pin: str) -> Iterator[Request]:
         (enc.sample, enc.card, enc.policy) == (s.pin, card_pin, s.policy),
         "teacher binding",
     )
+    check(enc.commitment(p) == enc.encoding_receipt, "card encoding commitment")
     n, k = enc.offset, len(enc.card_ids)
     check(k and n <= len(p.ids) and all(n <= a for a, _ in p.spans), "card slot")
     check(

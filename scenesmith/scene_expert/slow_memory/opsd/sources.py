@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import json
+import re
 import io
 from pathlib import Path
 from typing import Literal
@@ -10,7 +12,7 @@ from typing import Literal
 from ...group_census import SOURCE, SOURCE_SHA, row_sha256
 from ...prospective_sources import verified_bytes
 from ...qwen4.cards import CSV_SHA, NAMESPACE
-from .schema import Hash, Plan, Record, check, read
+from .schema import Assignment, Hash, Plan, Record, check, read
 
 EXT = Path(
     "tmp/sceneexpert_loop/task_scope_extended100_20261030/text_prompt_annotations.csv"
@@ -58,6 +60,24 @@ def source(root: Path, namespace: str, case: str, pin: str) -> dict[str, str]:
     return row
 
 
+HISTORY = Path("tmp/local_only/pi_evidence/20261216_joint_7f68e78")
+PROTECT = "2a478f6e9404b1900f2b6101a4710aab79092b85e92ef76dc03b87cfb44346c4"
+PARENTS = "fe561801bf187e26c9eafa699101045318d041851a2e7bbdc0b74fd897862b2d"
+
+
+def exclusions(root: Path) -> tuple[set[str], set[int], set[str]]:
+    """Use the original PI lists. Never infer completeness from cardinality."""
+    shells = json.loads(verified_bytes(root / HISTORY / "protect.json", PROTECT))[
+        "keys"
+    ]
+    prior = json.loads(verified_bytes(root / HISTORY / "parents.json", PARENTS))["rows"]
+    return (
+        set(shells),
+        {r["parent_row_zero"] for r in prior},
+        {r[k] for r in prior for k in ("structure", "parent") if r[k]},
+    )
+
+
 class Ancestor(Record):
     artifact: Hash
     provider: Literal["q8", "astra", "unknown"]
@@ -90,41 +110,81 @@ class Audit(Record):
             clean.add(n.artifact)
         check(roots <= clean, "uncovered provenance")
 
-    def verify(self, root: Path, plan: Plan) -> None:
-        """Check real registered family membership and prior exclusions."""
+    def intake(
+        self, root: Path, roster: tuple[Assignment, ...], roots: set[str]
+    ) -> dict[str, str]:
+        """Stage-local admission. No D/C/R grant is derived from a dry intake."""
         check(
-            self.pin == plan.source_audit
-            and self.assignments == tuple(a.pin for a in plan.roster)
+            roster
+            and self.assignments == tuple(a.pin for a in roster)
             and self.public_roles_verified
             and self.fresh_geometry,
             "source audit",
         )
+        self.pure(roots)
+        shells, numbers, prior = exclusions(root)
         check(
-            len(set(self.protected_shells)) >= 46 and self.protected_components,
+            shells <= set(self.protected_shells) and self.protected_components,
             "incomplete exclusion inventory",
         )
-        for a in plan.roster:
+        blocked = prior | set(self.protected_components) | set(self.protected_shells)
+        check(not blocked.intersection(n.artifact for n in self.graph), "prior lineage")
+        prompts = {}
+        seen = set()
+        roles = set()
+        for a in roster:
             t = a.task
+            for k in (
+                t.family.casefold().strip(),
+                t.parent.casefold(),
+                t.shell,
+                t.component,
+                t.raw_row,
+            ):
+                check(
+                    k not in seen and k not in blocked, "shared or protected geometry"
+                )
+                seen.add(k)
             check(
-                t.component not in self.protected_components
-                and t.shell not in self.protected_shells,
-                "protected geometry",
+                not numbers.intersection(map(int, re.findall(r"[0-9]+", t.parent))),
+                "prior parent",
             )
-            source(root, t.namespace, t.case, t.raw_row)
             if t.namespace == NAMESPACE:
+                check(
+                    a.role in ("D", "C") and a.role not in roles,
+                    "extension role not released",
+                )
+                roles.add(a.role)
                 check(CANDIDATES[t.case][1] == t.family, "family mismatch")
+                expected = {"D": "108", "C": "105"}[a.role]
                 if t.case == "146":
                     check(
-                        self.prior_ineligible
+                        CANDIDATES[expected][0] in self.prior_ineligible
                         and not any(
-                            r.task.namespace == NAMESPACE
-                            and r.task.case in ("105", "108")
-                            and r.role == a.role
-                            for r in plan.roster
+                            b.task.raw_row == CANDIDATES[expected][0] for b in roster
                         ),
                         "fallback not prequalified",
                     )
-        self.pure({plan.policy.bank, plan.policy.parent_u, plan.card})
+                else:
+                    check(t.case == expected, "wrong role")
+            row = source(root, t.namespace, t.case, t.raw_row)
+            prompts[a.pin] = row["Description"]
+        return prompts
+
+    def verify(self, root: Path, plan: Plan) -> None:
+        """Repeat the assignment and full ancestor audit before every score pass."""
+        check(self.pin == plan.source_audit, "source pin")
+        self.intake(
+            root,
+            plan.roster,
+            {
+                plan.policy.bank,
+                plan.policy.parent_u,
+                plan.card,
+                plan.calibration,
+                *(a.task.shell for a in plan.roster),
+            },
+        )
 
 
 def verify_sources(root: Path, plan: Plan) -> None:

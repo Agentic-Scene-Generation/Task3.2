@@ -81,7 +81,41 @@ class Result:
     bound: float
     score_sha: str
     tokens: int
-    changed: tuple[str, ...]
+    positions: tuple[dict, ...]
+
+
+def _effect(
+    before: np.ndarray, after: np.ndarray, teacher: np.ndarray, legal: tuple[int, ...]
+) -> dict:
+    """Fixed-prefix readout. Margins follow the same teacher choice on both sides."""
+    preferred = int(teacher.argmax())
+    effect = dict(
+        teacher_gap_before=int(before.argmax()) != preferred,
+        student_flip_after=int(before.argmax()) != int(after.argmax()),
+        student_before=int(before.argmax()),
+        student_after=int(after.argmax()),
+        teacher_preferred=preferred,
+        teacher_logp_delta=float(after[preferred] - before[preferred]),
+        legal_margin_before=None,
+        legal_margin_after=None,
+        legal_margin_delta=None,
+        legal_teacher_preferred=None,
+        margin_missing="one_branch" if legal else "unrestricted_control",
+    )
+    if len(legal) > 1:
+        options = np.asarray(sorted(legal))
+        choice = int(options[teacher[options].argmax()])
+        rivals = options[options != choice]
+        a = float(before[choice] - before[rivals].max())
+        b = float(after[choice] - after[rivals].max())
+        effect.update(
+            legal_teacher_preferred=choice,
+            legal_margin_before=a,
+            legal_margin_after=b,
+            legal_margin_delta=b - a,
+            margin_missing=None,
+        )
+    return effect
 
 
 def evaluate(
@@ -110,7 +144,7 @@ def evaluate(
             counts[s.task] = counts.get(s.task, 0) + 1
     grad = np.zeros_like(student, dtype=np.float64)
     loss = rounded = bound = 0.0
-    changed = set()
+    positions = []
     tokens = 0
     fingerprint = hashlib.sha256()
     # Float64 work vectors, FP32 artifacts. Teacher always uses the frozen parent.
@@ -125,8 +159,16 @@ def evaluate(
                 fingerprint.update(z.tobytes())
                 fingerprint.update(zt.tobytes())
                 r = feature(z, ids)
-                student_z = z + u @ r
-                teacher_z = zt + t @ feature(zt, ids)
+                step = sample.steps[row.j]
+                # Apply the same diagonal gate on both heads and the Jacobian.
+                # The softmax denominator always covers the whole vocabulary.
+                gate = 1.0
+                if step.legal:
+                    gate = np.zeros(V, dtype=np.float64)
+                    gate[list(step.legal)] = 1.0
+                parent_z = z + gate * (t @ r)
+                student_z = z + gate * (u @ r)
+                teacher_z = zt + gate * (t @ feature(zt, ids))
                 lp = logp(student_z)
                 lq = logp(teacher_z)
                 # Worker hands FP32 scores to the sampler. Require descent there too.
@@ -134,10 +176,26 @@ def evaluate(
                 rq = logp(teacher_z.astype("<f4").astype(np.float64))
                 rounded += weight * float(np.exp(rq) @ (rq - rp))
                 q = np.exp(lq)
-                if lp.argmax() != lq.argmax():
-                    changed.add(sample.steps[row.j].segment)
+                positions.append(
+                    dict(
+                        sample=request.sample,
+                        j=row.j,
+                        segment=step.segment,
+                        field=step.field,
+                        branches=len(step.legal),
+                        native_action_changed=None,
+                        delivered=None,
+                        **_effect(logp(parent_z), lp, lq, step.legal),
+                        fp32=_effect(
+                            logp(parent_z.astype("<f4").astype(np.float64)),
+                            rp,
+                            rq,
+                            step.legal,
+                        ),
+                    )
+                )
                 loss += weight * float(q @ (lq - lp))
-                grad += weight * (np.exp(lp) - q)[:, None] * r
+                grad += weight * (gate * (np.exp(lp) - q))[:, None] * r
                 bound += weight * float(r @ r) / 2
                 tokens += 1
             del a, b, z, zt
@@ -152,7 +210,7 @@ def evaluate(
         bound,
         fingerprint.hexdigest(),
         tokens,
-        tuple(sorted(changed)),
+        tuple(positions),
     )
 
 
