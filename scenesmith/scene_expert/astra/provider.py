@@ -26,6 +26,21 @@ _active: ContextVar[Runtime | None] = ContextVar("astra_arm", default=None)
 _decision: ContextVar[dict | None] = ContextVar("astra_decision", default=None)
 
 
+def _connection_transport(*, asynchronous: bool, cold: bool) -> Any:
+    """Retry only socket establishment, never HTTP writes, reads or responses."""
+    import httpx
+
+    # HTTPcore retries ConnectError / ConnectTimeout inside _connect, before
+    # handing a stream to the HTTP protocol. No SDK or application retries.
+    options = dict(trust_env=False, retries=5 if cold else 0)
+    if asynchronous:
+        # Each native stage owns its asyncio loop, so sockets cannot outlive it.
+        return httpx.AsyncHTTPTransport(
+            **options, limits=httpx.Limits(max_keepalive_connections=0)
+        )
+    return httpx.HTTPTransport(**options)
+
+
 def current() -> Runtime | None:
     runtime = _active.get()
     require(runtime or not os.getenv("SCENERSI_B_WORKER"), "missing B worker context")
@@ -240,8 +255,14 @@ class Runtime:
         # room to validate and commit it before the signed absolute deadline.
         segment = getattr(self.ledger, "seg", None)
         timeout = segment.request_seconds - 30 if segment is not None else 90
-        options = dict(base_url=BASE, api_key=key, max_retries=0, timeout=timeout)
-        http = dict(trust_env=False, follow_redirects=False, transport=transport)
+        cold = self.arm in ("X", "Y") and timeout >= 300
+        options = dict(
+            base_url=BASE,
+            api_key=key,
+            max_retries=0,
+            timeout=httpx.Timeout(timeout, connect=8) if cold else timeout,
+        )
+        http = dict(trust_env=False, follow_redirects=False)
 
         async def before(req: Any) -> None:
             if hasattr(self, "batch"):
@@ -268,16 +289,16 @@ class Runtime:
         self.sync = OpenAI(
             **options,
             http_client=httpx.Client(
-                **http, event_hooks={"request": [before_sync], "response": [self.after]}
+                **http,
+                transport=transport or _connection_transport(asynchronous=False, cold=cold),
+                event_hooks={"request": [before_sync], "response": [self.after]},
             ),
         )
         self.aio = AsyncOpenAI(
             **options,
             http_client=httpx.AsyncClient(
                 **http,
-                # Native stages use separate asyncio.run loops. Do not retain a
-                # socket owned by a completed loop for the next stage.
-                limits=httpx.Limits(max_keepalive_connections=0),
+                transport=transport or _connection_transport(asynchronous=True, cold=cold),
                 event_hooks={"request": [before], "response": [after]},
             ),
         )

@@ -404,9 +404,83 @@ def test_cold_wait_uses_signed_deadline_without_retries(tmp_path):
         with Runtime(ledger, "offline", arm).bind(
             "offline", httpx.MockTransport(lambda req: pytest.fail("network"))
         ) as rt:
-            assert rt.sync.timeout == rt.aio.timeout == expected
+            for client in (rt.sync, rt.aio):
+                if arm == "X":
+                    assert client.timeout.connect == 8 and client.timeout.read == expected
+                else:
+                    assert client.timeout == expected
             assert rt.sync.max_retries == rt.aio.max_retries == 0
             asyncio.run(rt.aio.close())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cold_connect_recovery_never_replays_post(asynchronous, monkeypatch):
+    """Use the installed HTTP stack with a local in-memory stream, no sockets."""
+    import httpcore
+    from scenesmith.scene_expert.astra.provider import _connection_transport
+
+    transport = _connection_transport(asynchronous=asynchronous, cold=True)
+    events = []
+
+    def connect():
+        events.append("tcp")
+        if len(events) == 1:
+            raise httpcore.ConnectError("offline first connect")
+
+    def write(data):
+        if data:
+            events.append(data)
+
+    def read():
+        raise httpcore.ReadError("offline lost response")
+
+    class SyncStream(httpcore.NetworkStream):
+        def write(self, buffer, timeout=None):
+            write(buffer)
+
+        def read(self, max_bytes, timeout=None):
+            read()
+
+        def close(self):
+            pass
+
+    class AsyncStream(httpcore.AsyncNetworkStream):
+        async def write(self, buffer, timeout=None):
+            write(buffer)
+
+        async def read(self, max_bytes, timeout=None):
+            read()
+
+        async def aclose(self):
+            pass
+
+    def connect_sync(**kw):
+        connect()
+        return SyncStream()
+
+    async def connect_async(**kw):
+        connect()
+        return AsyncStream()
+
+    monkeypatch.setattr(
+        transport._pool._network_backend,
+        "connect_tcp",
+        connect_async if asynchronous else connect_sync,
+    )
+    url = "http://offline.invalid/test"
+
+    async def send():
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.post(url, content=b"single-body")
+
+    with pytest.raises(httpx.ReadError):
+        if asynchronous:
+            asyncio.run(send())
+        else:
+            with httpx.Client(transport=transport) as client:
+                client.post(url, content=b"single-body")
+    assert events[:2] == ["tcp", "tcp"]
+    assert events[2].startswith(b"POST ") and events[3:] == [b"single-body"]
 
 
 def test_timeout_does_not_retry_or_refund(tmp_path):
