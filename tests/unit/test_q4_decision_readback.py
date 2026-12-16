@@ -12,6 +12,60 @@ import sys
 from types import SimpleNamespace
 
 
+def test_unknown_outcomes() -> None:
+    """Keep the choice but do not infer a physical effect on any non-dispatched path."""
+    import pytest
+    from scenesmith.scene_expert.qwen4.prefix_readback import MOVE, _selection, digest
+
+    scene = SimpleNamespace(objects={})
+    args = dict(object_id="missing", x=1, y=2)
+    move = dict(tool=MOVE, call_id="m", arguments_sha256=digest(args))
+    other = dict(move, tool="remove_furniture_tool", call_id="r")
+    copy = dict(
+        state={"asset": "rebased"}, assets={}, room_id="test", room_type="fixture"
+    )
+    for calls, reason in [
+        ([], "no_call"),
+        ([other], "unverified_tool"),
+        ([move, other], "indivisible_group"),
+        ([move], "unsafe_arguments"),
+    ]:
+        row = dict(
+            missing_reason=reason,
+            response_sha256=digest(calls),
+            calls=calls,
+            executed=False,
+            receipt_sha256=None,
+            post_sha256=None,
+        )
+        last = dict(
+            kind="selected",
+            reason=reason,
+            seq=1,
+            response_sha=digest(calls),
+            calls=[c["call_id"] for c in calls],
+        )
+        one = calls[0] if len(calls) == 1 else {}
+        item = dict(
+            action=row,
+            copy_before=dict(state=copy["state"], assets={}),
+            after=copy,
+            receipt=None,
+            tool=one.get("tool"),
+            call_id=one.get("call_id"),
+            arguments=args if one else None,
+        )
+        assert _selection(scene, item, last, copy) == "unknown"
+        for bad in [
+            dict(receipt={}),
+            dict(after=dict(copy, state={})),
+            dict(copy_before={}),
+            dict(action=dict(row, post_sha256=digest(copy))),
+        ]:
+            with pytest.raises(ValueError):
+                _selection(scene, dict(item, **bad), last, copy)
+
+
 def test_serial_accounting() -> None:
     """Reject price drift even if the ledger and the exported totals agree."""
     import pytest

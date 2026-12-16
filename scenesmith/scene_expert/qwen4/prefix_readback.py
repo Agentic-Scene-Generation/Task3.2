@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 
 from .decision_readback import Capture, canonical, paired_receipt
 from .restore_check import disconnect, MOVE
@@ -299,6 +300,61 @@ def read(root: Path, pin: str) -> tuple:
     return sha(audit), point, arms, items
 
 
+def _movable(scene: Any, args: dict) -> bool:
+    if not isinstance(args.get("object_id"), str):
+        return False
+    target = scene.objects.get(args.get("object_id"))
+    return (
+        target is not None
+        and not target.immutable
+        and target.object_type.value == "furniture"
+        and not set(args) - {"object_id", "x", "y", "yaw"}
+        and all(
+            type(args.get(k)) in (float, int) and math.isfinite(args[k])
+            for k in ("x", "y", "yaw")
+            if k != "yaw" or args.get(k) is not None
+        )
+    )
+
+
+def _selection(scene: Any, item: dict, last: dict, copy: dict) -> str:
+    """Verify selection-only records in the restored copy's asset namespace."""
+    row = item["action"]
+    calls = row["calls"]
+    expected = "no_call" if not calls else "indivisible_group"
+    if len(calls) == 1:
+        call = calls[0]
+        require(
+            call["tool"] == item["tool"]
+            and call["call_id"] == item["call_id"]
+            and digest(item["arguments"]) == call["arguments_sha256"],
+            "unbound choice",
+        )
+        expected = "unverified_tool"
+        if call["tool"] == MOVE:
+            require(not _movable(scene, item["arguments"]), "omitted executable move")
+            expected = "unsafe_arguments"
+    else:
+        require(
+            item["arguments"] is item["tool"] is item["call_id"] is None,
+            "substituted call",
+        )
+    require(
+        last["kind"] == "selected"
+        and last["seq"] == 1
+        and last["reason"] == row["missing_reason"] == expected
+        and last["response_sha"] == row["response_sha256"]
+        and last["calls"] == [c["call_id"] for c in calls]
+        and row["executed"] is False
+        and row["post_sha256"] is row["receipt_sha256"] is item["receipt"] is None
+        and digest(item["copy_before"])
+        == digest({k: copy[k] for k in ("state", "assets")})
+        and digest(item["after"]) == digest(copy),
+        "unproven abstention",
+    )
+    return "unknown"
+
+
 async def replay(scratch: Path, point: dict, record: Capture, item: dict) -> str:
     """Restore independently and execute only a single bound movement in scratch."""
     import random
@@ -358,17 +414,13 @@ async def replay(scratch: Path, point: dict, record: Capture, item: dict) -> str
         "registry drift",
     )
     row = item["action"]
-    if row["executed"] is False:
-        last = record.rows[-1]
+    if "copy_before" in item:
         require(
-            last["reason"] == row["missing_reason"]
-            and last["response_sha"] == row["response_sha256"]
-            and last["calls"] == [c["call_id"] for c in row["calls"]]
-            and row["post_sha256"] is row["receipt_sha256"] is item["receipt"] is None
-            and item["after"] == frame,
-            "unproven abstention",
+            digest(snapshot(scene, room)) == digest(item["copy_before"]),
+            "restored copy drift",
         )
-        return "unknown"
+    if row["executed"] is False:
+        return _selection(scene, item, record.rows[-1], snapshot_now())
     (call,) = row["calls"]
     args = item["arguments"]
     start, end = record.rows[-2:]
@@ -382,19 +434,7 @@ async def replay(scratch: Path, point: dict, record: Capture, item: dict) -> str
         and start["seq"] == end["seq"] == 1,
         "invocation drift",
     )
-    target = scene.objects.get(args.get("object_id"))
-    require(
-        target is not None
-        and not target.immutable
-        and target.object_type.value == "furniture"
-        and not set(args) - {"object_id", "x", "y", "yaw"}
-        and all(
-            type(args.get(k)) in (float, int) and math.isfinite(args[k])
-            for k in ("x", "y", "yaw")
-            if k != "yaw" or args.get(k) is not None
-        ),
-        "unsafe native movement",
-    )
+    require(_movable(scene, args), "unsafe native movement")
     (tool,) = [t for t in tools if t.name == MOVE]
     (selected,) = [
         o for o in parse(record.response)["output"] if o["type"] == "function_call"
