@@ -19,6 +19,7 @@ from typing import Any
 from scenesmith.scene_expert.astra import bank, provider
 from scenesmith.scene_expert.astra.campaign_budget import Campaign
 from scenesmith.scene_expert.astra.dev_memory import (
+    READ_FIRST,
     Card,
     Observation,
     Opportunity,
@@ -187,6 +188,14 @@ async def _process(root: Path, arm: str, pin: str, version: str) -> None:
             lateral_offset=0.2,
             min_gap=0.2,
             max_gap=0.6,
+            options=dict(
+                orders=["read_first", "use_views"],
+                door_observed=True,
+                support_observed=True,
+                neighbor_observed=True,
+                state_already_checked=False,
+                tools=[MOVE, OBSERVE],
+            ),
         )
         point_event = Opportunity(
             index=0,
@@ -293,7 +302,7 @@ async def _process(root: Path, arm: str, pin: str, version: str) -> None:
                 # A typed stimulus to test the transport, not learned evidence.
                 card = Card(
                     kind="net_repair",
-                    instruction=bank.EXTEND,
+                    instruction=READ_FIRST,
                     evidence=digest([before, after, receipt]),
                     control_supported=False,
                 )

@@ -29,12 +29,23 @@ def pictures(history: list) -> list:
     from PIL import Image
 
     images = []
+    paired_tool_output = False
     for message in history:
-        parts = message.get("content")
+        parts = (
+            message.get("output")
+            if message.get("type") == "function_call_output"
+            else message.get("content")
+        )
         if not isinstance(parts, list):
             continue
+        count = sum(
+            isinstance(v, dict) and v.get("type") == "input_image" for v in parts
+        )
+        if message.get("type") == "function_call_output" and count:
+            require(count == 2 and len(images) % 2 == 0, "unpaired observation")
+            paired_tool_output = True
         for part in parts:
-            if part.get("type") != "input_image":
+            if not isinstance(part, dict) or part.get("type") != "input_image":
                 continue
             head, encoded = part["image_url"].split(",", 1)
             require(head == "data:image/png;base64", "nonlocal image")
@@ -50,7 +61,10 @@ def pictures(history: list) -> list:
                         "pixels_sha256": sha(im.tobytes()),
                     }
                 )
-    require(len(images) >= 4 and len(images) % 2 == 0, "missing paired views")
+    require(
+        (len(images) >= 4 or paired_tool_output) and len(images) % 2 == 0,
+        "missing paired views",
+    )
     return images
 
 

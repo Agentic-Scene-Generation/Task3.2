@@ -146,6 +146,20 @@ def registration(raw: bytes, pin: str) -> dict:
     }
 
 
+def prefix_registration(raw: bytes, pin: str) -> dict:
+    """Derive a distinct, observation-only protocol without editing the old A lock."""
+    return {
+        **registration(raw, pin),
+        "protocol_id": "scenersi.b.prefix_pair.v1",
+        "segments": list("XYMP"),
+        "scope": "single_decision_per_arm",
+        "registries": {"designer": 13},
+        "procedure": "access_before_repair",
+        "next_writer": None,
+        "terminal_continuation": False,
+    }
+
+
 class WorldFeature(Frozen):
     """World-frame box of one wall or opening in metres. No asset/object IDs."""
 
@@ -234,6 +248,9 @@ def check_order(
     d = Decision.model_validate_json(raw)
     require(
         d.registration == digest(registration_data)
+        and d.assignment == registration_data["assignment"]
+        and (registration_data.get("protocol_id") == "scenersi.b.prefix_pair.v1")
+        == (plan.mode == "prefix_pair")
         and d.a_lock == registration_data["a_lock_sha256"]
         and d.campaign == digest(plan.model_dump())
         and d.expires >= plan.grant_end > now
@@ -314,10 +331,9 @@ def check_release(
     )
     campaign = Campaign.model_validate(packet["campaign"])
     arm = packet["arm"]
+    single = campaign.mode in ("prefix_pair", "decisions") and arm in ("M", "P")
     require(
-        packet["kind"]
-        == kind
-        == ("b_decisions" if campaign.mode == "decisions" else KINDS[arm])
+        packet["kind"] == kind == ("b_decisions" if single else KINDS[arm])
         and run == campaign.segments[arm].run
         and packet["runtime"] == revision()
         and packet["runtime"]["versions"]["openai-agents"] == "0.6.4"
@@ -327,7 +343,10 @@ def check_release(
     reg = packet["registration"]
     lock = reg["a_lock_sha256"]
     require(
-        registration(read("a_blind_lock.json", lock), lock) == reg,
+        (prefix_registration if campaign.mode == "prefix_pair" else registration)(
+            read("a_blind_lock.json", lock), lock
+        )
+        == reg,
         "registration mismatch",
     )
     auth = Approval.model_validate_json(read("APPROVAL.json", env["PI_APPROVAL_SHA"]))
@@ -338,6 +357,30 @@ def check_release(
     )
     for key, pin in decision.pins.items():
         read("evidence/" + key + ".json", pin)
+    if campaign.mode == "prefix_pair":
+        require(
+            auth.allocation == env.get("PI_ALLOCATION_SHA")
+            and auth.expires <= campaign.grant_end
+            and env.get("PI_ORDER_SHA") == auth.decision,
+            "missing allocation or order pin",
+        )
+        binding = packet["bindings"]
+        required = {"ledger_root"}
+        if single:
+            required.update(
+                (
+                    "packet_sha256",
+                    "point_sha256",
+                    "version",
+                    "input_root",
+                    "review_sha256",
+                )
+            )
+        else:
+            required.update(("parent", "seed", "lineage", "excluded", "render"))
+            if arm == "Y":
+                required.update(("cold_sha256", "review_sha256"))
+        require(set(binding) == required, "unexpected stage binding")
     allocation = parse(read("ALLOCATION.json", auth.allocation))
     require(
         set(allocation)
@@ -368,7 +411,7 @@ def check_release(
         and auth.source == env["PI_SOURCE_SHA"]
         and auth.kind == kind
         and auth.expires > now
-        and auth.role == ("designer" if campaign.mode == "decisions" else "full"),
+        and auth.role == ("designer" if single else "full"),
         "unbound allocation",
     )
     window = Window(
@@ -401,9 +444,11 @@ def prepare_receiver(bindings: dict, root: Path, regime: str) -> tuple:
     from .dev_memory import Opportunity, first_opportunity, read_version
     from .dev_replay import Intervention, encode
 
+    expected = {"packet_sha256", "point_sha256", "version", "input_root", "ledger_root"}
+    if regime == "prefix_pair":
+        expected.add("review_sha256")
     require(
-        set(bindings)
-        == {"packet_sha256", "point_sha256", "version", "input_root", "ledger_root"},
+        set(bindings) == expected,
         "invalid receiver",
     )
     src = Path(bindings["input_root"])
@@ -421,8 +466,18 @@ def prepare_receiver(bindings: dict, root: Path, regime: str) -> tuple:
         and rec["donor_delivered"] is True
         and rec["frozen_before_branch"] is True
         and rec["excluded"]
-        and rec["independent_review"]
-        and rec["worker_replay"] is True,
+        and (
+            (
+                regime == "prefix_pair"
+                and rec["point"] == bindings["point_sha256"]
+                and rec["version"] == bindings["version"]
+            )
+            or (
+                regime == "decisions"
+                and rec["independent_review"]
+                and rec["worker_replay"] is True
+            )
+        ),
         "unreviewed fork",
     )
     independent(
@@ -437,7 +492,9 @@ def prepare_receiver(bindings: dict, root: Path, regime: str) -> tuple:
     stream = [Opportunity.model_validate(x) for x in rec["prefix"]]
     trigger = first_opportunity(card, stream)
     require(trigger and trigger == stream[-1], "no observable opportunity")
-    point = (src / "point.json").read_bytes()
+    point = (
+        (src / "private" if regime == "prefix_pair" else src) / "point.json"
+    ).read_bytes()
     require(sha(point) == trigger.pre == bindings["point_sha256"], "wrong prestate")
     p = parse(point)
     require(
@@ -462,6 +519,11 @@ async def one_decision(
     rt: Any, scene: Any, cfg: Any, p: dict, card: Any, *, mock: Any = None
 ) -> dict:
     """One serial reply and at most one native move/read. No fill-in or follow-up."""
+    if rt.ledger.plan.mode == "prefix_pair":
+        from .prefix_pair import capture
+
+        return await capture(rt, scene, cfg, p, card, mock=mock)
+    require(mock is not None, "retired two-tool rehearsal is offline only")
     import asyncio
 
     from agents import Agent, ModelSettings, RunConfig, Runner
@@ -556,144 +618,88 @@ def _save(path: Path, data: dict | list) -> str:
 
 
 def execute(root: Path, kind: str, run: str) -> None:
-    """Only the explicitly signed short path can reach the decision writer."""
-    import asyncio
+    """Only a newly registered prefix campaign can reach this production dispatch."""
     import signal
-
-    from omegaconf import OmegaConf
-
-    from scenesmith.scene_expert.slow_memory.repair_index import snapshot
-
     from .campaign_budget import CampaignLedger
-    from .dev_replay import attach, restore_point
-    from .provider import Runtime
+    from .prefix_native import generate, released_pair
+    from .prefix_pair import review_pack, store
+    from .dev_replay import encode
 
     plan, window, cfg, b, out = check_release(root, kind, run, os.environ, time.time())
     require(
-        plan.mode == "decisions", "no verified five-stage continuation on this release"
+        plan.mode == "prefix_pair" and os.getenv("SCENERSI_B_ASTRA_KEY"),
+        "unsigned or retired campaign",
     )
-    seg = plan.segments[window.arm]
-    remaining = int(
-        min(window.job_end, window.approval_end, window.started + seg.seconds, plan.end)
-        - time.time()
-        - SAFETY
-        - seg.flush_seconds
-    )
-    require(remaining > seg.request_seconds, "inner wall exhausted")
-
-    def expire(*_: Any) -> None:
-        raise TimeoutError("decision wall")
-
-    signal.signal(signal.SIGALRM, expire)
-    signal.alarm(remaining)
-    raw, card, stream = prepare_receiver(b, root, plan.mode)
     journal = Path(b["ledger_root"])
     require(
         journal.is_absolute()
         and journal.resolve() == journal
+        and journal.is_dir()
         and journal.name == plan.campaign_id
-        and journal.is_dir(),
-        "campaign root",
+        and not journal.is_relative_to(root),
+        "isolated ledger required",
     )
-    ledger = CampaignLedger(journal, plan, window)
-    # Independent approvals may have different run IDs, never different receiver bytes.
-    context = digest([sha(raw), card.model_dump(), [r.model_dump() for r in stream], b])
-    marker = journal / "receiver.sha256"
-    if window.arm == "M":
-        with marker.open("x", encoding="ascii") as f:
-            f.write(context)
-    require(
-        marker.is_file()
-        and not marker.is_symlink()
-        and marker.read_text(encoding="ascii") == context,
-        "changed receiver assignment",
+    seg = plan.segments[window.arm]
+    deadline = min(
+        window.job_end, window.approval_end, window.started + seg.seconds, plan.end
     )
+    remaining = int(deadline - time.time() - SAFETY - seg.flush_seconds)
+    require(remaining > seg.request_seconds, "inner wall exhausted")
+
+    def expire(*_: Any) -> None:
+        raise TimeoutError("campaign wall")
+
     out.mkdir(mode=0o700, parents=True)
     private = out / "private"
-    review = out / "review"
-    for path in (private, review, out / "memory", out / "cache", out / "tmp"):
-        path.mkdir(mode=0o700)
-    os.environ.update(XDG_CACHE_HOME=str(out / "cache"), TMPDIR=str(out / "tmp"))
-    events = []
+    private.mkdir(mode=0o700)
+    ledger = CampaignLedger(journal, plan, window)
+    manifest = journal / "runtime.json"
+    config = deepcopy(cfg)
+    from .run import validate_config
+
+    validate_config(config, journal, registration_source())
+    fingerprint = encode(
+        dict(
+            campaign=ledger.pin,
+            source=os.environ["PI_SOURCE_SHA"],
+            entry=os.environ["PI_ENTRY_SHA"],
+            order=os.environ["PI_ORDER_SHA"],
+            config=digest(config),
+        )
+    )
+    if window.arm == "X":
+        store(manifest, fingerprint)
+    require(
+        not manifest.is_symlink() and manifest.read_bytes() == fingerprint,
+        "campaign source drift",
+    )
     state = "incomplete"
+    events = []
+    pair = None
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(remaining)
     try:
-        p, scene = restore_point(raw, b["point_sha256"], out / "scene")
-        require(
-            p["image_policy"]
-            == {
-                "engine": "EEVEE",
-                "resolution": 1536,
-                "samples": 4,
-                "views": ["top", "side"],
-            }
-            and all(min(im["size"]) >= 1536 for im in p["images"]),
-            "unverified native views",
-        )
-        rt = Runtime(ledger, run, window.arm)
-        attach(rt, p, card, stream, b["point_sha256"])
-        config = OmegaConf.create(cfg)
-        require(
-            digest(OmegaConf.to_container(config, resolve=True)) == digest(cfg),
-            "unresolved configuration",
-        )
-        rt.decision_grant = (ledger.pin, window.allocation, window.arm, run)
-        result = asyncio.run(one_decision(rt, scene, config.furniture_agent, p, card))
-        after = snapshot(scene, Path(p["room"]))
-        proof = _save(
-            private / "action.json",
-            {"point": sha(raw), "result": result, "after": after},
-        )
-        state = result["status"]
-        events.append(
-            {
-                "event_id": run + "-1",
-                "run_id": run,
-                "arm": window.arm,
-                "step": 1,
-                "purpose": "isolated_fast_only",
-                "provenance_chain": ["Astra", "development"],
-                "pre_sha256": digest(p["before"]["state"]),
-                "post_sha256": digest(after["state"]),
-                "tool": result.get("tool"),
-                "arguments_sha256": digest(result.get("arguments")),
-                "result_sha256": digest(result.get("receipt")),
-                "evidence_sha256": proof,
-                "baseline_sha256": rt.intervention.original,
-                "wire_sha256": rt.intervention.wire,
-                "slot_bytes": len(rt.intervention.slot.encode()),
-                "immediate": None,
-                "delivery": None,
-            }
-        )
-        ledger.close_segment(proof)
+        if window.arm in SEEDS:
+            state = generate(ledger, cfg, b)
+        else:
+            row, pair = released_pair(ledger, cfg, b, private)
+            state = row["missing_reason"]
+            events = [row] if pair is None else list(pair["arms"].values())
     finally:
         signal.alarm(0)
-        ep = _save(review / "events.json", events)
-        ac = _save(
-            review / "accounting.json",
-            {
-                "run_id": run,
-                "status": state,
-                "report": ledger.report(),
-                "balance": ledger.balance(),
-                "decision_only": True,
-            },
-        )
-        _save(
-            review / "evidence_index.json",
-            {
-                "schema_version": "scenersi.b.development.v1",
-                "run_id": run,
-                "training": False,
-                "development_only": True,
-                "official_test": False,
-                "purpose": "isolated_fast_only",
-                "events_sha256": ep,
-                "accounting_sha256": ac,
-                "omitted": {
-                    "private": "restricted action, state, session, assets and model inputs"
-                },
-            },
+        review_pack(
+            out / "review",
+            ledger,
+            status=state,
+            synthetic=False,
+            events=events,
+            pair=pair,
+            trace=[
+                dict(
+                    arm=window.arm, report=ledger.report(), allocation=window.allocation
+                )
+            ],
+            run_id=run,
         )
 
 
@@ -710,12 +716,14 @@ def main() -> None:
     gate.add_argument("run")
     args = ap.parse_args()
     if args.command == "plan":
-        reg = registration(args.seal.read_bytes(), args.pin)
+        reg = prefix_registration(args.seal.read_bytes(), args.pin)
         _save(
             args.out,
             {
                 "registration": reg,
                 "approved": False,
+                "mode": "prefix_pair",
+                "proposed_order": "A_blind_lock_then_B",
                 "active_order": "A_then_B",
                 "runtime": revision(),
                 "campaign": None,
@@ -728,8 +736,9 @@ def main() -> None:
                 "segments": {
                     k: {
                         "order": i,
-                        "seconds": 14400,
-                        "roles": None,
+                        "kind": KINDS[k] if k in SEEDS else "b_decisions",
+                        "seconds": 14400 if k in SEEDS else 900,
+                        "roles": None if k in SEEDS else {"designer": 1},
                         "per_input": None,
                         "per_output": None,
                         "request_seconds": None,

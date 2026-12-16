@@ -112,13 +112,13 @@ class Campaign(Frozen):
     quota_end: PositiveInt
     grant_end: PositiveInt
     segments: dict[Arm, Segment]
-    mode: Literal["full", "decisions"]
+    mode: Literal["full", "decisions", "prefix_pair"]
     handoff_seconds: NonNegativeInt
     queue_seconds: NonNegativeInt
 
     @property
     def order(self) -> tuple[str, ...]:
-        return ("X", "Y", "M", "P") if self.mode == "full" else ("M", "P")
+        return ("X", "Y", "M", "P") if self.mode != "decisions" else ("M", "P")
 
     @property
     def end(self) -> int:
@@ -140,9 +140,22 @@ class Campaign(Frozen):
             m.model_dump(exclude={"run"}) == p.model_dump(exclude={"run"}),
             "unequal arms",
         )
-        if self.mode == "decisions":
+        if self.mode in ("decisions", "prefix_pair"):
             require(m.roles == {"designer": 1} and 2 * m.seconds <= 1800, "short mode")
-        else:
+        if self.mode == "prefix_pair":
+            for a in ("X", "Y"):
+                roles = self.segments[a].roles
+                require(
+                    {"designer", "planner", "critic", "task_compiler", "global_planner"}
+                    <= roles.keys(),
+                    "missing cold role",
+                )
+            require(
+                self.segments["X"].model_dump(exclude={"run"})
+                == self.segments["Y"].model_dump(exclude={"run"}),
+                "unequal cold limits",
+            )
+        if self.mode != "decisions":
             require(self.handoff_seconds >= 8 * 3600, "missing handoff window")
         for s in self.segments.values():
             require(
@@ -278,6 +291,19 @@ class CampaignLedger(Ledger):
                     "unclosed previous arm",
                 )
                 now = self.now(rows)
+                if plan.mode == "prefix_pair":
+                    remaining_wall = {"X": 30600, "Y": 16200, "M": 1800, "P": 900}[
+                        window.arm
+                    ]
+                    require(
+                        now
+                        + remaining_wall
+                        + plan.queue_seconds
+                        + SAFETY
+                        + (plan.handoff_seconds if window.arm == "X" else 0)
+                        < min(plan.end, TARGET_CLOSE),
+                        "late prefix start",
+                    )
                 if plan.mode == "full" and window.arm == "X":
                     require(
                         now
@@ -303,7 +329,11 @@ class CampaignLedger(Ledger):
                     + s.seconds
                     + remaining
                     + plan.queue_seconds
-                    + plan.handoff_seconds
+                    + (
+                        plan.handoff_seconds
+                        if plan.mode != "prefix_pair" or window.arm == "X"
+                        else 0
+                    )
                     + SAFETY
                     < plan.end
                     and window.started + s.seconds <= window.approval_end,
@@ -528,6 +558,107 @@ class CampaignLedger(Ledger):
             )
         super().settle(seq, reply, usage, server_id, calls)
 
+    def selection_only(self, calls: list[str], reason: str, raw_pin: str) -> None:
+        """Account for a complete, acknowledged choice with no execution at all."""
+        with self.transaction() as db:
+            log = self.audit(db)
+            rows = self.records(db)
+            done = [r for r in rows if r["kind"] == "settled"]
+            require(
+                self.plan.mode == "prefix_pair"
+                and self.window.arm in ("M", "P")
+                and not _held(log)
+                and len(done) == 1
+                and done[0]["calls"] == calls
+                and len(calls) == len(set(calls))
+                and done[0]["response_sha"] == raw_pin
+                and [r["response"] for r in rows if r["kind"] == "sdk"]
+                == [done[0]["response"]]
+                and not any(
+                    r["kind"] in ("stop", "executing", "executed", "selected")
+                    for r in rows
+                )
+                and reason
+                in (
+                    "no_call",
+                    "unverified_tool",
+                    "indivisible_group",
+                    "unsafe_arguments",
+                )
+                and (not calls) == (reason == "no_call")
+                and (len(calls) > 1) == (reason == "indivisible_group")
+                and not any(
+                    r["kind"] in ("stop", "closed") and r["arm"] == self.window.arm
+                    for r in log
+                ),
+                "unreconciled selection",
+            )
+            self.log(
+                db,
+                "selected",
+                seq=done[0]["seq"],
+                calls=calls,
+                reason=reason,
+                response_sha=raw_pin,
+            )
+
+    def close_prefix(self, proof: str, point: str) -> None:
+        """Close an acknowledged Y prefix without fabricating its parent tool return."""
+        with self.transaction() as db:
+            rows = self.audit(db)
+            local = self.records(db)
+            done = [r for r in local if r["kind"] == "settled"]
+            cut = [r for r in local if r["kind"] == "cut"]
+            executed = [r["call_id"] for r in local if r["kind"] == "executed"]
+            require(
+                len(proof) == len(point) == 64
+                and self.window.arm == "Y"
+                and self.plan.mode == "prefix_pair"
+                and done
+                and not _held(rows)
+                and not any(r["kind"] == "stop" for r in rows)
+                and not any(r["kind"] == "closed" and r["arm"] == "Y" for r in rows)
+                and not any(r.get("slot_sha") or r.get("delivery_sha") for r in local)
+                and [r["response"] for r in done]
+                == [r["response"] for r in local if r["kind"] == "sdk"]
+                and len(cut) <= 1
+                and all(
+                    r["point"] == point
+                    and r["tool"] in ("request_initial_design", "request_design_change")
+                    and any(
+                        t["kind"] == "executing"
+                        and t["call_id"] == r["call_id"]
+                        and t["seq"] == r["seq"]
+                        and t["name"] == r["tool"]
+                        for t in local
+                    )
+                    and any(
+                        t["kind"] == "sent"
+                        and t["seq"] == r["seq"]
+                        and t["stage"] == "furniture"
+                        and t["role"] == "planner"
+                        for t in local
+                    )
+                    for r in cut
+                )
+                and sorted(c for r in done for c in r["calls"])
+                == sorted(executed + [r["call_id"] for r in cut])
+                and [r["point"] for r in local if r["kind"] == "prefix_captured"]
+                == [point],
+                "unsound Y boundary",
+            )
+            now = self.now(rows)
+            require(now + SAFETY < self.end, "expired prefix")
+            _append(
+                db,
+                kind="closed",
+                arm="Y",
+                proof=proof,
+                at=now,
+                cut=len(cut),
+                point=point,
+            )
+
     def _clean(self, db: sqlite3.Connection) -> bool:
         rows = self.records(db)
         replies = [r for r in rows if r["kind"] == "settled"]
@@ -536,7 +667,10 @@ class CampaignLedger(Ledger):
             and sorted(r["response"] for r in replies)
             == sorted(r["response"] for r in rows if r["kind"] == "sdk")
             and sorted(c for r in replies for c in r["calls"])
-            == sorted(r["call_id"] for r in rows if r["kind"] == "executed")
+            == sorted(
+                [r["call_id"] for r in rows if r["kind"] == "executed"]
+                + [c for r in rows if r["kind"] == "selected" for c in r["calls"]]
+            )
         )
 
     def close_segment(self, proof: str) -> None:
@@ -554,9 +688,24 @@ class CampaignLedger(Ledger):
                 "cannot close",
             )
             require(self._clean(db), "unreconciled wire log")
+            if self.plan.mode == "prefix_pair" and self.window.arm in ("M", "P"):
+                stream = self.records(db)
+                require(
+                    sum(r["kind"] in ("selected", "executed") for r in stream) == 1,
+                    "missing decision terminal",
+                )
             now = self.now(rows)
             require(now + SAFETY < self.end, "expired job")
             _append(db, kind="closed", arm=self.window.arm, proof=proof, at=now)
+
+    def proof(self, arm: Arm) -> str:
+        """A successor has to consume the exact sealed predecessor artifact."""
+        with self.transaction() as db:
+            rows = self.audit(db)
+            (pin,) = (
+                r["proof"] for r in rows if r["kind"] == "closed" and r["arm"] == arm
+            )
+        return pin
 
     def balance(self) -> dict:
         """Redacted weekly totals and unused reservations. No second debit on settle."""

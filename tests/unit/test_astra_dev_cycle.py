@@ -206,17 +206,22 @@ def _obs(**kw: object) -> dm.Observation:
         "lateral_offset": 0.2,
         "min_gap": 0.2,
         "max_gap": 0.6,
+        "options": dict(
+            orders=["read_first", "use_views"],
+            door_observed=True,
+            support_observed=True,
+            neighbor_observed=True,
+            state_already_checked=False,
+            tools=[dm.READ, dm.ADD, dm.MOVE],
+        ),
     }
     return dm.Observation.model_validate({**raw, **kw})
 
 
 def _card(initial: bool = False) -> dm.Card:
-    text = bank.procedure(
-        {"observed_order": ["anchor", "peer", "subject"]}, {"credit": "first_placement"}
-    )
     return dm.Card(
         kind="first_placement" if initial else "net_repair",
-        instruction=text if initial else bank.EXTEND,
+        instruction=dm.PLACE_FIRST if initial else dm.READ_FIRST,
         evidence=digest("e"),
         control_supported=False,
     )
@@ -280,7 +285,7 @@ def test_actual_wire_slot(initial: bool) -> None:
         for obs in (
             _obs(visible_front=None),
             _obs(safe=False),
-            _obs(front_gap=0.1),
+            _obs(options=None),
             _obs(anchor_unique=False),
             _obs(max_gap=None),
         ):
@@ -367,8 +372,13 @@ def test_evidence_priority_and_immutable_versions(
         }
 
     monkeypatch.setattr(dm, "assess", fake)
+    monkeypatch.setattr(
+        dm,
+        "_source_order",
+        lambda e, k, o: dm.READ_FIRST if k == "net_repair" else dm.PLACE_FIRST,
+    )
     v = decide()
-    assert v.card.instruction == bank.EXTEND and not v.card.control_supported
+    assert v.card.instruction == dm.READ_FIRST and not v.card.control_supported
     root = tmp_path / dc.ASSIGNMENT
     approve = digest([v.model_dump(), {}])
     pin = dm.publish(root, v, approved=approve)
@@ -496,8 +506,9 @@ def test_compatible_audit_only(tmp_path: Path) -> None:
     assert [r["route"] for r in ack["rows"]] == ["audit_only", "audit_only"]
 
 
+@pytest.mark.parametrize("arm", ["legacy", "X", "Y", "M", "P"])
 def test_release_derives_scope_from_independent_pins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str
 ) -> None:
     import csv
 
@@ -517,7 +528,47 @@ def test_release_derives_scope_from_independent_pins(
 
     lock = _lock()
     reg = dc.registration(encode(lock), save("a_blind_lock.json", lock))
-    plan = terms()
+    from tests.unit.test_astra_prefix_pair import _plan
+    from scenesmith.scene_expert.astra import bank
+
+    a = "X" if arm == "legacy" else arm
+    short = a in ("M", "P")
+    run_name = "dry_" + a
+    kind = "b_decisions" if short else dc.KINDS[a]
+    plan = terms() if arm == "legacy" else _plan()
+    if arm != "legacy":
+        legacy = encode(_order(reg, plan))
+        with pytest.raises(ValueError):
+            dc.check_order(legacy, sha(legacy), reg, plan, NOW)
+        reg = dc.prefix_registration(encode(lock), sha(encode(lock)))
+        assert reg["next_writer"] is None and reg["terminal_continuation"] is False
+    bindings = {}
+    if arm != "legacy":
+        bindings = {"ledger_root": "mock"}
+        if short:
+            bindings.update(
+                dict(
+                    input_root="mock",
+                    packet_sha256=digest("mock"),
+                    point_sha256=digest("mock"),
+                    version=digest("mock"),
+                    review_sha256=digest("mock"),
+                )
+            )
+        else:
+            bindings.update(
+                dict(
+                    parent=bank.EMPTY,
+                    seed=dc.SEEDS[a],
+                    lineage={},
+                    excluded=["mock"],
+                    render={},
+                )
+            )
+            if arm == "Y":
+                bindings.update(
+                    dict(cold_sha256=digest("mock"), review_sha256=digest("mock"))
+                )
     approval = _order(reg, plan)
     for k in dc.EVIDENCE:
         save("evidence/" + k + ".json", {"mock": k})
@@ -529,19 +580,19 @@ def test_release_derives_scope_from_independent_pins(
     packet = {
         "registration": reg,
         "campaign": plan.model_dump(),
-        "kind": "b_x",
-        "arm": "X",
+        "kind": kind,
+        "arm": a,
         "runtime": rev,
         "resolved_config": cfg,
-        "bindings": {},
+        "bindings": bindings,
     }
     grant = save("ORDER.json", approval)
     uid = save(
         "ALLOCATION.json",
         {
-            "run": "dry_X",
+            "run": run_name,
             "project": "dry",
-            "arm": "X",
+            "arm": a,
             "owner": "B",
             "job": "j",
             "worker": "w",
@@ -553,13 +604,13 @@ def test_release_derives_scope_from_independent_pins(
         },
     )
     env = {
-        "RUN_ID": "dry_X",
+        "RUN_ID": run_name,
         "RELEASE_TREE": str(tmp_path),
         "B_PROJECT": "dry",
         "B_APPLICANT": "B",
         "B_JOB_UID": "j",
         "B_WORKER_UID": "w",
-        "KIND": "b_x",
+        "KIND": kind,
         "PI_PLAN_SHA": save("PLAN.json", packet),
         "PI_ENTRY_SHA": save("entry.sh", {}),
         "PI_SOURCE_SHA": save("source.sha256", {"test": True}),
@@ -577,19 +628,28 @@ def test_release_derives_scope_from_independent_pins(
             "plan": env["PI_PLAN_SHA"],
             "source": env["PI_SOURCE_SHA"],
             "entry": env["PI_ENTRY_SHA"],
-            "kind": "b_x",
-            "run": "dry_X",
-            "arm": "X",
+            "kind": kind,
+            "run": run_name,
+            "arm": a,
             "expires": STOP,
             "approved": True,
-            "role": "full",
+            "role": "designer" if short else "full",
             "usage": "development_only",
             "training": False,
             "retain": "private_audit",
             "live": True,
         },
     )
-    _, w, config, _, out = dc.check_release(tmp_path, "b_x", "dry_X", env, NOW)
+    if arm != "legacy":
+        with pytest.raises(ValueError):
+            dc.check_release(tmp_path, kind, run_name, env, NOW)
+        env.update(PI_ORDER_SHA=grant, PI_ALLOCATION_SHA=uid)
+        for field in ("PI_ORDER_SHA", "PI_ALLOCATION_SHA"):
+            with pytest.raises(ValueError):
+                dc.check_release(
+                    tmp_path, kind, run_name, dict(env, **{field: digest("stale")}), NOW
+                )
+    _, w, config, _, out = dc.check_release(tmp_path, kind, run_name, env, NOW)
     assert (
         w.job == "j"
         and not out.exists()
@@ -604,9 +664,9 @@ def test_release_derives_scope_from_independent_pins(
         ("B_APPLICANT", "A"),
     ):
         with pytest.raises(ValueError):
-            dc.check_release(tmp_path, "b_x", "dry_X", dict(env, **{key: val}), NOW)
+            dc.check_release(tmp_path, kind, run_name, dict(env, **{key: val}), NOW)
     with pytest.raises(ValueError):
-        dc.check_release(tmp_path, "b_x", "dry_X", env, NOW + 1000)
+        dc.check_release(tmp_path, kind, run_name, env, NOW + 1000)
     for override in ({"prompts": [prompt[:-1]]}, {"scene_retry_attempts": 1}):
         with pytest.raises(ValueError):
             run.validate_config(
@@ -616,4 +676,4 @@ def test_release_derives_scope_from_independent_pins(
             )
     save("ORDER.json", dict(approval, resumed=False))
     with pytest.raises(ValueError):
-        dc.check_release(tmp_path, "b_x", "dry_X", env, NOW)
+        dc.check_release(tmp_path, kind, run_name, env, NOW)

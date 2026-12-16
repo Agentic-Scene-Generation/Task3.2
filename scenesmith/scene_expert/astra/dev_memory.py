@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Literal
 
 from pydantic import model_validator
 
-from .bank import EMPTY, EXTEND, GUIDE, REDUCE, geometry_program, procedure
+from .bank import EMPTY, EXTEND, GUIDE, REDUCE, geometry_program
 from .campaign_budget import Frozen, Pin
 from .oriented import assess
 from .responses_wire import digest, require, sha
@@ -27,6 +28,61 @@ Kind = Literal["first_placement", "net_repair"]
 Event = Literal["request_initial_design", "request_design_change"]
 
 
+# An order is an information-gathering choice, never a signed displacement.
+READ_FIRST = (
+    "Before deciding whether to move or keep the subject, request the current "
+    "scene state and compare neighboring footprints with the door approach."
+)
+PLACE_FIRST = (
+    "Before deciding whether to place the subject, request the current scene "
+    "state and compare neighboring footprints with the door approach."
+)
+ACCESS = "check_reachability"
+ACCESS_FIRST = (
+    "Before deciding whether to keep or move the subject, check reachability "
+    "and review the door approach alongside neighboring footprints."
+)
+READ = "get_current_scene_state"
+MOVE = "move_furniture_tool"
+ADD = "add_furniture_to_scene_tool"
+
+
+class PublicOptions(Frozen):
+    """Available inspection orders, constrained before seeing either reply."""
+
+    orders: list[Literal["read_first", "access_first", "use_views"]]
+    door_observed: bool
+    support_observed: bool
+    neighbor_observed: bool
+    state_already_checked: bool
+    tools: list[str]
+    access_already_checked: bool = False
+
+
+def offsets(anchor: list, subject: list, front: list) -> tuple[float, float]:
+    """Boundary separation and signed transverse centre offset of visible footprints."""
+    require(len(front) == 2 and all(math.isfinite(x) for x in front), "front")
+    length = math.hypot(*front)
+    require(0 < length < math.inf, "degenerate front")
+    x, y = (a / length for a in front)
+
+    def span(poly: list, u: float, v: float) -> tuple[float, float]:
+        require(len(poly) >= 3, "missing footprint")
+        projected = [a * u + b * v for a, b in poly]
+        require(
+            all(map(math.isfinite, projected)) and min(projected) < max(projected),
+            "unknown projection",
+        )
+        return min(projected), max(projected)
+
+    left = span(anchor, -y, x)
+    right = span(subject, -y, x)
+    return (
+        span(subject, x, y)[0] - span(anchor, x, y)[1],
+        (sum(right) - sum(left)) / 2,
+    )
+
+
 class Observation(Frozen):
     """Only information available before the first irreversible tool call."""
 
@@ -39,6 +95,7 @@ class Observation(Frozen):
     lateral_offset: float | None
     min_gap: float | None
     max_gap: float | None
+    options: PublicOptions | None = None
 
     def permits(self, kind: str) -> bool:
         """Ordering needs observed bindings. Directional moves also need a visible front."""
@@ -50,7 +107,7 @@ class Observation(Frozen):
         ):
             return False
         if kind == "first_placement":
-            return True
+            return self.visible_front is True
         return (
             self.visible_front is True
             and self.front_gap is not None
@@ -105,16 +162,11 @@ class Card(Frozen):
     @model_validator(mode="after")
     def reviewed_vocabulary(self) -> Card:
         """Reject answer leakage and mismatched procedural labels."""
+        # Load archived directional stimuli for diagnosis, never project them.
         options = (
-            {EXTEND, REDUCE}
+            {READ_FIRST, ACCESS_FIRST, EXTEND, REDUCE}
             if self.kind == "net_repair"
-            else {
-                procedure({"observed_order": order}, {"credit": "first_placement"})
-                for order in (
-                    ["anchor", "subject", "dependent"],
-                    ["anchor", "peer", "subject"],
-                )
-            }
+            else {PLACE_FIRST}
         )
         require(
             self.instruction in options
@@ -130,6 +182,101 @@ class Card(Frozen):
             if self.kind == "net_repair"
             else "request_initial_design"
         )
+
+
+def project(
+    card: Card, observation: Observation, public_options: PublicOptions | None
+) -> Literal["unknown", "conflict", "redundant", "eligible"]:
+    """Apply the same strict subset test at selection, reception and emission."""
+    o, p = observation, public_options
+    if (
+        not o.permits(card.kind)
+        or not p
+        or not (p.door_observed and p.support_observed and p.neighbor_observed)
+    ):
+        return "unknown"
+    action = MOVE if card.kind == "net_repair" else ADD
+    if action not in p.tools or not p.orders:
+        return "unknown"
+    if card.instruction in (EXTEND, REDUCE):
+        if (o.front_gap < o.min_gap and card.instruction == REDUCE) or (
+            o.front_gap > o.max_gap and card.instruction == EXTEND
+        ):
+            return "conflict"
+        return "redundant"
+    feasible = set(p.orders)
+    if READ not in p.tools:
+        feasible.discard("read_first")
+    if ACCESS not in p.tools:
+        feasible.discard("access_first")
+    if not feasible:
+        return "unknown"
+    access = card.instruction == ACCESS_FIRST
+    if p.access_already_checked if access else p.state_already_checked:
+        return "redundant"
+    preferred = feasible & ({"access_first"} if access else {"read_first"})
+    if not preferred:
+        return "conflict"
+    return "eligible" if preferred < feasible else "redundant"
+
+
+def witnessed_order(
+    rows: list[dict], seq: int, run: str, arm: str, kind: str, *, tool: str = READ
+) -> bool:
+    """A successful read must immediately precede the credited, same-state write."""
+    from .audit import _reply
+
+    if seq < 2:
+        return False
+    try:
+        seen, ((start, pre, post, end),) = _reply(rows, seq - 1, run, arm)
+        used, ((action, before, _, _),) = _reply(rows, seq, run, arm)
+    except (ValueError, KeyError, IndexError):
+        return False
+    return bool(
+        seen["decision"] == used["decision"]
+        and tool in (READ, ACCESS)
+        and start["name"] == tool
+        and end.get("read_success") is True
+        and pre["state"] == post["state"] == before["state"]
+        and [start["call_id"], end["result"]] in used["feedback"]
+        and action["name"] == (MOVE if kind == "net_repair" else ADD)
+        and used["event"]
+        == (
+            "request_design_change"
+            if kind == "net_repair"
+            else "request_initial_design"
+        )
+    )
+
+
+def _source_order(event: dict, kind: str, obs: Observation) -> str:
+    import sqlite3
+    from contextlib import closing
+    from .responses_wire import Ledger
+
+    path = Path(event["archive"]) / "wire.db"
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = Ledger.records(db)
+    require(digest(rows) == event["ledger"], "changed trajectory")
+    if (path.parent.parent / "campaign.db").exists():
+        # Project the choice *before* the read, not after discovering the write.
+        candidate = [
+            r
+            for r in rows
+            if r["kind"] == "sent" and r["seq"] == event["group"]["seq"] - 1
+        ]
+        if not candidate or candidate[0].get("public_sha") != digest(obs.model_dump()):
+            return ""
+    if kind == "net_repair" and witnessed_order(
+        rows, event["group"]["seq"], event["run"], event["arm"], kind, tool=ACCESS
+    ):
+        return ACCESS_FIRST
+    if not witnessed_order(
+        rows, event["group"]["seq"], event["run"], event["arm"], kind
+    ):
+        return ""
+    return READ_FIRST if kind == "net_repair" else PLACE_FIRST
 
 
 def select_card(
@@ -175,8 +322,8 @@ def select_card(
             continue
         if not set(PROTECTIONS) <= set(event["guards"]):
             continue
-        step = procedure(event, reading)
-        if not step or step in obs.program() or not obs.permits(reading["credit"]):
+        step = _source_order(event, reading["credit"], obs)
+        if not step:
             continue
         # The control must match the pre-state, policy, seed, budget and blind delivery.
         keep = row.get("keep")
@@ -201,6 +348,8 @@ def select_card(
             evidence=digest([row, review.model_dump()]),
             control_supported=causal,
         )
+        if project(card, obs, obs.options) != "eligible":
+            continue
         if card.kind == "net_repair":
             return card
         if first is None:
@@ -228,11 +377,11 @@ def first_opportunity(card: Card, stream: list[Opportunity]) -> Opportunity | No
             item.already_placed or item.indivisible_batch
         ):
             return None
-        if item.event != card.event:
+        if item.event != card.event or item.indivisible_batch:
             continue
         if card.kind == "net_repair" and not item.already_placed:
             continue
-        if not o.permits(card.kind) or card.instruction in o.program():
+        if project(card, o, o.options) != "eligible":
             continue
         return item
     return None
@@ -242,18 +391,21 @@ def slots(card: Card, point: Opportunity) -> dict[str, str]:
     """Geometry is shared. No identifiers, private metadata, coordinates or answers."""
     require(
         point.event == card.event
-        and point.observation.permits(card.kind)
-        and card.instruction not in point.observation.program(),
+        and point.already_placed == (card.kind == "net_repair")
+        and not point.indivisible_batch
+        and project(card, point.observation, point.observation.options) == "eligible",
         "redundant card",
     )
-    base = point.observation.program() + " " + GUIDE + "\n"
-    candidates = (
-        "Consider the current observation and the stated requirements before proceeding.",
-        "Read the current observation carefully and consider all stated requirements before proceeding.",
-        "Consider the current observation and all the stated requirements carefully before deciding how to proceed.",
-    )
-    neutral = min(
-        candidates, key=lambda s: abs(len(s.split()) - len(card.instruction.split()))
+    program = point.observation.program()
+    base = program + ("" if GUIDE in program else " " + GUIDE) + "\n"
+    neutral = {
+        READ_FIRST: "Consider the current observations carefully and review all the stated requirements before deciding exactly how to proceed in the present scene.",
+        PLACE_FIRST: "Consider the current observations carefully and review all the stated requirements before deciding how to proceed in this present scene.",
+        ACCESS_FIRST: "Consider the current observation carefully and review all the stated requirements before deciding how to proceed in the present scene.",
+    }[card.instruction]
+    # UTF-8 equality is verifiable locally. Token matching needs actual usage.
+    require(
+        len(neutral.encode()) == len(card.instruction.encode()), "unmatched control"
     )
     return {"P": base + neutral, "M": base + card.instruction}
 

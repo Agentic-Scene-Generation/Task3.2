@@ -163,7 +163,9 @@ def validate_body(body: dict, cap: int) -> None:
         require(fmt.get("type", "text") in ("text", "json_object"), "text.format")
 
 
-def decode(body: dict, reply: dict) -> tuple[str, list, tuple[int, int, int]]:
+def decode(
+    body: dict, reply: dict, *, capture_group: bool = False
+) -> tuple[str, list, tuple[int, int, int]]:
     """Validate every output item before the SDK can dispatch a tool."""
     from jsonschema import Draft202012Validator
 
@@ -207,7 +209,11 @@ def decode(body: dict, reply: dict) -> tuple[str, list, tuple[int, int, int]]:
             calls.append(item)
         else:
             raise ValueError("unsupported output item")
-    require(len(calls) <= 1, "parallel or duplicate calls")
+    require(
+        (capture_group and len({c["call_id"] for c in calls}) == len(calls))
+        or len(calls) <= 1,
+        "parallel or duplicate calls",
+    )
     text = "".join(parts)
     require(calls or text.strip(), "empty response")
     fmt = (body.get("text") or {}).get("format", {})
@@ -387,6 +393,14 @@ class Ledger:
         called = [t for r in done for t in r["calls"]]
         sdk = [r["response"] for r in rows if r["kind"] == "sdk"]
         ok = [r["call_id"] for r in rows if r["kind"] == "executed"]
+        captured = (
+            [c for r in rows if r["kind"] == "selected" for c in r["calls"]]
+            if (
+                getattr(getattr(self, "plan", None), "mode", None) == "prefix_pair"
+                and self.window.arm in ("M", "P")
+            )
+            else []
+        )
         return dict(
             sent=len(sent),
             settled=len(done),
@@ -402,7 +416,7 @@ class Ledger:
             unvisited=sorted(set(self.limits["roles"]) - {r["role"] for r in sent}),
             clean=bool(sent)
             and len(sent) == len(done)
-            and sorted(called) == sorted(ok)
+            and sorted(called) == sorted(ok + captured)
             and sorted(sdk) == sorted(r["response"] for r in done)
             and not any(r["kind"] == "stop" for r in rows),
             **{

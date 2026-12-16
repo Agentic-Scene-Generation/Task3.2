@@ -103,6 +103,10 @@ def _history(items: list, groups: dict, results: dict, stage_role: tuple) -> Non
             cursor += 1
 
 
+class PrefixCaptured(BaseException):
+    """Stop the native Y stack before HTTPX writes or reserves the fork request."""
+
+
 class Runtime:
     """Bound to one process and arm. Opaque reasoning only survives in this process."""
 
@@ -208,10 +212,22 @@ class Runtime:
                 and os.getenv("SCENERSI_B_WORKER") == self.run
             )
             or (
+                hasattr(self, "cold_grant")
+                and self.arm in ("X", "Y")
+                and self.ledger.plan.mode == "prefix_pair"
+                and not self.slot
+                and self.cold_grant
+                == (self.ledger.pin, self.ledger.window.allocation, self.arm, self.run)
+                and self.ledger.window.arm == self.arm
+                and self.ledger.window.run == self.run
+                and os.getenv("SCENERSI_B_WORKER") == self.run
+                and not hasattr(self, "intervention")
+            )
+            or (
                 hasattr(self, "decision_grant")
                 and self.arm in ("M", "P")
                 and hasattr(self, "intervention")
-                and self.ledger.plan.mode == "decisions"
+                and self.ledger.plan.mode == "prefix_pair"
                 and self.decision_grant
                 == (self.ledger.pin, self.ledger.window.allocation, self.arm, self.run)
                 and self.ledger.window.run == self.run
@@ -231,8 +247,15 @@ class Runtime:
                 self.ledger.sending(req.extensions["astra_seq"], req.content)
 
         def before_sync(req: Any) -> None:
-            require(not hasattr(self.ledger, "sending"), "serial async writer only")
+            serial = hasattr(self.ledger, "sending")
+            if serial:
+                require(
+                    self.arm in ("X", "Y") and self.ledger.plan.mode == "prefix_pair",
+                    "serial async writer only",
+                )
             self.before(req)
+            if serial:
+                self.ledger.sending(req.extensions["astra_seq"], req.content)
 
         async def after(resp: Any) -> None:
             await resp.aread()
@@ -291,6 +314,8 @@ class Runtime:
         token = _decision.set(identity)
         try:
             yield
+        except PrefixCaptured:
+            raise
         except BaseException as e:
             with self.ledger.transaction() as db:
                 self.ledger.log(db, "stop", **identity, reason=type(e).__name__)
@@ -369,10 +394,23 @@ class Runtime:
                     or not hasattr(self, "scope"),
                     "premature exposure",
                 )
+        extra = {}
+        if (
+            not check_only
+            and hasattr(self, "donor_observation")
+            and (ident["stage"], ident["role"]) == ("furniture", "designer")
+        ):
+            extra["public_sha"] = self.donor_observation(body, sha(req.content))
+        if not check_only and hasattr(self, "receiver_boundary"):
+            self.receiver_boundary(self, ident, req.content)
+        if not check_only and hasattr(self, "capture_dir"):
+            with (self.capture_dir / "request.json").open("xb") as f:
+                f.write(req.content)
         seq = self.ledger.reserve(
             body,
             dict(
                 **ident,
+                **extra,
                 wire_sha=sha(req.content),
                 feedback=[
                     [r["call_id"], digest(r["output"])]
@@ -390,11 +428,24 @@ class Runtime:
         resp.read()
         seq = resp.request.extensions["astra_seq"]
         require(resp.status_code == 200, "http " + str(resp.status_code))
+        if hasattr(self, "capture_dir"):
+            with (self.capture_dir / "reply.json").open("xb") as f:
+                f.write(resp.content)
+                f.flush()
+                os.fsync(f.fileno())
         body = parse(resp.request.content)
         reply = parse(resp.content)
         if hasattr(self, "turns") and self.mock:
             self.turns.append((resp.request.content.decode(), reply))
-        _, calls, usage = decode(body, reply)
+        _, calls, usage = decode(
+            body,
+            reply,
+            capture_group=(
+                hasattr(self, "capture_dir")
+                and self.arm in ("M", "P")
+                and self.ledger.plan.mode == "prefix_pair"
+            ),
+        )
         self.ledger.settle(seq, reply, usage, resp.headers.get("x-request-id"), calls)
         ident = _decision.get()
         if self.ledger.limits.get("returned_model"):
@@ -465,7 +516,8 @@ class Runtime:
                     rows = self.ledger.records(db)
                     require(
                         not any(
-                            r.get("call_id") == cid or r["kind"] == "stop" for r in rows
+                            r.get("call_id") == cid or r["kind"] in ("stop", "selected")
+                            for r in rows
                         ),
                         "tool replay",
                     )
@@ -494,7 +546,27 @@ class Runtime:
                         proposal=parse(arguments),
                         name=tool.name,
                     )
-                output = await tool.on_invoke_tool(ctx, arguments)
+                try:
+                    output = await tool.on_invoke_tool(ctx, arguments)
+                except PrefixCaptured:
+                    # The enclosing planner has no return; never invent an execution.
+                    require(
+                        self.arm == "Y"
+                        and self.receiver_boundary.pin
+                        and tool.name
+                        in ("request_initial_design", "request_design_change"),
+                        "unexpected prefix interruption",
+                    )
+                    with self.ledger.transaction() as db:
+                        self.ledger.log(
+                            db,
+                            "cut",
+                            seq=seq,
+                            call_id=cid,
+                            point=self.receiver_boundary.pin,
+                            tool=tool.name,
+                        )
+                    raise
                 post = state()
                 from agents.items import ItemHelpers
 
@@ -531,6 +603,23 @@ class Runtime:
                         result=self.results[cid],
                         post=digest(post),
                         changed=pre != post if pre is not None else None,
+                        **(
+                            {
+                                "read_success": (
+                                    parse(value).get("success") is True
+                                    if name == "get_current_scene_state"
+                                    else value.startswith(
+                                        ("Room is fully reachable -", "Room has ")
+                                    )
+                                )
+                            }
+                            if name in ("get_current_scene_state", "check_reachability")
+                            and getattr(
+                                getattr(self.ledger, "plan", None), "mode", None
+                            )
+                            == "prefix_pair"
+                            else {}
+                        ),
                     )
                 return output
 
@@ -765,6 +854,14 @@ def agent_class(original: type) -> type:
             return result
 
         def _create_run_config(self, *, role: str = "", event: str = "") -> Any:
+            if (
+                hasattr(runtime, "cold_grant")
+                and role == "designer"
+                and self.agent_type.value == "furniture"
+            ):
+                from .prefix_native import bind_scene
+
+                bind_scene(runtime, self.scene)
             cfg = self.cfg.session_memory.intra_turn_observation_stripping
             filtering = None
             if cfg.enabled:
