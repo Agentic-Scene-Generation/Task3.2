@@ -267,7 +267,7 @@ class DesignerRunnerBridge:
             pos = len(result)
             if (
                 not tcs
-                or message.get("content") is not None
+                or message.get("content") not in (None, "")
                 or set(message) - {"role", "content", "reasoning_content", "tool_calls"}
             ):
                 raise ProbeFault(
@@ -508,10 +508,12 @@ class DesignerRunnerBridge:
                 )
             tcs = message.get("tool_calls") or []
             if finish == "tool_calls":
+                # The native server may serialize absent text as "" or null.
+                # Keep the wire bytes intact and never silently drop nonempty text.
                 if (
                     not isinstance(tcs, list)
                     or not tcs
-                    or message.get("content") is not None
+                    or message.get("content") not in (None, "")
                 ):
                     raise ProbeFault(
                         "bad_response",

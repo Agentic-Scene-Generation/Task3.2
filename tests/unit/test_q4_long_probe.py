@@ -26,6 +26,7 @@ from scenesmith.scene_expert.qwen4 import contract as q
 from scenesmith.scene_expert.qwen4.history_probe import INSTRUCTIONS, _messages
 from scenesmith.scene_expert.qwen4.long_probe import (
     CALIBRATION_370_PLAN_SHA,
+    DesignerRunnerBridge,
     PROBE_SCOPES,
     ProbeFault,
     _encode_two_view_metrics,
@@ -221,6 +222,18 @@ class TestLongProbeGuard(unittest.TestCase):
                 ],
                 "reasoning_content": f"REASON_{idx}",
             }
+            if tag == "empty_content":
+                msg["content"] = ""
+            elif tag == "absent_content":
+                del msg["content"]
+            elif tag == "blank_content":
+                msg["content"] = " "
+            elif tag == "mixed_content":
+                msg["content"] = "unreviewed text"
+            elif tag == "array_content":
+                msg["content"] = []
+            elif tag == "bool_content":
+                msg["content"] = False
             if tag == "no_field":
                 del msg["reasoning_content"]
             replies.append(msg)
@@ -361,6 +374,51 @@ class TestLongProbeGuard(unittest.TestCase):
                     "wire_count": len(wire_requests),
                     "invoked": invoked,
                 }
+
+    def test_tool_only_content_serializations_and_rejections(self) -> None:
+        for tag in ("kept", "empty_content", "absent_content"):
+            with self.subTest(tag=tag):
+                passed = asyncio.run(self._execute_case(tag, turns=2))
+                self.assertTrue(passed["ok"])
+                self.assertEqual(passed["inventory_requests"], 2)
+                self.assertEqual(passed["invoked"], ["move"])
+                self.assertEqual(passed["report"]["projected_reasoning_fields"], [0, 1])
+        for tag in ("blank_content", "mixed_content", "array_content", "bool_content"):
+            with self.subTest(tag=tag):
+                rejected = asyncio.run(self._execute_case(tag, turns=2))
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["wire_count"], 1)
+                self.assertEqual(rejected["invoked"], [])
+                self.assertEqual(
+                    rejected["fault_json"]["reason"], "invalid_tool_call_turn"
+                )
+
+    def test_projection_rechecks_tool_only_content_without_mutating_reply(self) -> None:
+        # Bypass reception here: a permissive projection must fail this test even
+        # when the transport would have rejected the malformed reply first.
+        initial = [{"role": "system", "content": "fixture"}, *_messages(self.events)]
+        bridge = DesignerRunnerBridge(initial, lambda _: [])
+        call = dict(id="fresh", type="function", function=dict(
+            name="move_furniture_tool", arguments=self.move_args
+        ))
+        bridge.callback_outputs["fresh"] = "receipt"
+        for content in (None, "", " ", "\t", "text", [], False, True, 0):
+            with self.subTest(content=content):
+                msg = dict(role="assistant", content=content,
+                           reasoning_content="opaque", tool_calls=[call])
+                bridge.received = [{"choices": [{"message": msg}]}]
+                before = copy.deepcopy(bridge.received)
+                if content in (None, ""):
+                    rows, _, _ = bridge._project()
+                    self.assertEqual(rows[:-2], initial)
+                    self.assertEqual(rows[-2], dict(
+                        role="assistant", reasoning_content="opaque", tool_calls=[call]
+                    ))
+                    self.assertEqual(rows[-1]["tool_call_id"], call["id"])
+                else:
+                    with self.assertRaisesRegex(ProbeFault, "unsupported_assistant_reply"):
+                        bridge._project()
+                self.assertEqual(bridge.received, before)
 
     def test_guard_runner_projection_dynamic_tools_and_isolation(self) -> None:
         kept = asyncio.run(self._execute_case("kept", turns=2))
@@ -772,6 +830,171 @@ class TestLongProbeGuard(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 admit_probe(root, bad_plan, plan_sha, approval, allocation)
+
+
+def validate_prefill_capture(
+    sample: dict, request_sha: str, server_sha: str, views: list[str], count: int
+) -> None:
+    """Check a native trace export offline. Never infer positions from a token count.
+
+    One entry per evaluated prompt slot. Use None only inside observed visual
+    spans. Decode prefix includes every sampled token before the action. Link
+    the sampler to its actual batch row, not the logical token offset.
+    """
+    assert sample["request_sha256"] == request_sha
+    assert sample["server_sha256"] == server_sha
+    assert q.sha(sample["rendered_template"].encode()) == sample["template_sha256"]
+    ids, positions = sample["ids"], sample["positions"]
+    assert len(ids) == len(positions) == count > 0
+    assert all(len(p) == len(positions[0]) > 0 and all(type(v) is int for v in p)
+               for p in positions)
+    occupied = set()
+    last = 0
+    assert len(views) == 2
+    for view, span in zip(views, sample["images"], strict=True):
+        assert view == span["sha256"]
+        start, end = span["start"], span["end"]
+        assert last <= start < end <= count and end - start == span["count"]
+        occupied.update(range(start, end))
+        last = end
+    for i, token in enumerate(ids):
+        if i in occupied:
+            assert token is None
+        else:
+            assert type(token) is int and token >= 0
+    tail = sample["template_tail_ids"]
+    assert 0 < len(tail) <= count - last and ids[-len(tail):] == tail
+    generated = sample["generated_ids"]
+    assert all(type(v) is int and v >= 0 for v in generated)
+    index = sample["first_action_index"]
+    assert type(index) is int and 0 <= index < len(generated)
+    row, pick = sample["logits"], sample["sampler"]
+    assert row["step"] == pick["step"] == index
+    assert row["batch"] == pick["batch"] and row["row"] == pick["row"] >= 0
+    assert row["prefix_ids"] == generated[:index]
+    assert pick["token_id"] == generated[index]
+
+
+def test_prefill_capture_contract() -> None:
+    """Tiny synthetic export, including nontrivial positions and a decode prefix."""
+    args = ("req", "build", ["top", "side"], 6)
+    trace = dict(
+        request_sha256="req", server_sha256="build",
+        rendered_template="example", template_sha256=q.sha(b"example"),
+        ids=[7, None, None, 5, None, 6], template_tail_ids=[6],
+        positions=[[0, 0], [1, 1], [1, 2], [3, 3], [4, 4], [5, 5]],
+        images=[dict(sha256="top", start=1, end=3, count=2),
+                dict(sha256="side", start=4, end=5, count=1)],
+        generated_ids=[8, 9], first_action_index=1,
+        logits=dict(batch=4, row=2, step=1, prefix_ids=[8]),
+        sampler=dict(batch=4, row=2, step=1, token_id=9),
+    )
+    validate_prefill_capture(trace, *args)
+    for change in (
+        dict(ids=trace["ids"][1:]), dict(positions=[]), dict(images=trace["images"][::-1]),
+        dict(template_tail_ids=[5]), dict(first_action_index=0),
+        dict(logits=dict(trace["logits"], row=3)),
+        dict(logits=dict(trace["logits"], prefix_ids=[])),
+        dict(sampler=dict(trace["sampler"], token_id=8)),
+    ):
+        with unittest.TestCase().assertRaises(AssertionError):
+            validate_prefill_capture({**trace, **change}, *args)
+
+
+def replay_hard370(plan_path: Path, output: Path) -> dict:
+    """Replay only the byte-pinned first reply, with a synthetic terminal reply.
+
+    Rebuild the public events from the request, never consult the original
+    control inputs. The SDK item IDs below are local labels absent on the
+    wire. Historical tool call IDs and argument strings are kept verbatim.
+    """
+    if not __debug__:
+        raise RuntimeError("offline replay requires assertions")
+    plan_raw = plan_path.read_bytes()
+    assert q.sha(plan_raw) == "27e3eb2d48824697b4bbe98bcbb6e7732d6c6df4ddd200922799ad2d876b2547"
+    plan = json.loads(plan_raw)
+    private = output / "q8_private"
+    (request,) = private.glob("*.request.bin")
+    (response,) = private.glob("*.response.bin")
+    wire, live = request.read_bytes(), response.read_bytes()
+    assert q.sha(wire) == "770e4588522a79dbbe082813a774ef03ad5d26e5abd41e810dadf55906470a0e"
+    assert q.sha(live) == "a09a097ccb375e0e65ad1445317b922b44c57cd06486520b9d68b5d71246b974"
+    body = json.loads(wire)
+    messages = body["messages"]
+    assert messages[0]["content"] == plan["instructions"] and len(messages) == 9
+    events = [messages[1]]
+    for i in (2, 4, 6):
+        (call,) = messages[i]["tool_calls"]
+        result = messages[i + 1]
+        assert call["id"] == result["tool_call_id"]
+        events.extend([
+            dict(type="function_call", id=f"offline_{i}", call_id=call["id"], **call["function"]),
+            dict(type="function_call_output", call_id=result["tool_call_id"], output=result["content"]),
+        ])
+    assert _messages(events) == messages[1:-1]
+    urls = []
+    for name, pin in zip(("00_top.png", "01_side.png"), plan["views"], strict=True):
+        png = (output / "q8_calibration_views" / name).read_bytes()
+        assert q.sha(png) == pin and Image.open(io.BytesIO(png)).size == (1536, 1536)
+        urls.append("data:image/png;base64," + base64.b64encode(png).decode("ascii"))
+    msg = json.loads(live)["choices"][0]["message"]
+    assert msg["content"] == ""
+    (selected,) = msg["tool_calls"]
+    synthetic = dict(
+        id="offline-final", created=1, object="chat.completion", model=q.ALIAS,
+        choices=[dict(index=0, finish_reason="stop",
+                      message=dict(role="assistant", content=plan["expected_answer"]))],
+    )
+    sent = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req.content)
+        if len(sent) == 1:
+            assert sent[0] == wire
+            return httpx.Response(200, content=live, headers={"Content-Type": "application/json"})
+        assert len(sent) == 2
+        return httpx.Response(200, json=synthetic)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pin = q.sha(b"offline-only-hard370")
+        session = q.identity(uuid4().hex, pin)
+        with mock_gateway(root, "long_probe", session, handler) as endpoint, patch.dict(
+            os.environ, {"SCENEEXPERT_ROUTING_CAPTURE_ROOT": tmp}
+        ):
+            record(root / "policy_run_receipt.json", dict(
+                schema_version=q.SCHEMA, arm="base", plan_sha256=pin, identity=session,
+                endpoint=endpoint, job_uid="offline", worker_uid="cpu",
+                dispatch_capture=dict(schema_version=CAPTURE_SCHEMA,
+                                      cases_by_scene={"scene_000": "long_probe"}),
+            ))
+            rep = asyncio.run(run_structured_history_decision(
+                root, endpoint, case_id="long_probe", instructions=plan["instructions"],
+                events=events, prompt=messages[-1]["content"][0]["text"], urls=urls,
+                tool_resolver=_live_readonly_tools(plan["views"]), max_turns=2,
+                reserve_tokens=plan["reserve_tokens"], processor_path=None,
+            ))
+        inv = seal_probe_inventory(root, "long_probe", session, offline=True)
+        verify_probe_task(root, inv, rep, urls, expected_answer=plan["expected_answer"])
+        assert (root / "q8_private" / (rep["request_ids"][0] + ".response.bin")).read_bytes() == live
+        assert rep["executed_tool_calls"] == 1 and rep["history_prefix_calls"] == 3
+        expected = copy.deepcopy(body)
+        expected["messages"].extend([
+            dict(role="assistant", tool_calls=[selected], reasoning_content=msg["reasoning_content"]),
+            dict(role="tool", tool_call_id=selected["id"], content=json.dumps(
+                dict(top=plan["views"][0], side=plan["views"][1], status="verified")
+            )),
+        ])
+        assert json.loads(sent[1]) == expected
+        assert q.sha(sent[0]) == q.sha(request.read_bytes()) and live == response.read_bytes()
+        return dict(
+            offline=True, original_first_response=True, synthetic_terminal=True,
+            real_second_replies=0, original_request_sha256=q.sha(wire),
+            original_response_sha256=q.sha(live), events=len(events), pairs=3,
+            sent=len(sent), feedback_sha256=q.sha(sent[1]), executions=1,
+            ordered_views=plan["views"], same_id=True, reasoning_preserved=True,
+            retries=rep["retries"], first_difference=None,
+        )
 
 
 if __name__ == "__main__":
