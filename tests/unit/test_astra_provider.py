@@ -393,6 +393,16 @@ def test_strict_paths_and_json():
             parse(s)
 
 
+def test_cold_transport_reports_phase_only(caplog):
+    from scenesmith.scene_expert.astra.provider import _transport_status
+
+    _transport_status(41, "connection.connect_tcp.failed", {
+        "request": "sample-body", "exception": RuntimeError("sample-private-error")
+    })
+    assert "seq=41 phase=connection.connect_tcp.failed type=RuntimeError" in caplog.text
+    assert "sample-body" not in caplog.text and "sample-private-error" not in caplog.text
+
+
 def test_cold_wait_uses_signed_deadline_without_retries(tmp_path):
     from scenesmith.scene_expert.astra.x_release import limits as segments
 

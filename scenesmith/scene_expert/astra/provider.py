@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -38,7 +39,22 @@ def _connection_transport(*, asynchronous: bool, cold: bool) -> Any:
         return httpx.AsyncHTTPTransport(
             **options, limits=httpx.Limits(max_keepalive_connections=0)
         )
+    if cold:
+        # Structured calls can be separated by minutes of rendering. Match
+        # the async path instead of attempting a write on an idle connection.
+        options["limits"] = httpx.Limits(max_keepalive_connections=0)
     return httpx.HTTPTransport(**options)
+
+
+def _transport_status(seq: int, event: str, info: dict) -> None:
+    """Log only the transport phase and error class, never request/response data."""
+    if event.endswith(".failed"):
+        logging.getLogger(__name__).warning(
+            "B transport seq=%d phase=%s type=%s",
+            seq,
+            event,
+            type(info.get("exception")).__name__,
+        )
 
 
 def current() -> Runtime | None:
@@ -268,6 +284,11 @@ class Runtime:
             if hasattr(self, "batch"):
                 await self.batch.stage(self, req)
             self.before(req)
+            if cold:
+                async def trace(event: str, info: dict) -> None:
+                    _transport_status(req.extensions["astra_seq"], event, info)
+
+                req.extensions["trace"] = trace
             if hasattr(self.ledger, "sending"):
                 self.ledger.sending(req.extensions["astra_seq"], req.content)
 
@@ -279,6 +300,10 @@ class Runtime:
                     "serial async writer only",
                 )
             self.before(req)
+            if cold:
+                req.extensions["trace"] = lambda event, info: _transport_status(
+                    req.extensions["astra_seq"], event, info
+                )
             if serial:
                 self.ledger.sending(req.extensions["astra_seq"], req.content)
 
@@ -342,6 +367,11 @@ class Runtime:
         except PrefixCaptured:
             raise
         except BaseException as e:
+            if self.mode == "astra":
+                logging.getLogger(__name__).warning(
+                    "B request failure stage=%s role=%s type=%s cause=%s",
+                    stage, role, type(e).__name__, type(e.__cause__).__name__,
+                )
             with self.ledger.transaction() as db:
                 self.ledger.log(db, "stop", **identity, reason=type(e).__name__)
             raise
