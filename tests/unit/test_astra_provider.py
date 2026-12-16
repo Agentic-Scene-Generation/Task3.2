@@ -710,6 +710,96 @@ def test_native_filter_rollbacks_and_summary(tmp_path):
     asyncio.run(send())
 
 
+def test_cross_turn_vision_receipts_are_scoped_to_the_session_read(
+    tmp_path, monkeypatch
+):
+    import tempfile
+
+    from omegaconf import OmegaConf
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    runtime = Runtime(Ledger(tmp_path / "ledger", limits()), "mock", "H")
+    cfg = OmegaConf.create(
+        {
+            "session_memory": {
+                "enabled": True,
+                "keep_last_n_turns": 1,
+                "enable_summarization": False,
+                "summarization_thinking": "none",
+                "summarization_model": MODEL,
+                "intra_turn_observation_stripping": {
+                    "enabled": True,
+                    "keep_last_n_observations": 1,
+                },
+            },
+        }
+    )
+    text = {"type": "input_text", "text": "scene observed"}
+    image = {"type": "input_image", "image_url": "data:image/png;base64,YQ=="}
+    stripped = {"type": "input_text", "text": "[image removed]"}
+    first = {
+        "type": "function_call_output",
+        "call_id": "a",
+        "output": [image, image, text],
+    }
+    recent = dict(first, call_id="b")
+    runtime.results = {cid: digest(first["output"]) for cid in ("a", "b")}
+
+    async def run():
+        with runtime.bind("fake", httpx.MockTransport(lambda _: pytest.fail("HTTP"))):
+            agent = agent_class(SimpleNamespace)(
+                cfg=cfg,
+                agent_type=SimpleNamespace(value="furniture"),
+                logger=SimpleNamespace(output_dir=tmp_path),
+                _stage_execution_attempt=1,
+            )
+            agent.designer_session, agent.critic_session = agent._create_sessions()
+            session = agent.critic_session
+            config = agent._create_run_config(role="critic", event="request_critique")
+
+            def filtered(items):
+                data = SimpleNamespace(input=items, instructions="unchanged")
+                return config.call_model_input_filter(
+                    SimpleNamespace(model_data=data)
+                ).input
+
+            turn = {"role": "user", "content": "look"}
+            await session.add_items([turn, first])
+            assert filtered(await session.get_items())[1] == first
+            await session.add_items([turn, recent])
+            history = await session.get_items()
+            assert filtered(history) == [
+                turn,
+                dict(first, output=[stripped, stripped, text]),
+                turn,
+                recent,
+            ]
+            assert runtime.filtered["a"] == digest(history[1]["output"])
+            assert runtime.results["a"] == digest(first["output"])
+            for bad in (
+                [turn, first, turn, recent],
+                [turn, dict(history[1], output=[stripped, text]), turn, recent],
+                [turn, history[1], turn, dict(history[1], call_id="b")],
+            ):
+                with pytest.raises(ValueError, match="changed pre-filter return"):
+                    filtered(bad)
+            await session.pop_item()
+            await session.pop_item()
+            assert filtered(await session.get_items())[1] == first
+            with pytest.raises(ValueError, match="changed pre-filter return"):
+                filtered(history)
+            await session.clear_session()
+            forged = dict(image, image_url="data:image/png;base64,Yg==")
+            await session.add_items(
+                [turn, dict(first, output=[forged, image, text]), turn]
+            )
+            with pytest.raises(ValueError, match="changed stored return"):
+                await session.get_items()
+            await runtime.aio.close()
+
+    asyncio.run(run())
+
+
 def test_version_change_and_full_reservation(tmp_path):
     n = []
 

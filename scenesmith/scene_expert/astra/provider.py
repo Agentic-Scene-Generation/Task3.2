@@ -804,14 +804,40 @@ class Runtime:
         return agent.clone(model=MODEL, tools=[wrap(t) for t in registry.values()])
 
 
-def filter_history(runtime: Runtime, filterer: Any, data: Any) -> Any:
-    """Permit exactly the image reductions produced by the configured native filter."""
+def _old_turn_outputs(items: list, memory: Any, results: dict) -> dict:
+    """Bind the configured cross-turn image reduction to original tool receipts."""
+    from scenesmith.agent_utils.turn_trimming_session import (
+        _parse_turns,
+        _strip_images_from_item,
+    )
+
+    if not memory.enabled or memory.enable_summarization:
+        return {}
+    turns, _ = _parse_turns(items)
+    expected = {}
+    for turn in turns[: -memory.keep_last_n_turns]:
+        for item in turn.items:
+            if item.get("type") != "function_call_output":
+                continue
+            cid = item["call_id"]
+            require(results.get(cid) == digest(item["output"]), "changed stored return")
+            expected[cid] = digest(_strip_images_from_item(item)["output"])
+    return expected
+
+
+def filter_history(
+    runtime: Runtime, filterer: Any, data: Any, *, session: Any = None
+) -> Any:
+    """Validate both the session's old turns and the native intra-turn reduction."""
     raw = data.model_data.input
     runtime.filtered.clear()
+    expected = getattr(getattr(session, "wrapped_session", None), "old_outputs", {})
     for item in raw:
         if isinstance(item, dict) and item.get("type") == "function_call_output":
+            cid = item["call_id"]
             require(
-                runtime.results.get(item["call_id"]) == digest(item["output"]),
+                cid in runtime.results
+                and expected.get(cid, runtime.results[cid]) == digest(item["output"]),
                 "changed pre-filter return",
             )
     result = filterer(data)
@@ -1060,7 +1086,12 @@ def agent_class(original: type) -> type:
                 def filtering(data: Any) -> Any:
                     # No cross-prefix cache reuse after edits or rollback.
                     session_filter = IntraTurnImageFilter(cfg=self.cfg)
-                    return filter_history(runtime, session_filter, data)
+                    return filter_history(
+                        runtime,
+                        session_filter,
+                        data,
+                        session=getattr(self, f"{role}_session", None),
+                    )
 
             return RunConfig(
                 tracing_disabled=True,
@@ -1081,9 +1112,19 @@ def agent_class(original: type) -> type:
             )
             require(type(attempt) is int and attempt > 0, "attempt")
             self._stage_execution_attempt = attempt
+            memory = self.cfg.session_memory
+
+            class CheckedSession(SQLiteSession):
+                async def get_items(self, limit: int | None = None) -> list:
+                    # Inspect the very same read that TurnTrimmingSession will
+                    # transform. Never retain image bytes or reuse a prior view.
+                    self.old_outputs = {}
+                    items = await super().get_items(limit=limit)
+                    self.old_outputs = _old_turn_outputs(items, memory, runtime.results)
+                    return items
 
             def session(role: str) -> Any:
-                inner = SQLiteSession(
+                inner = CheckedSession(
                     session_id=f"{session_prefix}{role}_attempt_{attempt:02d}",
                     db_path=":memory:",
                 )
