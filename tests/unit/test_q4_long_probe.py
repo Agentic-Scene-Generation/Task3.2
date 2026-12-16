@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import inspect
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from uuid import uuid4
 from agents import FunctionTool
 import httpx
 from PIL import Image
+import pytest
 
 from scenesmith.agent_utils.thinking import chat_template_kwargs_from_effort
 from scenesmith.scene_expert.qwen4 import contract as q
@@ -841,43 +843,134 @@ def validate_prefill_capture(
     spans. Decode prefix includes every sampled token before the action. Link
     the sampler to its actual batch row, not the logical token offset.
     """
-    assert sample["request_sha256"] == request_sha
-    assert sample["server_sha256"] == server_sha
-    assert q.sha(sample["rendered_template"].encode()) == sample["template_sha256"]
-    ids, positions = sample["ids"], sample["positions"]
-    assert len(ids) == len(positions) == count > 0
-    assert all(len(p) == len(positions[0]) > 0 and all(type(v) is int for v in p)
-               for p in positions)
+    def require(condition: bool, path: str) -> None:
+        if not condition:
+            raise ValueError(path)
+
+    def natural(value: object, path: str) -> None:
+        require(type(value) is int and value >= 0, path)
+
+    def sequence(record: dict, key: str, path: str) -> list:
+        values = record.get(key)
+        require(isinstance(values, list), path)
+        return values
+
+    require(sample.get("request_sha256") == request_sha, "request_sha256")
+    require(sample.get("server_sha256") == server_sha, "server_sha256")
+    template = sample.get("rendered_template")
+    require(isinstance(template, str), "rendered_template")
+    require(q.sha(template.encode()) == sample.get("template_sha256"), "template_sha256")
+    natural(count, "count")
+    require(count > 0, "count")
+    ids = sequence(sample, "ids", "ids")
+    require(len(ids) == count, "ids")
+    positions = sequence(sample, "positions", "positions")
+    require(len(positions) == count, "positions")
+    for i, vector in enumerate(positions):
+        require(isinstance(vector, list) and len(vector) == len(positions[0]) > 0,
+                f"positions[{i}]")
+        for j, value in enumerate(vector):
+            natural(value, f"positions[{i}][{j}]")
+
     occupied = set()
     last = 0
-    assert len(views) == 2
-    for view, span in zip(views, sample["images"], strict=True):
-        assert view == span["sha256"]
+    require(len(views) == 2, "views")
+    images = sequence(sample, "images", "images")
+    require(len(images) == len(views), "images")
+    for i, span in enumerate(images):
+        path = f"images[{i}]"
+        require(isinstance(span, dict), path)
+        require(views[i] == span.get("sha256"), f"{path}.sha256")
+        for key in ("start", "end", "count"):
+            natural(span.get(key), f"{path}.{key}")
         start, end = span["start"], span["end"]
-        assert last <= start < end <= count and end - start == span["count"]
+        require(last <= start < count, f"{path}.start")
+        require(start < end <= count, f"{path}.end")
+        require(end - start == span["count"], f"{path}.count")
         occupied.update(range(start, end))
         last = end
     for i, token in enumerate(ids):
         if i in occupied:
-            assert token is None
+            require(token is None, f"ids[{i}]")
         else:
-            assert type(token) is int and token >= 0
-    tail = sample["template_tail_ids"]
-    assert 0 < len(tail) <= count - last and ids[-len(tail):] == tail
-    generated = sample["generated_ids"]
-    assert all(type(v) is int and v >= 0 for v in generated)
-    index = sample["first_action_index"]
-    assert type(index) is int and 0 <= index < len(generated)
+            natural(token, f"ids[{i}]")
+    tail = sequence(sample, "template_tail_ids", "template_tail_ids")
+    require(0 < len(tail) <= count - last, "template_tail_ids")
+    for i, token in enumerate(tail):
+        natural(token, f"template_tail_ids[{i}]")
+        require(token == ids[count - len(tail) + i], f"template_tail_ids[{i}]")
+
+    generated = sequence(sample, "generated_ids", "generated_ids")
+    for i, token in enumerate(generated):
+        natural(token, f"generated_ids[{i}]")
+    index = sample.get("first_action_index")
+    natural(index, "first_action_index")
+    require(index < len(generated), "first_action_index")
+
+    # Equal values can still be invalid on both sides (e.g. True == 1).
+    for side in ("logits", "sampler"):
+        record = sample.get(side)
+        require(isinstance(record, dict), side)
+        for key in ("step", "batch", "row"):
+            natural(record.get(key), f"{side}.{key}")
     row, pick = sample["logits"], sample["sampler"]
-    assert row["step"] == pick["step"] == index
-    assert row["batch"] == pick["batch"] and row["row"] == pick["row"] >= 0
-    assert row["prefix_ids"] == generated[:index]
-    assert pick["token_id"] == generated[index]
+    prefix = sequence(row, "prefix_ids", "logits.prefix_ids")
+    for i, token in enumerate(prefix):
+        natural(token, f"logits.prefix_ids[{i}]")
+    natural(pick.get("token_id"), "sampler.token_id")
+
+    require(row["step"] == index, "logits.step")
+    require(pick["step"] == index, "sampler.step")
+    # Batch and row are physical coordinates, independent of the decode index.
+    require(pick["batch"] == row["batch"], "sampler.batch")
+    require(pick["row"] == row["row"], "sampler.row")
+    require(prefix == generated[:index], "logits.prefix_ids")
+    require(pick["token_id"] == generated[index], "sampler.token_id")
 
 
-def test_prefill_capture_contract() -> None:
-    """Tiny synthetic export, including nontrivial positions and a decode prefix."""
-    args = ("req", "build", ["top", "side"], 6)
+@pytest.mark.parametrize("mode", ["normal", "optimized"])
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("original", None),
+        ("short_ids", "ids"),
+        ("no_positions", "positions"),
+        ("swapped_views", "images[0].sha256"),
+        ("wrong_tail", "template_tail_ids[0]"),
+        ("action_zero", "logits.step"),
+        ("logits_row_three", "sampler.row"),
+        ("empty_prefix", "logits.prefix_ids"),
+        ("wrong_token", "sampler.token_id"),
+        ("both_rows_float", "logits.row"),
+        ("both_batches_null", "logits.batch"),
+        ("both_steps_bool", "logits.step"),
+        ("sampler_step_bool", "sampler.step"),
+        ("sampler_batch_negative", "sampler.batch"),
+        ("sampler_row_float", "sampler.row"),
+        ("float_count", "count"),
+        ("bool_start", "images[0].start"),
+        ("float_end", "images[0].end"),
+        ("bool_span_count", "images[1].count"),
+        ("bool_action", "first_action_index"),
+        ("float_prefix", "logits.prefix_ids[0]"),
+        ("float_sample", "sampler.token_id"),
+        ("float_tail", "template_tail_ids[0]"),
+        ("float_generated", "generated_ids[0]"),
+        ("bool_position", "positions[1][0]"),
+        ("wrong_placeholder", "ids[1]"),
+    ],
+)
+def test_prefill_capture_contract(mode: str, case: str, expected: str | None) -> None:
+    """Exercise the same validator and fresh six-slot fixture under both modes."""
+    assert __debug__, "parent test must run without optimization"
+    validate = validate_prefill_capture
+    if mode == "optimized":
+        scope = {"q": q}
+        source = "debug_enabled = __debug__\n" + inspect.getsource(validate)
+        exec(compile(source, __file__, "exec", optimize=1), scope)
+        assert scope["debug_enabled"] is False
+        validate = scope["validate_prefill_capture"]
+
     trace = dict(
         request_sha256="req", server_sha256="build",
         rendered_template="example", template_sha256=q.sha(b"example"),
@@ -889,16 +982,45 @@ def test_prefill_capture_contract() -> None:
         logits=dict(batch=4, row=2, step=1, prefix_ids=[8]),
         sampler=dict(batch=4, row=2, step=1, token_id=9),
     )
-    validate_prefill_capture(trace, *args)
-    for change in (
-        dict(ids=trace["ids"][1:]), dict(positions=[]), dict(images=trace["images"][::-1]),
-        dict(template_tail_ids=[5]), dict(first_action_index=0),
-        dict(logits=dict(trace["logits"], row=3)),
-        dict(logits=dict(trace["logits"], prefix_ids=[])),
-        dict(sampler=dict(trace["sampler"], token_id=8)),
-    ):
-        with unittest.TestCase().assertRaises(AssertionError):
-            validate_prefill_capture({**trace, **change}, *args)
+    logits, sampler = trace["logits"], trace["sampler"]
+    top, side = trace["images"]
+    changes = {
+        "original": {},
+        "short_ids": dict(ids=trace["ids"][1:]),
+        "no_positions": dict(positions=[]),
+        "swapped_views": dict(images=[side, top]),
+        "wrong_tail": dict(template_tail_ids=[5]),
+        "action_zero": dict(first_action_index=0),
+        "logits_row_three": dict(logits=dict(logits, row=3)),
+        "empty_prefix": dict(logits=dict(logits, prefix_ids=[])),
+        "wrong_token": dict(sampler=dict(sampler, token_id=8)),
+        "both_rows_float": dict(logits=dict(logits, row=2.5), sampler=dict(sampler, row=2.5)),
+        "both_batches_null": dict(logits=dict(logits, batch=None), sampler=dict(sampler, batch=None)),
+        "both_steps_bool": dict(logits=dict(logits, step=True), sampler=dict(sampler, step=True)),
+        "sampler_step_bool": dict(sampler=dict(sampler, step=True)),
+        "sampler_batch_negative": dict(sampler=dict(sampler, batch=-1)),
+        "sampler_row_float": dict(sampler=dict(sampler, row=2.0)),
+        "float_count": {},
+        "bool_start": dict(images=[dict(top, start=True), side]),
+        "float_end": dict(images=[dict(top, end=3.0), side]),
+        "bool_span_count": dict(images=[top, dict(side, count=True)]),
+        "bool_action": dict(first_action_index=True),
+        "float_prefix": dict(logits=dict(logits, prefix_ids=[8.0])),
+        "float_sample": dict(sampler=dict(sampler, token_id=9.0)),
+        "float_tail": dict(template_tail_ids=[6.0]),
+        "float_generated": dict(generated_ids=[8.0, 9]),
+        "bool_position": dict(positions=[[0, 0], [True, 1], *trace["positions"][2:]]),
+        "wrong_placeholder": dict(ids=[7, 0, *trace["ids"][2:]]),
+    }
+    sample = copy.deepcopy({**trace, **changes[case]})
+    args = ("req", "build", ["top", "side"], 6.0 if case == "float_count" else 6)
+    if expected is None:
+        assert validate(sample, *args) is None
+    else:
+        with pytest.raises(ValueError) as error:
+            validate(sample, *args)
+        assert type(error.value) is ValueError
+        assert error.value.args == (expected,)
 
 
 def replay_hard370(plan_path: Path, output: Path) -> dict:
