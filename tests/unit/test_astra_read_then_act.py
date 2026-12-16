@@ -514,6 +514,8 @@ def test_unsigned_envelope(tmp_path: Path) -> None:
     sample = usage.model_dump()
     for arm, seg in sample["segments"].items():
         seg["run"] = "dry_" + arm
+        if arm in ("X", "Y"):
+            seg["seconds"] = 1300  # Match the mock allocation used by writer().
     trial = tmp_path / "meter"
     trial.mkdir()
     ledger = writer(trial, plan=x.Campaign.model_validate(sample))
