@@ -26,6 +26,7 @@ from .responses_wire import digest, require, sha
 
 VERSION = "oriented_furniture.v2"
 PROTECTIONS = {"collision", "door", "inside", "passage", "support", "group"}
+_ALIASES = {"workbench": {"bench"}}
 
 
 def _has(name: str, term: str) -> bool:
@@ -81,11 +82,10 @@ def register(
                 "ambiguous phrase",
             )
             matches.append((key, refs.clauses[key][0] if refs else sentence))
-    aliases = {"workbench": {"bench"}}
     require(
         (bool(matches) if refs else len(matches) == 1)
         and _has(prompt, t)
-        and category(anchor_phrase) in {t, *aliases.get(t, set())},
+        and category(anchor_phrase) in {t, *_ALIASES.get(t, set())},
         "unbound ordered phrase",
     )
     key, sentence = matches[0]
@@ -188,6 +188,87 @@ def source(
 def endpoints(spec: dict) -> tuple:
     row = spec["semantics"]["primary"]["predicate"]
     return row["subjects"]["category"], row["targets"]["category"]
+
+
+def observation_contract(prompt: str, task: object, existing: dict) -> dict:
+    """Ground a private observation when the optional benchmark critic is off.
+
+    Only the public text and the live TaskCompiler inventory are inputs. Never
+    repair a present contract, consult registration or inject this into a brief.
+    Unsupported readings remain empty for the ordinary strict bind to reject.
+    """
+    if existing or getattr(task, "compiler_status", None) != "ok":
+        return existing
+    from scenesmith.scenebenchmark_critic.intent_compiler import prompt_catalog
+    from scenesmith.scenebenchmark_critic.intent_schema import (
+        IntentContract,
+        IntentRelation,
+        IntentSelector,
+    )
+    from .obligations import _DESCRIPTORS
+
+    catalog, normalized, pin = prompt_catalog(prompt)
+    text = " ".join(prompt.casefold().split())
+    cue = "in front of"
+    if text.count(cue) != 1:
+        return {}
+    names = [category(name) for name in task.required_large_objects]
+    forms: dict[str, list[str]] = {}
+    for name in names:
+        for term in {name, *_ALIASES.get(name, set())}:
+            forms.setdefault(term.replace("_", " "), []).append(name)
+    if not forms:
+        return {}
+    noun = "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
+    pattern = re.compile(
+        rf"\b(?P<s>{noun})\s+(?:is )?(?:placed |parked |positioned |sits |stands )?"
+        rf"(?:directly )?{cue} (?:the |a |an ){_DESCRIPTORS}(?P<t>{noun})\b"
+    )
+    matches = [
+        (sentence, m)
+        for sentence in catalog.values()
+        for m in pattern.finditer(sentence.casefold())
+        if not re.search(r"\b(?:not|never|no|avoid|or|without)\b", sentence, re.I)
+    ]
+    if len(matches) != 1:
+        return {}
+    sentence, match = matches[0]
+    roles = []
+    for side in ("s", "t"):
+        term = match[side]
+        if len(forms[term]) != 1:
+            return {}
+        name = forms[term][0]
+        full = name.replace("_", " ")
+        # Require one singular introduction. All other references, including
+        # short forms, must be definite. Reject plural or unparsed mentions.
+        variants = "|".join(map(re.escape, [full, *_ALIASES.get(name, set())]))
+        introductions = []
+        for mention in re.finditer(rf"\b(?:{variants})(?:es|s)?\b", text):
+            prefix = text[: mention.start()]
+            if mention[0] == full and re.search(rf"\b(?:a|an|one) {_DESCRIPTORS}$", prefix):
+                introductions.append(mention.start())
+            elif mention[0] not in {full, *_ALIASES.get(name, set())} or not re.search(
+                rf"\bthe {_DESCRIPTORS}$", prefix
+            ):
+                return {}
+        if len(introductions) != 1:
+            return {}
+        roles.append(IntentSelector(category=name, count=1, quantifier="exactly"))
+    if roles[0] == roles[1]:
+        return {}
+    row = IntentRelation(
+        constraint_id="public_front_" + pin[:16],
+        relation="in_front_of",
+        source="explicit_prompt",
+        stage="furniture",
+        subjects=roles[0],
+        targets=roles[1],
+        evidence_span=sentence,
+    )
+    return IntentContract(
+        prompt=normalized, prompt_sha256=pin, constraints=[row]
+    ).model_dump(exclude_none=True)
 
 
 def bind(spec: dict, prompt: str, contract: dict) -> str:

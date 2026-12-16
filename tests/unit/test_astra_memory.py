@@ -847,6 +847,52 @@ def test_compiled_binding_and_abstention(tmp_path, case):
             assert rt.ledger.records(db)[-1]["kind"] == "binding_unknown"
 
 
+@pytest.mark.parametrize(
+    "case,inventory",
+    [
+        ("461", ["workbench", "tool_chest", "shelf", "stool"]),
+        ("467", ["washing_machine", "dryer", "laundry_cart", "ironing_board"]),
+    ],
+)
+def test_public_observation_cold_bind(tmp_path, case, inventory):
+    from tests.unit.test_astra_provider import limits, Runtime
+
+    spec, _, prompt, _ = target(case)
+    task = SimpleNamespace(compiler_status="ok", required_large_objects=inventory)
+    observed = o.observation_contract(prompt, task, {})
+    assert o.bind(spec, prompt, observed).startswith("public_front_")
+    rt = Runtime(Ledger(tmp_path / "cold.db", limits()), "cold", "X")
+    rt.scope = dict(spec=spec, rejections=[])
+    pack = bank.planner_pack(rt, "furniture", prompt, observed, {})
+    assert not pack.selections and not pack.skill_texts
+    with rt.ledger.transaction() as db:
+        assert rt.ledger.records(db)[-1]["kind"] == "retrieval"
+
+
+def test_public_observation_never_fills_disputed_roles():
+    spec, _, prompt, _ = target("461")
+    task = SimpleNamespace(compiler_status="ok", required_large_objects=["stool", "workbench"])
+    present = {"constraints": []}
+    assert o.observation_contract(prompt, task, present) is present
+    for bad in (
+        prompt.replace("placed", "not placed"),
+        prompt.replace("a wooden stool", "two wooden stools"),
+        prompt.replace("the bench.", "a bench."),
+        prompt + " A stool stands beside the workbench.",
+        prompt + " A lamp stands in front of the shelf.",
+    ):
+        assert not o.observation_contract(bad, task, {})
+    for extra in ("bench", "workbench", "stool"):
+        task.required_large_objects = ["stool", "workbench", extra]
+        assert not o.observation_contract(prompt, task, {})
+    task.required_large_objects = ["stool", "workbench"]
+    task.compiler_status = "degraded"
+    assert not o.observation_contract(prompt, task, {})
+    task.compiler_status = "ok"
+    with pytest.raises(ValueError):
+        o.bind(spec, prompt, o.observation_contract("A stool is placed in front of a workbench.", task, {}))
+
+
 def test_handoff_through_native_group_replay(tmp_path):
     """Execute two native moves on an isolated fixture and let A restore and repeat them."""
     pytest.importorskip("pydrake")

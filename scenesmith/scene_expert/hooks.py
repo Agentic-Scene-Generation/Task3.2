@@ -2090,11 +2090,16 @@ class SceneExpertHookRunner:
         if astra and astra.mode == "astra":
             from scenesmith.scene_expert.astra.bank import planner_pack
             from scenesmith.scene_expert.astra.capture import witness
+            observed = self._intent_contract
             if stage == "furniture":
-                witness(astra, "prefix", scene, contract=self._intent_contract)
+                if critic_config is not None and not critic_config.enabled:
+                    from scenesmith.scene_expert.astra.oriented import observation_contract
+
+                    observed = observation_contract(self._prompt, self._task_spec, observed)
+                witness(astra, "prefix", scene, contract=observed)
 
             self._current_memory_pack = planner_pack(
-                astra, stage, self._prompt, self._intent_contract, current_memory_state
+                astra, stage, self._prompt, observed, current_memory_state
             )
         elif self._retriever is not None and self._component_enabled(
             "fast_memory_retrieval"
