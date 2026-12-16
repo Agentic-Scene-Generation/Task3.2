@@ -703,7 +703,23 @@ class Runtime:
 
             return replace(tool, on_invoke_tool=invoke)
 
-        return agent.clone(model=MODEL, tools=[wrap(t) for t in agent.tools])
+        # Match the SDK's name-to-handler map before serialization. Both native
+        # floor-plan registries supply the same zero-argument ASCII read, with
+        # the vision implementation last. Never collapse ambiguous write tools.
+        registry = {}
+        for tool in agent.tools:
+            require(isinstance(tool, FunctionTool), "hosted tools disabled")
+            previous = registry.get(tool.name)
+            if previous is not None:
+                require(
+                    tool.name == "render_ascii"
+                    and previous.params_json_schema == tool.params_json_schema
+                    and previous.strict_json_schema == tool.strict_json_schema
+                    and not tool.params_json_schema.get("properties"),
+                    "ambiguous native tool",
+                )
+            registry[tool.name] = tool
+        return agent.clone(model=MODEL, tools=[wrap(t) for t in registry.values()])
 
 
 def filter_history(runtime: Runtime, filterer: Any, data: Any) -> Any:

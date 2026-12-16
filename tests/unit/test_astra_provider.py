@@ -80,6 +80,41 @@ def isolated(monkeypatch):
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
 
 
+def test_native_designer_wire_matches_sdk_lookup(tmp_path):
+    """Check the actual floor-plan tools before any network or renderer use."""
+    from agents import Agent
+    from agents.models.openai_responses import Converter
+    from scenesmith.agent_utils.house import HouseLayout
+    from scenesmith.agent_utils.workflow_tools import WorkflowTools
+    from scenesmith.floor_plan_agents.tools.floor_plan_tools import FloorPlanTools
+    from scenesmith.floor_plan_agents.tools.vision_tools import FloorPlanVisionTools
+    from scenesmith.scene_expert.astra.responses_wire import tools_by_name
+
+    layout = HouseLayout()
+    floor = FloorPlanTools(layout=layout, mode="room")
+    vision = FloorPlanVisionTools(layout, tmp_path, None)
+    raw = [
+        *floor.tools.values(),
+        *vision.tools.values(),
+        *WorkflowTools().tools.values(),
+    ]
+    expected = {tool.name: tool for tool in raw}
+    assert len(expected) == len(raw) - 1
+    assert expected["render_ascii"] is vision.tools["render_ascii"]
+    with pytest.raises(ValueError, match="duplicate tool"):
+        tools_by_name(Converter.convert_tools(raw, []).tools)
+    agent = Agent(name="designer", tools=raw)
+    runtime = Runtime(Ledger(tmp_path / "wire.db", limits()), "offline", "X")
+    mapped = runtime.wrap_tools(agent, None)
+    assert [t.name for t in mapped.tools] == list(expected)
+    assert Converter.convert_tools(mapped.tools, []).tools == Converter.convert_tools(
+        list(expected.values()), []
+    ).tools
+    assert set(tools_by_name(Converter.convert_tools(mapped.tools, []).tools)) == set(expected)
+    with pytest.raises(ValueError, match="ambiguous native tool"):
+        runtime.wrap_tools(agent.clone(tools=raw + [floor.tools["add_door"]]), None)
+
+
 def test_strict_compiler_uses_only_generated_fields(tmp_path):
     """Exercise the structured client through the SDK request hook and back."""
     from scenesmith.scene_expert.structured_llm import SceneExpertStructuredLLMClient
