@@ -244,6 +244,32 @@ def test_followup_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         rx.prepare([], [], None, _plan().segments["M"])
 
 
+def test_restore_keeps_archived_wall_order_and_checks_geometry(tmp_path: Path) -> None:
+    pytest.importorskip("pydrake")
+    from tests.unit.test_astra_cycle_replay import _frame, _room
+
+    room = tmp_path / "room"
+    start = parse(json.dumps(_frame(_room(room, -1.0), room), sort_keys=True))
+    walls = start["state"]["room_geometry"]["walls"]
+    order = [wall["object_id"] for wall in walls]
+    assert order != sorted(order)
+    assert list(start["state"]["objects"]) == sorted(start["state"]["objects"])
+    pin = digest(start)
+    restored = ae.copy_scene(start, room, tmp_path / "fork")
+    assert digest(start) == pin
+    assert [str(w.object_id) for w in restored.room_geometry.walls] == order
+    assert all(restored.objects[w.object_id] is w for w in restored.room_geometry.walls)
+    assert digest(ae.frame(restored, room)["state"]) == digest(start["state"])
+
+    walls[0]["object_id"] = order[1]
+    with pytest.raises(ValueError, match="inconsistent wall identities"):
+        ae.copy_scene(start, room, tmp_path / "duplicate")
+    walls[0]["object_id"] = order[0]
+    walls[0]["bbox_max"][0] += 0.01
+    with pytest.raises(ValueError, match="drift at restore"):
+        ae.copy_scene(start, room, tmp_path / "changed_geometry")
+
+
 def test_original_against_hold(tmp_path: Path) -> None:
     pytest.importorskip("pydrake")
     case = fixture(tmp_path)

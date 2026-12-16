@@ -158,6 +158,17 @@ def copy_scene(start: dict, room: Path, destination: Path) -> Any:
             hashes={"before": _digest(start["state"])},
         )
     )
+    # Canonical JSON sorts the object map. RoomScene rebuilds the wall list
+    # from that map, even though its original order survives in the snapshot.
+    if scene.room_geometry is not None:
+        walls = scene.room_geometry.walls
+        by_id = {str(wall.object_id): wall for wall in walls}
+        order = [wall["object_id"] for wall in start["state"]["room_geometry"]["walls"]]
+        require(
+            len(order) == len(walls) == len(by_id) and set(order) == set(by_id),
+            "inconsistent wall identities at restore",
+        )
+        scene.room_geometry.walls = [by_id[oid] for oid in order]
     destination.mkdir(mode=0o700)
     scene.scene_dir = destination
     require(
