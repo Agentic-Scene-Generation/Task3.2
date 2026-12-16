@@ -821,6 +821,23 @@ async def _native_path(
             assert len(calls) == 5 and dm.witnessed_order(
                 rows, 4, rt.run, "X", "net_repair", tool=dm.ACCESS
             )
+            from scenesmith.scene_expert.astra.audit import _reply
+
+            pos = next(
+                i for i, r in enumerate(rows)
+                if r["kind"] == "http_receipt" and r["seq"] == 4
+            )
+            receipt = rows[pos]
+            legacy = [r for r in rows if r["kind"] != "http_receipt"]
+            assert _reply(legacy, 4, rt.run, "X") == _reply(rows, 4, rt.run, "X")
+            for edit in (
+                [receipt, receipt, rows[pos + 1]],
+                [rows[pos + 1], receipt],
+                [dict(receipt, usage={}), rows[pos + 1]],
+                [dict(receipt, model="other"), rows[pos + 1]],
+            ):
+                with pytest.raises(ValueError):
+                    _reply(rows[:pos] + edit + rows[pos + 2:], 4, rt.run, "X")
             event = dict(
                 run=rt.run,
                 arm=arm,

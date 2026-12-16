@@ -70,6 +70,25 @@ def _one(rows: list, kind: str) -> dict:
 def _reply(rows: list, seq: int, run: str, arm: str) -> tuple:
     group = [r for r in rows if r.get("seq") == seq]
     sent, done, sdk = (_one(group, k) for k in ("sent", "settled", "sdk"))
+    if any(r["kind"] == "http_receipt" for r in group):
+        # Legacy streams predate transport receipts. A receipt in a new stream
+        # must occur exactly once, before settlement, with matching metering.
+        receipt = _one(group, "http_receipt")
+        require(
+            group[:4] == [sent, receipt, done, sdk]
+            and receipt["http"] == 200
+            and receipt["status"] == "completed"
+            and receipt["model"] == done["model"]
+            and receipt.get("error") is None
+            and receipt.get("incomplete") is None
+            and receipt["usage"] == {
+                "input_tokens": done["input"],
+                "output_tokens": done["output"],
+                "total_tokens": done["input"] + done["output"],
+            },
+            "inconsistent transport receipt",
+        )
+        group = [sent, done, sdk, *group[4:]]
     require(
         group[:3] == [sent, done, sdk]
         and sdk["response"] == done["response"]
