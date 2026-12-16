@@ -492,10 +492,26 @@ class AssetManager:
         self.vlm_service = vlm_service
         self.blender_server = blender_server
         self.collision_client = collision_client
-        self.image_generator = create_image_generator(
-            backend=cfg.asset_manager.image_generation.backend,
-            config=cfg.asset_manager.image_generation,
-        )
+        from scenesmith.scene_expert.astra.provider import current as astra_current
+
+        runtime = astra_current()
+        if runtime is not None and runtime.mode == "astra":
+            # The private Responses deployment does not serve image generation.
+            # Preserve native HSSD retrieval and Blender views without instantiating
+            # an unrelated client. Never silently drop a configured generation path.
+            thin = cfg.asset_manager.router.strategies.thin_covering
+            if (
+                cfg.asset_manager.general_asset_source != "hssd"
+                or cfg.get("context_image_generation", {}).get("enabled", False)
+                or thin.get("generator", {}).get("enabled", False)
+            ):
+                raise ValueError("Astra requires retrieval without image generation")
+            self.image_generator = None
+        else:
+            self.image_generator = create_image_generator(
+                backend=cfg.asset_manager.image_generation.backend,
+                config=cfg.asset_manager.image_generation,
+            )
 
         # Create agent-specific subdirectories for organization.
         generated_assets_dir = self.output_dir / "generated_assets" / agent_type.value

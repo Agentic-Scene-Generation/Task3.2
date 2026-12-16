@@ -80,6 +80,52 @@ def isolated(monkeypatch):
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
 
 
+def test_native_hssd_stages_do_not_require_a_second_provider(tmp_path, monkeypatch):
+    """Construct the four native managers with no general API key or image client."""
+    from omegaconf import OmegaConf
+    from scenesmith.agent_utils import asset_manager
+    from scenesmith.agent_utils.room import AgentType
+    from scenesmith.scene_expert.astra.x_release import native_config
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("SCENEEXPERT_HSSD_DATA_DIR", str(tmp_path))
+    config = native_config()
+    sentinel = object()
+    monkeypatch.setattr(asset_manager, "create_image_generator", lambda **kw: sentinel)
+    rt = Runtime(Ledger(tmp_path / "asset.db", limits()), "offline", "X")
+
+    def build(cfg, stage=AgentType.FURNITURE):
+        return asset_manager.AssetManager(
+            logger=SimpleNamespace(output_dir=tmp_path),
+            vlm_service=None,
+            blender_server=None,
+            collision_client=None,
+            cfg=cfg,
+            agent_type=stage,
+        )
+
+    base = OmegaConf.create(config["furniture_agent"])
+    assert build(base).image_generator is sentinel
+    with rt.bind("offline", httpx.MockTransport(lambda req: pytest.fail("network"))):
+        for name, stage in (
+            ("furniture", AgentType.FURNITURE),
+            ("wall", AgentType.WALL_MOUNTED),
+            ("ceiling", AgentType.CEILING_MOUNTED),
+            ("manipuland", AgentType.MANIPULAND),
+        ):
+            manager = build(OmegaConf.create(config[name + "_agent"]), stage)
+            assert manager.hssd_client is not None and manager.image_generator is None
+        for path, value in (
+            ("asset_manager.general_asset_source", "generated"),
+            ("context_image_generation.enabled", True),
+            ("asset_manager.router.strategies.thin_covering.generator.enabled", True),
+        ):
+            changed = OmegaConf.create(config["furniture_agent"])
+            OmegaConf.update(changed, path, value)
+            with pytest.raises(ValueError, match="retrieval without image generation"):
+                build(changed)
+
+
 def test_native_designer_wire_matches_sdk_lookup(tmp_path):
     """Check the actual floor-plan tools before any network or renderer use."""
     from agents import Agent
