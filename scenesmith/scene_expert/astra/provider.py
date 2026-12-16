@@ -401,6 +401,21 @@ class Runtime:
             and (ident["stage"], ident["role"]) == ("furniture", "designer")
         ):
             extra["public_sha"] = self.donor_observation(body, sha(req.content))
+            if self.arm == "X" and os.environ.get("SCENERSI_B_READ_AUDIT") == "1":
+                from .dev_replay import pictures
+
+                try:
+                    views = pictures(body["input"])
+                    extra["public_views"] = digest(views[-2:])
+                except (
+                    TypeError,
+                    KeyError,
+                    ValueError,
+                    AttributeError,
+                    IndexError,
+                    OSError,
+                ):
+                    extra["public_views"] = None
         if not check_only and hasattr(self, "receiver_boundary"):
             self.receiver_boundary(self, ident, req.content)
         if not check_only and hasattr(self, "capture_dir"):
@@ -585,6 +600,28 @@ class Runtime:
                             before=(pre or {}).get(oid),
                             after=(post or {}).get(oid),
                         )
+                    # Only the opt-in X audit records interpreted native findings.
+                    # The tool's return and the model's history are untouched.
+                    extra = {}
+                    if (
+                        self.arm == "X"
+                        and hasattr(self, "cold_grant")
+                        and os.environ.get("SCENERSI_B_READ_AUDIT") == "1"
+                    ):
+                        from .action_effect import READS, signal
+
+                        if name in READS:
+                            try:
+                                extra["read_signal"] = signal(name, value)
+                            except (
+                                ValueError,
+                                TypeError,
+                                KeyError,
+                                AttributeError,
+                                IndexError,
+                                OSError,
+                            ):
+                                extra["read_signal"] = None
                     witness(
                         self,
                         "runner",
@@ -593,6 +630,7 @@ class Runtime:
                         seq=seq,
                         feedback_sha=self.results[cid],
                         native=native,
+                        **extra,
                     )
                 with self.ledger.transaction() as db:
                     self.ledger.log(
