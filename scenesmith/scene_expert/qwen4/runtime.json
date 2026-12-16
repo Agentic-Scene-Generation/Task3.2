@@ -26,20 +26,26 @@
     }
   },
   "dependencies": {
-    "libgomp.so.1": "92da9020425dac4bac9737cc8f5f74d9df382e349a4514415e897e5f6740da9c",
-    "libcudart.so.13": "96c42e418cec19054186b9429c321603cc190bf26a18104e19408117a2a817b0",
-    "libcublas.so.13": "e70f38efabe986acd5eb683497c62f0f1730a6176ee291d9d24c6e339d1fbf86",
-    "libcuda.so.1": "f27223c58d4c0d2ead3c2d747eb30a530c449f89c42e16b23e9bef04f3e6dc2e",
-    "libnccl.so.2": "9429e7f8bd83508fd1dc7d94945bb9a1ac68ad1bc41cf0d222f45ba3e3658da2",
-    "libssl.so.3": "091d763cd9b90610062aa6bad6350922d1e97886e5ee242aca617140bf3db631",
-    "libcrypto.so.3": "801de193ceab2e1a7ee297cfbe3405052a17ad063a7fa6dfa059e43a9678df1d",
+    "libllama-server-impl.so": "f2fff3bd3273fa609c4933cc9f9abed03a361c169a7f7e3a4fbafd4b54cde7d5",
     "libstdc++.so.6": "41c4cd10be11160dec736958a59eb0553357ad77008e9ba56250d4fd8698b8ec",
-    "libm.so.6": "ac249473c77a5144617e1d3124bf4db5464eaf997be752eb75848cba6fc31bef",
     "libgcc_s.so.1": "39c9bb846d8491ec41e89b7d34b824e7b6e7ff37d7b9de549305a15c2f7a6cf7",
     "libc.so.6": "bc1a1b62cb2b8d8c8d73e62848016d5c1caa22208081f07a4f639533efee1e4a",
+    "libllama-common.so.1": "d423c1c89b14ed4059c78ea9fdf2e433a3347fe9b3d0123f0d7c86280a9511e9",
+    "libmtmd.so.1": "5048c62078ee490fee5928a998d5905e333e7710c7d0d95b01a797228d30baf0",
+    "libllama.so.1": "550612fbd7f137c184c920806d881757b969cd368ded74ea690f18f8ffbb0ef9",
+    "libggml.so.1": "48559b193bb3f8f2038331b84915a1eaa216db1a522fd18cc85fc660dc63bfe5",
+    "libggml-base.so.1": "cf1f33dd4b588357d83cad8ce2b2e368c2345ff14567d0b61d36de20f666f4eb",
+    "libm.so.6": "ac249473c77a5144617e1d3124bf4db5464eaf997be752eb75848cba6fc31bef",
+    "libggml-cpu.so.1": "82fc5dd8f3f0bcbb5fb9cf6fc0988b996702ee92cc4deda1e53f8bc27312c72b",
+    "libggml-cuda.so.1": "bde8c07a4eccb636cac2838572181dc5da3ffc05ab3005dfe373d61a97d296b2",
+    "libgomp.so.1": "92da9020425dac4bac9737cc8f5f74d9df382e349a4514415e897e5f6740da9c",
+    "libcudart.so.12": "8774224f5b11a73b15d074a3fcce7327322c5c4cfdfd924d6a826779eec968fe",
+    "libcublas.so.12": "4cc45526449a95d3985389785e985b7832460ea3db178bc9e9963be2111fbee8",
+    "libcublasLt.so.12": "44a813aa2da08830f9083f81d0eb73f1ae4052a4d9b0b0de480a8f6cd9eb3078",
+    "libcuda.so.1": "f27223c58d4c0d2ead3c2d747eb30a530c449f89c42e16b23e9bef04f3e6dc2e",
+    "libnccl.so.2": "9429e7f8bd83508fd1dc7d94945bb9a1ac68ad1bc41cf0d222f45ba3e3658da2",
     "libdl.so.2": "ca43dbefb5f6c5d8ff88e5cbc9e37f290dc450d757ff0984ae9a9b32c6c418a9",
     "libpthread.so.0": "fdfd7d83a335ba12bd73e857f95a798dae0355f37935231966fd088647978e23",
-    "librt.so.1": "d1754cc6d9aabb21770c13635917378ff38e4a7591740e0930b578f23ab90914",
-    "libcublasLt.so.13": "656298c804f5adbb0df930545c17911b9584ab4e5101c0eeb65d1fe881d880f8"
+    "librt.so.1": "d1754cc6d9aabb21770c13635917378ff38e4a7591740e0930b578f23ab90914"
   }
 }

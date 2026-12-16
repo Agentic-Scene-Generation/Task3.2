@@ -32,6 +32,7 @@ FIELDS = (
 
 
 def _db(path: Path, *, campaign: bool = False) -> list:
+    require(path.is_file(), "missing journal")
     require(
         path.resolve() == path
         and path.is_file()
@@ -53,16 +54,37 @@ def _db(path: Path, *, campaign: bool = False) -> list:
         ]
 
 
-def reconcile(rows: list, book: dict, *, campaign: str) -> None:
+def reconcile(
+    rows: list, book: dict, *, campaign: str, live: dict | None = None
+) -> None:
     """Recompute serial request consumption before examining any execution evidence."""
+    prices = None
+    if live is not None:
+        from ..astra.campaign_budget import Campaign
+
+        spec = Campaign.model_validate(live["campaign"])
+        prices = spec.prices
+        require(
+            spec.mode == "prefix_pair"
+            and digest(spec.model_dump()) == campaign
+            and prices.currency == "USD"
+            and book["currency"] == prices.currency
+            and book["units_per_currency"] == prices.units_per_currency
+            and book["actual_cost_units"] is None,
+            "unverified real campaign",
+        )
+    else:
+        require(
+            book["actual_cost_units"] == 0
+            and (book["currency"], book["units_per_currency"]) == ("test", 100),
+            "fixture only",
+        )
     require(
         rows[0]["kind"] == "open"
         and rows[0]["pin"] == campaign == book["campaign"]
         and digest(rows) == book["chain"]
         and book["pending_unknown"] == book["pending_cost"] == 0
         and book["stopped"] is False
-        and book["actual_cost_units"] == 0
-        and (book["currency"], book["units_per_currency"]) == ("test", 100)
         and set(book["arms"]) == set("XYMP"),
         "accounting scope",
     )
@@ -74,6 +96,17 @@ def reconcile(rows: list, book: dict, *, campaign: str) -> None:
             rows[offset]["kind"] == "start" and rows[offset]["arm"] == arm,
             "campaign order",
         )
+        if live is not None:
+            win = rows[offset]["window"]
+            require(
+                win == live["windows"][arm]
+                and win["arm"] == arm
+                and win["run"] == spec.segments[arm].run
+                and win["job"]
+                and win["worker"]
+                and win["allocation"],
+                "foreign allocation",
+            )
         offset += 1
         totals = dict(requests=0, input=0, cached=0, output=0, cost=0, closed=True)
         while offset < len(rows) and rows[offset]["kind"] == "sent":
@@ -117,7 +150,21 @@ def reconcile(rows: list, book: dict, *, campaign: str) -> None:
                 + 3 * charge["cached"]
                 + 4 * charge["output"]
             )
-            require(charge["cost"] == (units + 9) // 10 + 1, "fixture tariff mismatch")
+            if prices is None:
+                require(
+                    charge["cost"] == (units + 9) // 10 + 1, "fixture tariff mismatch"
+                )
+            else:
+                billed = (
+                    (charge["input"] - charge["cached"]) * prices.input_price
+                    + charge["cached"] * prices.cached_price
+                    + charge["output"] * prices.output_price
+                )
+                require(
+                    charge["cost"]
+                    == (billed + prices.block - 1) // prices.block + prices.extras,
+                    "campaign charge drift",
+                )
             totals["requests"] += 1
             offset += 3
         require(
@@ -132,14 +179,58 @@ def reconcile(rows: list, book: dict, *, campaign: str) -> None:
     require(offset == len(rows) and charges == book["charges"], "charge list mismatch")
 
 
-def read(root: Path, pin: str) -> tuple:
+def read(root: Path, pin: str, live: dict | None = None) -> tuple:
     """Read pinned review and its private prestate, raw messages and closed ledgers."""
     from ..astra.dev_replay import pictures
 
     require(root.is_absolute() and root.resolve() == root, "root redirected")
 
+    # Only this frozen synthetic rehearsal separated the review from its journals.
+    split = pin == "4c708432a5b935165271f0a57a388596e3a7ffe4a1090272e7fc14435c1c828e"
+    if live is not None:
+        require(
+            not split
+            and live["scope"] == "worker.prefix.readonly.v1"
+            and live["evidence_sha256"] == pin
+            and live["private_audit"] is True
+            and live["training"] is False,
+            "unauthorized live scope",
+        )
+        ledger = Path(live["ledger_root"])
+        require(
+            ledger.is_absolute()
+            and ledger.resolve() == ledger
+            and ledger.name == live["campaign"]["campaign_id"]
+            and root.name == live["windows"]["P"]["run"],
+            "foreign ledger or export",
+        )
+    if split:
+        from .contract import PROJECT
+
+        base = PROJECT / "tmp/local_only/b_prefix_1216_1247"
+        require(
+            root == base / "checked/outputs/scenersi/b_prefix_access_1216",
+            "foreign split review",
+        )
+        fixture = base / "combined_1_cases/test_native_access_order0"
+
     def data(name: str) -> bytes:
         p = root / name
+        if live is not None and name.startswith("private/"):
+            if name in ("private/point.json", "private/baseline.json"):
+                p = ledger / "Y" / name
+            else:
+                arm = name[8]
+                require(arm in ("M", "P"), "foreign arm")
+                p = root.parent / live["windows"][arm]["run"] / name
+        if split and name.startswith("private/"):
+            if name in ("private/point.json", "private/baseline.json"):
+                p = fixture / "access/Y" / name
+            else:
+                require(
+                    name.startswith(("private/M", "private/P")), "unknown fixture path"
+                )
+                p = fixture / "access_pair" / name[8:]
         require(
             p.resolve() == p and p.is_file() and p.stat().st_size < 96 * 2**20,
             "unsupported input",
@@ -150,7 +241,7 @@ def read(root: Path, pin: str) -> tuple:
     require(sha(raw) == pin, "external evidence digest")
     idx = parse(raw)
     require(
-        idx["synthetic"] is True
+        idx["synthetic"] is (live is None)
         and idx["training"] is False
         and idx["official_test"] is False
         and idx["purpose"] == "development_only"
@@ -169,7 +260,7 @@ def read(root: Path, pin: str) -> tuple:
     book = parse(reviewed("accounting.json"))
     require(
         report["schema_version"] == "scenersi.b.decision_audit.v1"
-        and report["synthetic"] is True
+        and report["synthetic"] is (live is None)
         and report["training"] is False
         and report["official_test"] is False
         and report["purpose"] == "development_only"
@@ -177,17 +268,47 @@ def read(root: Path, pin: str) -> tuple:
         and all(report[k] == book[k] for k in ("currency", "units_per_currency")),
         "audit scope",
     )
-    journals = root / "private/journals"
+    journals = fixture / "access" if split else root / "private/journals"
+    if live is not None:
+        journals = ledger
+        require(
+            sha(audit) == live["audit_sha256"]
+            and sha((ledger / "runtime.json").read_bytes()) == live["runtime_sha256"],
+            "wrong live originals",
+        )
     campaign = _db(journals / "campaign.db", campaign=True)
-    reconcile(campaign, book, campaign=report["campaign_sha256"])
+    reconcile(campaign, book, campaign=report["campaign_sha256"], live=live)
     baseline = data("private/baseline.json")
     b = data("private/point.json")
+    if split:
+        require(
+            sha(b)
+            == "488d53d437a4de2f6f627d23f1d5c253a0720e76f56366d8910b3fe9ad7edf16",
+            "fixture point drift",
+        )
     point = parse(b)
     room = Path(point["room"])
+    if live is not None:
+        require(
+            sha(b) == live["point_sha256"]
+            and sha(baseline) == live["baseline_sha256"]
+            and point["image_policy"]
+            == dict(engine="EEVEE", resolution=1536, samples=4, views=["top", "side"])
+            and all(min(im["size"]) >= 1536 for im in point["images"]),
+            "live inputs changed",
+        )
     require(
         room.is_absolute()
         and room.resolve() == room
-        and room.is_relative_to(root / "private")
+        and (
+            room.is_relative_to(ledger / "Y")
+            if live is not None
+            else (
+                room == fixture / "second"
+                if split
+                else room.is_relative_to(root / "private")
+            )
+        )
         and canonical(point["request"]) == baseline
         and point["session"] == point["request"]["input"]
         and point["tools"] == point["request"]["tools"]
@@ -200,6 +321,11 @@ def read(root: Path, pin: str) -> tuple:
     items = {}
     for arm in "PM":
         row = report["arms"][arm]
+        if split:
+            require(
+                parse((journals / f"{arm}.json").read_bytes()) == row,
+                "fixture ledger drift",
+            )
         item = parse(data(f"private/{arm}.json"))
         rows = _db(journals / arm / "wire.db")
         wire = data(f"private/{arm}/request.json")
@@ -226,7 +352,12 @@ def read(root: Path, pin: str) -> tuple:
             and row["arm"] == arm
             and row["terminal"] is None
             and row["retention"] == "private_audit"
-            and row["job_id"] is row["worker_id"] is None
+            and (
+                (row["job_id"] is row["worker_id"] is None)
+                if live is None
+                else [row["job_id"], row["worker_id"], row["run_id"]]
+                == [live["windows"][arm][k] for k in ("job", "worker", "run")]
+            )
             and row["pre_sha256"] == pre
             and row["point_sha256"] == sha(b)
             and row["baseline_sha256"] == sha(baseline)
@@ -257,7 +388,14 @@ def read(root: Path, pin: str) -> tuple:
         ]
         require(proof == sha(canonical(row)), "campaign seal")
         arms[arm] = Capture(
-            wire, reply, tuple(rows), pre, None, row["run_id"], None, None
+            wire,
+            reply,
+            tuple(rows),
+            pre,
+            None,
+            row["run_id"],
+            row["job_id"],
+            row["worker_id"],
         )
         items[arm] = item
     pair = paired_receipt(
@@ -268,7 +406,8 @@ def read(root: Path, pin: str) -> tuple:
         tools=point["tools"],
         limit=point["budget"]["per_output"],
         manifest=pin,
-        synthetic=True,
+        windows=live["windows"] if live is not None else None,
+        synthetic=live is None,
     )
     for arm, r in pair["arms"].items():
         row = report["arms"][arm]
@@ -369,6 +508,15 @@ async def replay(scratch: Path, point: dict, record: Capture, item: dict) -> str
     from ..slow_memory.repair_index import snapshot
 
     room = Path(point["room"])
+    if live is not None:
+        require(
+            sha(b) == live["point_sha256"]
+            and sha(baseline) == live["baseline_sha256"]
+            and point["image_policy"]
+            == dict(engine="EEVEE", resolution=1536, samples=4, views=["top", "side"])
+            and all(min(im["size"]) >= 1536 for im in point["images"]),
+            "live inputs changed",
+        )
     frame = point["before"]
     state = frame["state"]
     for obj in [state["room_geometry"] or {}, *state["objects"].values()]:
@@ -459,7 +607,16 @@ def main() -> None:
     """Recheck P then M in new disconnected processes and release a single audit receipt."""
     disconnect()
     root, pin, out, *child = sys.argv[1:]
-    audit, point, arms, items = read(Path(root), pin)
+    args = []
+    live = None
+    if child and child[0] == "--live-review":
+        args, child = child[:3], child[3:]
+        _, path, signature = args
+        raw = Path(path).read_bytes()
+        require(sha(raw) == signature, "external reviewer pin")
+        live = parse(raw)
+        require(isinstance(live, dict), "missing real review")
+    audit, point, arms, items = read(Path(root), pin, live)
     if child:
         (arm,) = child
         with tempfile.TemporaryDirectory() as scratch:
@@ -472,7 +629,17 @@ def main() -> None:
         for arm in "PM":
             target = Path(scratch) / arm
             subprocess.run(
-                [sys.executable, "-B", "-m", __spec__.name, root, pin, target, arm],
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    __spec__.name,
+                    root,
+                    pin,
+                    target,
+                    *args,
+                    arm,
+                ],
                 check=True,
                 timeout=240,
                 close_fds=True,
@@ -482,13 +649,13 @@ def main() -> None:
             result[arm] = dict(
                 {k: items[arm]["action"][k] for k in FIELDS}, replay=reply["status"]
             )
-    require(read(Path(root), pin)[0] == audit, "source drift")
+    require(read(Path(root), pin, live)[0] == audit, "source drift")
     with Path(out).open("x") as f:
         json.dump(
             dict(
                 schema_version="scenersi.worker.decision_replay.v1",
                 audit_sha256=audit,
-                synthetic=True,
+                synthetic=live is None,
                 training=False,
                 arms=result,
             ),

@@ -77,10 +77,12 @@ from .service import (
 )
 
 TREE = Path(__file__).resolve().parents[3]
-CALIBRATION_370_PLAN_SHA = (
+from . import calibration
+CALIBRATION_370_PLAN_SHA = calibration.PLAN
+LEGACY_370_PLAN_SHA = (
     "78bc7257c3f4c0cc8896e64d14895ff85db3f190ad6b7f6a6b1e35e48643807a"
 )
-PROBE_SCHEMA = "scenersi.qwen4.long_probe.v2"
+PROBE_SCHEMA = "scenersi.qwen4.long_probe.v3"
 PROBE_SCOPES = {
     "structured_history": "q8_long_history_probe",
     "view_order": "q8_view_order_probe",
@@ -1567,7 +1569,7 @@ def inspect_dependencies(*, hash_weights: bool = False) -> dict[str, Any]:
         frozen_370_status.update(
             plan_sha256=file_sha(plan_file) if plan_file.is_file() else None,
             plan_matches_pin=(
-                file_sha(plan_file) == CALIBRATION_370_PLAN_SHA
+                file_sha(plan_file) == LEGACY_370_PLAN_SHA
                 if plan_file.is_file()
                 else False
             ),
@@ -1720,14 +1722,7 @@ def admit_probe(
     allocation: dict[str, Any],
 ) -> None:
     """Require an approved 370 receipt PLUS fresh PI approval and ACP allocation."""
-    cal_receipt = _read_json(_verified_file(root, plan["calibration_370_receipt"]))
-    require(
-        cal_receipt.get("scope") == "q8_370_calibration_review"
-        and cal_receipt.get("approved") is True
-        and bool(str(cal_receipt.get("reviewer", "")).strip())
-        and cal_receipt.get("calibration_plan_sha256") == CALIBRATION_370_PLAN_SHA,
-        "original 370 short service calibration must pass before long-history or view-order probe",
-    )
+    calibration.verify(root,plan)
     require(
         approval.get("approved") is True
         and approval.get("training_authorized") is False
@@ -1870,7 +1865,7 @@ def verify_probe_task(
     )
 
 
-def _probe_inputs(plan: dict) -> tuple:
+def _probe_inputs(plan: dict, *, metrics:dict|None=None) -> tuple:
     """Verify the actual selected source, images and context before opening a service."""
     from scenesmith.scene_expert.group_census import SOURCE, official_rows, row_sha256
 
@@ -1922,6 +1917,8 @@ def _probe_inputs(plan: dict) -> tuple:
         proc,
     )
     require(budget["exact_processor_count"], "processor required")
+    if metrics is not None:
+        metrics.update(budget)
     return urls, hashes, row, events, proc
 
 
@@ -2117,9 +2114,13 @@ def main() -> None:
     )
     require(not output.exists() and not log.exists(), "probe run ID already consumed")
     require(shutil.disk_usage(TREE).free >= FREE, "output reserve exhausted")
-    dependencies()
+    history,request=calibration.verify(TREE,plan)
+    processor=plan.get("processor_path","q4_processor/tokenizer-compat")
+    require(processor=="q4_processor/tokenizer-compat","unreviewed processor path")
+    native=calibration.native_check(TREE/processor,history,request)
     if args.action == "preflight":
-        _probe_inputs(plan)
+        budget={}
+        _probe_inputs(plan,metrics=budget)
         check_files(ROOT, bundle())
         print(
             json.dumps(
@@ -2127,7 +2128,7 @@ def main() -> None:
                     "plan_sha256": plan_sha,
                     "mode": plan["mode"],
                     "launch": False,
-                    "requires_370_pass_first": True,
+                    "calibration_verified": True,"budget":budget,"native":native,"weights_verified":True,
                 }
             )
         )

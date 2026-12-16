@@ -63,6 +63,7 @@ class ThinkingDirectivesTest(unittest.TestCase):
                     {"chat_template_kwargs": {
                         "reasoning_effort": "off" if effort == "none" else effort,
                         "preserve_thinking": True,
+                        **({"enable_thinking": False} if effort in ("none","off") else {}),
                     }},
                 )
 

@@ -15,9 +15,11 @@ from scenesmith.agent_utils.thinking import chat_template_kwargs_from_effort
 BASE = Path("/mnt/afs/task3_2/L202500276_lwz")
 ROOT = BASE / "models/Qwen4-35B-A3B-GGUF-Q8_0"
 PROJECT = BASE / "projects/Task3.2-dev_lwz_pre_merge_v2"
-SERVER = Path("/mnt/afs/task3_2/share_scripts/llama.cpp/llama-server")
-CUDA = PROJECT / ".venv_dpo/lib/python3.11/site-packages/nvidia/cu13/lib"
-SERVER_SHA = "d32777f43edd6ef7fac8a957bc6b46df1ed39d1d887c10186f695e63c4b9c128"
+SERVER = BASE / "tools/qwen4/b13358-e126b7aa-sm90/llama-server"
+RUNTIME_SHA = "d8b1447e426bb67b2399ff9fe03cd138c9abf5b90b5cf9a8a30618528c799f9e"
+EFFECTIVE_SHA = "32f281fe8dda4d01939d4e09d77804c507b5217f341525ec1b1e495638e9c64b"
+CUDA = Path("/usr/local/cuda/lib64")
+SERVER_SHA = "e126b7aa5036b8163ada502c8f9aad150e094d453599cb7288ddf22ea722404b"
 TEMPLATE_SHA = "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
 BUNDLE_SHA = "efb58a49f05fa841f6455eaf1c5cf56951fe790f5b94a18f8258b3a75ea1452c"
 SCHEMA = "scenersi.qwen4.inference.v1"
@@ -155,8 +157,18 @@ def check_files(root: Path, spec: dict) -> dict:
 
 def profile() -> dict:
     """Immutable profile shared by the launcher, wire receipts and pairing audit."""
+    require(
+        file_sha(Path(__file__).with_name("runtime.json")) == RUNTIME_SHA,
+        "unreviewed runtime profile",
+    )
     return {
         "schema": SCHEMA,
+        "engine": "b13358-08c00f2be",
+        "effective_template_sha256": EFFECTIVE_SHA,
+        "role_kwargs": {
+            k: chat_template_kwargs_from_effort(k, ALIAS)["chat_template_kwargs"]
+            for k in ("none", "off", "low", "high", "xhigh")
+        },
         "alias": ALIAS,
         "model_root": str(ROOT),
         "bundle_sha256": BUNDLE_SHA,
@@ -252,7 +264,12 @@ def check_service(models: dict, props: dict, adapters: list) -> None:
         [m["id"] for m in models["data"]] == [ALIAS] and adapters == [],
         "model or adapter mismatch",
     )
-    require(sha(props["chat_template"].encode()) == TEMPLATE_SHA, "template mismatch")
+    # b13358 lexer removes exactly one final LF. Keep raw GGUF and server pins separate.
+    effective = props["chat_template"].encode()
+    require(
+        sha(effective) == EFFECTIVE_SHA and sha(effective + b"\n") == TEMPLATE_SHA,
+        "template mismatch",
+    )
     require(
         props["default_generation_settings"]["n_ctx"] == 32768
         and props["total_slots"] == 1

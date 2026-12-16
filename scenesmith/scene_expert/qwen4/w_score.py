@@ -51,7 +51,7 @@ def capability(processor: Path) -> dict:
 
     def symbols(*flags: str) -> list[str]:
         output = subprocess.check_output(
-            ["nm", *flags, "--defined-only", str(q.SERVER)], text=True
+            ["nm", *flags, "--defined-only", str(q.SERVER.parent/"libllama.so")], text=True
         )
         return sorted(
             {line.split()[-1] for line in output.splitlines() if line.strip()} & NAMES
@@ -66,6 +66,7 @@ def capability(processor: Path) -> dict:
         profile=q.profile(),
         tensors=parts,
         weights_check="size_and_header_only",
+        symbol_source="libllama.so",
         static=symbols(),
         dynamic=symbols("-D"),
         adjacent=sorted(adjacent),
@@ -75,7 +76,7 @@ def capability(processor: Path) -> dict:
         native_interface_verified=False,
         http_scores_verified=False,
         bias_verified=False,
-        calibration_370="not_run",
+        calibration_370="not_checked_here",
         training_authorized=False,
     )
 

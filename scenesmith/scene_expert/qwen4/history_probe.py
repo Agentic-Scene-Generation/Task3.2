@@ -58,7 +58,7 @@ def _intent(turn: int) -> dict:
         "model": ALIAS,
         **({"tool_choice": "auto"} if turn == 0 else {}),
         "tools": [{"type": "function", "function": function}],
-        "chat_template_kwargs": {"reasoning_effort": "off", "preserve_thinking": True},
+        "chat_template_kwargs": {"reasoning_effort": "off", "preserve_thinking": True, "enable_thinking": False},
     }
 
 

@@ -40,6 +40,21 @@ def record(path: Path, value: dict) -> None:
         json.dump(value, stream, ensure_ascii=False, allow_nan=False)
 
 
+def first_fault(raw: bytes) -> str:
+    """Expose only a fixed classification, never server text, prompts or image bytes."""
+    for line in raw.lower().splitlines():
+        for phrase, label in (
+            (b"unknown pre-tokenizer", "unsupported_pre_tokenizer"),
+            (b"conflicting thinking settings", "thinking_conflict"),
+            (b"out of memory", "memory_exhausted"),
+            (b"invalid type for", "template_argument_type"),
+            (b"error while loading shared libraries", "library_load"),
+        ):
+            if phrase in line:
+                return label
+    return "unclassified"
+
+
 def environment() -> dict:
     """Remove inherited model, transport, credentials and loader overrides."""
     env = {
@@ -58,9 +73,7 @@ def environment() -> dict:
             "LD_LIBRARY_PATH",
         }
     }
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(
-        filter(None, [str(CUDA), env.get("LD_LIBRARY_PATH")])
-    )
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(SERVER.parent), str(CUDA)])
     env.update(
         PYTHONNOUSERSITE="1",
         PYTHONDONTWRITEBYTECODE="1",
@@ -74,6 +87,9 @@ def environment() -> dict:
 
 def dependencies() -> dict[Path, tuple]:
     """Reject a binary, CUDA dependency or library set outside this profile."""
+    from .contract import profile
+
+    profile()
     require(file_sha(SERVER) == SERVER_SHA, "unreviewed llama-server")
     expected = json.loads(Path(__file__).with_name("runtime.json").read_bytes())[
         "dependencies"
@@ -191,10 +207,11 @@ def owned_service(
             seen = set()
             next_poll = started
             while True:
-                require(
-                    server.poll() is None and time.monotonic() < started + 600,
-                    "server failed or timed out loading Q8",
-                )
+                if server.poll() is not None or time.monotonic() >= started + 600:
+                    cause = first_fault((log / "model.log").read_bytes())
+                    raise ValueError(
+                        f"Q8 load failed exit={server.returncode} cause={cause} runtime={session['runtime_sha256']}"
+                    )
                 seen.update(_observe(proc.pid, set(stamps)))
                 if time.monotonic() >= next_poll:
                     next_poll = time.monotonic() + 1
@@ -285,6 +302,8 @@ def gateway(
             nonlocal ordinal
             start = time.monotonic()
             acquired = slot.acquire(blocking=False)
+            upstream = None
+            response_bytes = b""
             rid = self.headers.get("X-SceneExpert-request-id", "")
             try:
                 require(
@@ -320,7 +339,8 @@ def gateway(
                 result = client.post(
                     self.path, content=raw, headers={"Content-Type": "application/json"}
                 )
-                data = result.content
+                upstream = result.status_code
+                data = response_bytes = result.content
                 with (journal / f"{rid}.response.bin").open("xb") as stream:
                     stream.write(data)
                 require(verify() == service_sha, "service changed during request")
@@ -359,6 +379,13 @@ def gateway(
                     journal / f"{uuid4().hex}.failure.json",
                     {
                         "failure": type(exc).__name__,
+                        "upstream_http": upstream,
+                        "gateway_http": status,
+                        "cause": first_fault(response_bytes),
+                        "runtime_sha256": session["runtime_sha256"],
+                        "response_sha256": (
+                            sha(response_bytes) if upstream is not None else None
+                        ),
                         "elapsed": time.monotonic() - start,
                         "request_id": (
                             rid if re.fullmatch("[a-f0-9]{32}", rid) else None

@@ -39,6 +39,7 @@ def paired_receipt(
     limit: int,
     manifest: str,
     synthetic: bool = False,
+    windows: dict | None = None,
 ) -> dict:
     """Bind both choices to independently supplied Y bytes, authorized slots and registry.
 
@@ -47,7 +48,7 @@ def paired_receipt(
     """
     import re
 
-    require(synthetic is True, "offline evidence only")
+    require(synthetic is (windows is None), "missing independent allocation")
     require(
         set(captures) == set(slots) == {"M", "P"}
         and slots["M"] != slots["P"]
@@ -113,7 +114,16 @@ def paired_receipt(
         sent, settled, sdk = events
         require(
             record.run
-            and record.job is record.worker is None
+            and (
+                (record.job is record.worker is None)
+                if synthetic
+                else (
+                    record.job
+                    and record.worker
+                    and (record.run, record.job, record.worker)
+                    == tuple(windows[arm][k] for k in ("run", "job", "worker"))
+                )
+            )
             and sent["arm"] == arm
             and sent["run"] == record.run
             and sent["stage"] == "furniture"

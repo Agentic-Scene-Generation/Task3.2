@@ -752,7 +752,13 @@ class TestLongProbeGuard(unittest.TestCase):
                 "gpu_count": 1,
                 "hard_limit_sec": 3600,
             }
-            admit_probe(root, plan, plan_sha, approval, allocation)
+            # A fabricated reviewer name and even a matching plan ID are insufficient.
+            with self.assertRaises(ValueError):
+                admit_probe(root, plan, plan_sha, approval, allocation)
+            with patch("scenesmith.scene_expert.qwen4.long_probe.calibration.verify"):
+                admit_probe(root,plan,plan_sha,approval,allocation)
+                with self.assertRaises(ValueError):
+                    admit_probe(root,plan,plan_sha,dict(approval,approved=False),allocation)
 
             # Unapproved 370 receipt must block post-370 probe admission.
             bad_cal = dict(good_cal, approved=False)

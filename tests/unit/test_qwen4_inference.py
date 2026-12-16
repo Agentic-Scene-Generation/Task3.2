@@ -139,15 +139,19 @@ class ContractTest(unittest.TestCase):
     def test_legacy_service_alias_template_and_adapter(self):
         models = {"data": [{"id": q.ALIAS}]}
         props = {
-            "chat_template": "fixture",
+            "chat_template": Path(__file__).with_name("qwen4_effective.jinja").read_bytes().decode(),
             "total_slots": 1,
             "modalities": {"vision": True},
             "default_generation_settings": {"n_ctx": 32768},
         }
-        with patch.object(q, "TEMPLATE_SHA", q.sha(b"fixture")):
+        with self.subTest(runtime="b13358"):
             q.check_service(models, props, [])
             for bad in (
                 {"chat_template": "old"},
+                {"chat_template": props["chat_template"]+"\n"},
+                {"chat_template": props["chat_template"]+" "},
+                {"chat_template": props["chat_template"][:-1]},
+                {"chat_template": props["chat_template"].replace("user","User",1)},
                 {"modalities": {"vision": False}},
                 {"default_generation_settings": {"n_ctx": 4096}},
             ):

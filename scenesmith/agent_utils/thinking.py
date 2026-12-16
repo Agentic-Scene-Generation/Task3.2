@@ -79,6 +79,7 @@ def chat_template_kwargs_from_effort(
             "chat_template_kwargs": {
                 "reasoning_effort": value,
                 "preserve_thinking": True,
+                **({"enable_thinking": False} if value == "off" else {}),
             }
         }
     if is_qwen38_model(model):
