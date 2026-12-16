@@ -53,11 +53,36 @@ def inspect_decision(
         check(costs[label] == arm.cost_units, "decision cost")
     check((worker is None) == (pins.worker is None), "missing replay")
     if worker is not None:
-        check(digest(worker) == pins.worker, "replay digest")
+        check(
+            len(worker) <= 1_048_576 and digest(worker) == pins.worker, "replay digest"
+        )
         _check_replay(raw, worker)
     else:
         check(pair.synthetic, "unverified real replay")
+    reviewed = {}
+    for label, arm in pair.arms.items():
+        status = "structure_only"
+        if worker is not None:
+            status = "replay_verified" if arm.executed else "selection_only"
+        reviewed[label] = dict(
+            status=status,
+            missing_reason=arm.missing_reason,
+            executed=arm.executed,
+            post_sha256=arm.post_sha256 if status == "replay_verified" else None,
+            receipt_sha256=arm.receipt_sha256 if status == "replay_verified" else None,
+            physical_effect=None,
+        )
+    # A post-state digest distinguishes states but contains no measured outcome.
+    both = all(a["status"] == "replay_verified" for a in reviewed.values())
     return dict(
+        arms=reviewed,
+        both_replayed=both,
+        same_post=(
+            reviewed["M"]["post_sha256"] == reviewed["P"]["post_sha256"]
+            if both
+            else None
+        ),
+        physical_difference=None,
         export=pins.export,
         status="structure_only" if worker is None else "audited",
         synthetic=pair.synthetic,
@@ -77,6 +102,7 @@ def _check_replay(raw: bytes, worker: bytes) -> None:
         and proof["audit_sha256"] == digest(raw)
         and proof["synthetic"] is pair["synthetic"]
         and proof["training"] is False
+        and isinstance(proof["arms"], dict)
         and set(proof["arms"]) == {"M", "P"},
         "replay scope",
     )
@@ -96,8 +122,9 @@ def _check_replay(raw: bytes, worker: bytes) -> None:
                 "executed",
             )
         }
+        expected_status = "verified" if arm["executed"] else "unknown"
         check(
-            replay == dict(expected, replay="verified")
+            replay == dict(expected, replay=expected_status)
             and replay["executed"] is arm["executed"],
             "unverified branch",
         )
