@@ -78,7 +78,10 @@ def limits(campaign: str) -> dict[str, Segment]:
     cold = {
         "task_compiler": 2,
         "global_planner": 10,
-        "designer": 256,
+        # VLMService makes independent furniture/context selections before
+        # the small-object designer runs. Keep the total cold cap unchanged.
+        "scene_analyzer": 16,
+        "designer": 240,
         "critic": 64,
         "planner": 64,
         "summary": 12,

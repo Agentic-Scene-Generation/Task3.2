@@ -161,6 +161,52 @@ def test_native_designer_wire_matches_sdk_lookup(tmp_path):
         runtime.wrap_tools(agent.clone(tools=raw + [floor.tools["add_door"]]), None)
 
 
+def test_cold_release_admits_native_scene_analyzer(tmp_path):
+    """Exercise both small-object selections through the real B request hook."""
+    from scenesmith.agent_utils.vlm_service import VLMService
+    from scenesmith.scene_expert.astra import x_release
+
+    segments = x_release.limits("offline_roles")
+    for arm in ("X", "Y"):
+        assert sum(segments[arm].roles.values()) == 408
+        assert segments[arm].roles["scene_analyzer"] == 16
+    for arm in ("M", "P"):
+        assert segments[arm].roles == {"designer": 1}
+    segment = segments["X"]
+    budget = limits()
+    budget.update(roles=segment.roles, per_output=segment.per_output, cost=500000)
+    budget["output"] = segment.per_output * 2
+    ledger = Ledger(tmp_path / "analyzer.db", budget)
+    runtime = Runtime(ledger, segment.run, "X")
+    seen = []
+
+    def wire(req):
+        body = parse(req.content)
+        assert body["text"]["format"] == {"type": "json_object"}
+        seen.append(body)
+        return httpx.Response(200, json=response(len(seen)))
+
+    with runtime.bind("fake", httpx.MockTransport(wire)):
+        service = VLMService(stage="manipuland")
+        for event in ("select_furniture", "select_context_furniture"):
+            text = service.create_completion(
+                model=MODEL,
+                messages=[{"role": "user", "content": "Return a JSON object."}],
+                reasoning_effort="medium",
+                verbosity="low",
+                response_format={"type": "json_object"},
+                event=event,
+            )
+            assert parse(text) == {"ok": True}
+    with ledger.transaction() as db:
+        entries = ledger.records(db)
+    assert len(seen) == 2
+    assert [(r["stage"], r["role"]) for r in entries if r["kind"] == "sent"] == [
+        ("manipuland", "scene_analyzer")
+    ] * 2
+    assert sum(r["kind"] == "settled" for r in entries) == 2
+
+
 def test_strict_compiler_uses_only_generated_fields(tmp_path):
     """Exercise the structured client through the SDK request hook and back."""
     from scenesmith.scene_expert.structured_llm import SceneExpertStructuredLLMClient
