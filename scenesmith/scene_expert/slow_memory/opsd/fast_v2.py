@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, model_validator
 
 from ...memory import experience_v2 as api
-from ...memory.placement_execution import DesignerAudit, furniture_mutations
+from ...memory.placement_execution import DesignerAudit, _same_xy, furniture_mutations
 from ..repair_wire import _read_json
 from .schema import Assignment, Hash, Key, Nat, check, digest
 from .sources import Audit
@@ -124,6 +125,37 @@ class Pose(F1):
     x: float
     y: float
     yaw: float | None = None
+
+    def same_decision(self, other: Pose) -> bool:
+        """Omitted yaw executes as zero degrees, without creating a label."""
+        return (
+            self.asset_id == other.asset_id
+            and self.x == other.x
+            and self.y == other.y
+            and same_angle(self.yaw or 0.0, other.yaw or 0.0)
+        )
+
+
+def same_angle(a: float, b: float) -> bool:
+    """Compare rotations modulo turns, allowing only floating point wrap error."""
+    return math.remainder(b - a, 360.0) == 0.0
+
+
+class Measured(Pose):
+    """A full native transform, never reconstructed from requested defaults."""
+
+    yaw: float
+    z: float
+    roll: float
+    pitch: float
+
+
+class Write(F1):
+    """Each scene epoch after the observed mutation needs a known write set."""
+
+    version: Nat
+    call_id: Key
+    affected: tuple[Key, ...] = Field(min_length=1)
 
 
 class Observation(F1):
@@ -264,7 +296,9 @@ class Outcome(F1):
     state: Hash
     version: Nat
     instances: tuple[Key, ...]
-    pose: Pose | None
+    instance_id: Key | None = None
+    pose: Measured | None
+    serializer: Literal["native", "xy4"] = "native"
     reads: tuple[Reading, Reading]
 
     @model_validator(mode="after")
@@ -277,6 +311,32 @@ class Outcome(F1):
             "unpaired blind reads",
         )
         return self
+
+    def matches(self, obj: str, actual: Measured) -> bool:
+        """Allow four-place XY serialization only when it reproduces both bytes' values."""
+        p = self.pose
+        if (
+            not p
+            or self.instance_id != obj
+            or obj not in self.instances
+            or p.asset_id != actual.asset_id
+        ):
+            return False
+        xy = (p.x, p.y)
+        ref = (actual.x, actual.y)
+        exact = (
+            xy == ref
+            if self.serializer == "native"
+            else (xy == tuple(round(x, 4) for x in ref) and _same_xy(xy, ref))
+        )
+        return (
+            exact
+            and p.z == actual.z
+            and all(
+                same_angle(getattr(p, k), getattr(actual, k))
+                for k in ("yaw", "roll", "pitch")
+            )
+        )
 
     @property
     def harm(self) -> bool:
@@ -324,6 +384,7 @@ class Trace(F1):
     immediate: Outcome | None
     delivery: Outcome | None
     alternative: Alternative | None = None
+    subsequent: tuple[Write, ...] | None = None
 
     @model_validator(mode="after")
     def nulls(self) -> Trace:
@@ -336,30 +397,35 @@ class Trace(F1):
 
     def harm(self, obs: Observation) -> bool:
         """One detected harm vetoes promotion even with incomplete other evidence."""
+        if any(x.harm for x in (self.immediate, self.delivery) if x):
+            return True
         blind = obs.required_observation or obs.current != obs.pre.scene_version
         return bool(
-            (
-                self.dispatch
-                and blind
-                and any(
-                    row["function"]["name"]
-                    not in ("observe_scene", "get_current_scene_state")
-                    for row in _read_json(self.dispatch)
-                )
+            self.dispatch
+            and blind
+            and any(
+                row["function"]["name"]
+                not in ("observe_scene", "get_current_scene_state")
+                for row in _read_json(self.dispatch)
             )
-            or any(x.harm for x in (self.immediate, self.delivery) if x)
         )
 
     def action(self, obs: Observation) -> tuple[Pose, str, str, int] | None:
-        """Rebuild call and return joins. Read-only companions cannot hide a write."""
+        """Only unchanged native proposals can earn Designer credit."""
+        if self.origin != "designer" or self.dispatch != self.proposal:
+            return None
+        return self.execution(obs)
+
+    def execution(
+        self, obs: Observation, *, final: bool = True
+    ) -> tuple[Pose, str, str, int] | None:
+        """Reconcile the actual callback independently of model attribution."""
         if (
             self.observation != obs.pin
-            or self.origin != "designer"
             or not self.dispatch
-            or self.dispatch != self.proposal
             or not self.receipts
             or not self.immediate
-            or not self.delivery
+            or (final and not self.delivery)
             or not obs.eligible
         ):
             return None
@@ -378,6 +444,13 @@ class Trace(F1):
             and ids == tuple(r.get("tool_call_id") for r in results),
             "receipt order",
         )
+        if not ids or any(
+            not isinstance(r.get("function"), dict)
+            or not isinstance(r["function"].get("name"), str)
+            or r.get("type", "function") != "function"
+            for r in calls
+        ):
+            return None
         names = [r["function"]["name"] for r in calls]
         if names.count(ADD) != 1 or set(names) - {ADD, "get_current_scene_state"}:
             return None
@@ -408,17 +481,46 @@ class Trace(F1):
             "pose",
         )
         pose = Pose.model_validate(m.arguments)
-        obj = m.response["object_id"]
+        result = m.response
+        obj = result["object_id"]
+        pos, rot = result.get("position"), result.get("rotation")
+        if (
+            result.get("has_geometry") is not True
+            or result.get("error_type") is not None
+            or result.get("asset_id") != pose.asset_id
+            or not isinstance(pos, dict)
+            or not isinstance(rot, dict)
+            or set(pos) != {"x", "y", "z"}
+            or set(rot) != {"roll", "pitch", "yaw"}
+            or any(
+                type(v) not in (int, float) or not math.isfinite(v)
+                for v in (*pos.values(), *rot.values())
+            )
+        ):
+            return None
+        actual = Measured(asset_id=pose.asset_id, **pos, **rot)
         i, t = self.immediate, self.delivery
         if (
             pose.asset_id not in obs.registry.available_assets
             or obj in obs.instances
             or i.version != obs.current + 1
-            or t.version < i.version
             or set(i.instances) != set(obs.instances) | {obj}
-            or i.pose != pose
+            or not i.matches(obj, actual)
         ):
             return None
+        if final:
+            writes = self.subsequent
+            if (
+                not t.matches(obj, actual)
+                or writes is None
+                or t.version != i.version + len(writes)
+                or not unique((m.call_id, *(w.call_id for w in writes)))
+                or any(
+                    w.version != v or obj in w.affected or not unique(w.affected)
+                    for v, w in enumerate(writes, i.version + 1)
+                )
+            ):
+                return None
         return pose, obj, m.call_id, names.index(ADD)
 
 
@@ -459,7 +561,12 @@ def verify_exchange(
         ],
         "callback drift",
     )
-    check(trace.action(obs) is not None, "unattributed ADD")
+    check(
+        trace.origin == "designer"
+        and trace.proposal == trace.dispatch
+        and trace.execution(obs, final=trace.delivery is not None) is not None,
+        "unattributed ADD",
+    )
 
 
 class Window(F1):
@@ -491,6 +598,7 @@ def extract(window: Window) -> Extraction:
     check(len(window.observations) == len(window.traces), "event coverage")
     if any(t.harm(o) for o, t in zip(window.observations, window.traces, strict=True)):
         return Extraction(status="STOP_HARM", event=None, rejected=())
+    locked = first(window.observations)
     tried = set()
     rejected = []
     for k, (obs, t) in enumerate(zip(window.observations, window.traces, strict=True)):
@@ -501,7 +609,7 @@ def extract(window: Window) -> Extraction:
         calls = _read_json(t.proposal)
         if any(row["function"]["name"] == ADD for row in calls):
             tried.add(obs.pre.duty_sha)
-        if not obs.eligible:
+        if not obs.eligible or obs != locked:
             rejected.append((k, "ineligible"))
             continue
         action = t.action(obs)
@@ -514,7 +622,6 @@ def extract(window: Window) -> Extraction:
             not i
             or not d
             or obj not in d.instances
-            or d.pose != pose
             or any(
                 x.y != "1" or not all(r.retained is True for r in x.reads)
                 for x in (i, d)
@@ -530,7 +637,7 @@ def extract(window: Window) -> Extraction:
                 (
                     a
                     for a in obs.alternatives
-                    if a.asset_id == pose.asset_id and a != pose
+                    if a.asset_id == pose.asset_id and not a.same_decision(pose)
                 ),
                 None,
             )
@@ -540,6 +647,7 @@ def extract(window: Window) -> Extraction:
                 and alt.legal
                 and kept
                 and alt.survivors is not None
+                and set(alt.survivors) <= set(obs.witnesses.members)
                 and unique(alt.survivors)
                 and api.compare(kept, frozenset(alt.survivors)) == "superset"
             ):

@@ -1,15 +1,19 @@
-"""Explicit F1 CPU reference entry. Never loads a model or issues a native permit."""
+"""F1 CPU reference and separately authorized cold D capture. No publication."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import re
+import shutil
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import numpy as np
 from pydantic import Field
@@ -17,11 +21,13 @@ from pydantic import Field
 from ...memory import experience_v2 as api
 from ...qwen4 import add_gate as gate
 from ...qwen4 import binding_v2 as binding
+from ...qwen4 import contract
 from ...qwen4 import native_score_v2 as worker
 from ...qwen4 import score_adapter as adapter
+from ...qwen4.designer_session import DesignerSession
 from . import calibration_v2 as c
 from . import fast_v2 as f
-from . import loss
+from . import loss, sources
 from .collect import prefixes
 from .schema import (
     Assignment,
@@ -584,16 +590,447 @@ class Validation(f.F1):
         )
 
 
+class ColdPlan(f.F1):
+    """PI release for one initial Q8 D. No bank, adapter or command override."""
+
+    schema_id: Literal["scenersi.f2.cold.1"]
+    kind: Literal["f1_d"]
+    owner: Literal["A"]
+    job: Job
+    assignment: Assignment
+    audit: Hash
+    parent_u: Hash
+    bundle: Literal[contract.BUNDLE_SHA]
+    policy: Hash
+    tools: Hash
+    source: Hash
+    driver: Hash
+    entry: Hash
+    inputs: Hash
+    readers: tuple[Hash, Hash]
+    budget: c.Budget
+    free_bytes: Nat
+    start_ns: Nat
+    expiry_ns: Nat
+
+
+class Allocation(f.F1):
+    job: Job
+    replicas: Literal[1]
+    restarts: Literal[0]
+    gpu: Literal[1]
+    gpu_gb: Literal[80]
+    deadline_ns: Nat
+
+
+class ColdGrant(f.F1):
+    order: Literal["SR-20261217-BF16-F2"]
+    purpose: Literal["f1_d"]
+    plan: Hash
+    allocation: Hash
+    signature_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
+
+    def verify(self, public_key: bytes) -> None:
+        """The launch environment mounts the independent PI verification key."""
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        message = f"{self.order}/{self.purpose}/{self.plan}/{self.allocation}".encode()
+        try:
+            Ed25519PublicKey.from_public_bytes(public_key).verify(
+                bytes.fromhex(self.signature_hex), message
+            )
+        except InvalidSignature as error:
+            raise ValueError("untrusted approval") from error
+
+
+def cold_gate(
+    plan: ColdPlan, grant: ColdGrant, allocation: Allocation, job: Job, now: int
+) -> int:
+    """Verify the external bindings again before accessing any source material."""
+    a = plan.assignment
+    check(
+        grant.plan == plan.pin
+        and grant.allocation == allocation.pin
+        and job == plan.job == allocation.job
+        and f.unique(plan.readers)
+        and a.role == "D"
+        and a.task.namespace == sources.NAMESPACE
+        and a.task.case == "108"
+        and (a.task.raw_row, a.task.family) == sources.CANDIDATES["108"]
+        and all(plan.budget.model_dump().values())
+        and plan.free_bytes > 0,
+        "cold assignment or allocation",
+    )
+    f.check_parent(a.task.parent, frozenset({3045}), frozenset())
+    end = min(
+        plan.expiry_ns, allocation.deadline_ns, now + plan.budget.milliseconds * 10**6
+    )
+    check(
+        plan.start_ns <= now < end and 0 < plan.budget.milliseconds <= 14370000,
+        "expired or invalid budget",
+    )
+    return end
+
+
+def claim_once(directory: Path, key: str, pin: str) -> Path:
+    """Create before work. Even an interrupted claim requires reconciliation."""
+    check(
+        re.fullmatch(r"[A-Za-z0-9_-]{1,72}", key)
+        and re.fullmatch(r"[a-f0-9]{64}", pin),
+        "claim identity",
+    )
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / key
+    path.mkdir(mode=0o700, exist_ok=False)
+    with (path / "intent").open("xb") as stream:
+        stream.write(pin.encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
+def _wire(value: object) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode()
+
+
+class ColdCapture:
+    """Observer for a single release. The native runner owns the SDK and scene.
+
+    Wrap tools *inside* DesignerSession.wrap. Record at dispatch and after all
+    callbacks, before the next prepare. Neither evidence nor hints enter prompts.
+    """
+
+    def __init__(self, plan: ColdPlan, private: Path, deadline: int):
+        self.plan = plan
+        self.private = private
+        self.deadline = deadline
+        self.observations: list[f.Observation] = []
+        self.traces: list[f.Trace] = []
+        self.requests: set[str] = set()
+        self.calls: list[dict] = []
+        self.active: DesignerSession | None = None
+        self.spent = 0
+        self.halted = False
+
+    def _live(self) -> None:
+        check(not self.halted and time.time_ns() < self.deadline, "cold stop")
+
+    def _save(self, name: str, data: bytes) -> None:
+        with (self.private / name).open("xb") as out:
+            out.write(data)
+
+    def sent(
+        self, session: DesignerSession, obs: f.Observation, request: bytes
+    ) -> None:
+        """Capture the actual serialized SDK request, including ineligible turns."""
+        self._live()
+        k = len(self.traces)
+        p = obs.pre
+        check(
+            self.active is None
+            and session.initial
+            and session.state == "sent"
+            and session.rid not in self.requests
+            and k == p.opportunity < self.plan.budget.calls
+            and p.phase == "request_initial_design"
+            and p.policy_sha == self.plan.policy
+            and p.template_sha == contract.TEMPLATE_SHA
+            and p.tools_sha == self.plan.tools
+            and p.budget_sha == self.plan.budget.pin
+            and self.spent < self.plan.budget.tokens,
+            "cold context",
+        )
+        self._save(f"{k}.request", request)
+        self._save(f"{k}.pre", obs.encode())
+        self.bound = (
+            f.observe(session, obs, request, digest(request)) if obs.eligible else None
+        )
+        if self.bound:
+            self._save(f"{k}.binding", self.bound.encode())
+        self.active = session
+        self.requests.add(session.rid)
+        self.observations.append(obs)
+        self.calls = []
+
+    def watch(self, tool: Any) -> Any:
+        """Observe the actual ID, tool and argument text at execution, not the proposal."""
+
+        async def invoke(ctx: Any, arguments: str) -> Any:
+            self._live()
+            cid = ctx.tool_call_id
+            check(
+                self.active is not None and cid in self.active.started,
+                "foreign callback",
+            )
+            row = {
+                "id": cid,
+                "type": "function",
+                "function": {"name": tool.name, "arguments": arguments},
+            }
+            self._save(f"{len(self.traces)}.{len(self.calls)}.callback", _wire(row))
+            self.calls.append(row)
+            return await tool.on_invoke_tool(ctx, arguments)
+
+        return replace(tool, on_invoke_tool=invoke)
+
+    def _read(self, snapshot: f.Outcome | None) -> None:
+        if snapshot:
+            check(
+                {r.reader for r in snapshot.reads} == set(self.plan.readers),
+                "unassigned reader",
+            )
+            if snapshot.harm:
+                self.halted = True
+
+    def returned(
+        self, session: DesignerSession, reply: bytes, immediate: f.Outcome | None
+    ) -> None:
+        """Bind the reobserved state while the sealed response is still current."""
+        k = len(self.traces)
+        self._save(f"{k}.reply", reply)
+        check(
+            self.active is session
+            and session.previous == digest(reply)
+            and session.state in ("tools", "done"),
+            "response drift",
+        )
+        self._read(immediate)
+        body = f._read_json(reply)
+        tokens = body["usage"]["completion_tokens"]
+        check(type(tokens) is int and tokens >= 0, "unknown usage")
+        self.spent += tokens
+        check(self.spent <= self.plan.budget.tokens, "token budget")
+        (choice,) = body["choices"]
+        proposed = choice["message"].get("tool_calls") or []
+        ids = [x["id"] for x in self.calls]
+        check(
+            f.unique(tuple(ids))
+            and (
+                not proposed
+                or set(ids)
+                == session.started
+                == set(session.calls)
+                == set(session.results)
+            ),
+            "missing callback",
+        )
+        receipts = [
+            {"tool_call_id": cid, "output": session.results[cid]} for cid in ids
+        ]
+        obs = self.observations[-1]
+        trace = f.Trace(
+            observation=obs.pin,
+            proposal=_wire(proposed),
+            dispatch=_wire(self.calls),
+            receipts=_wire(receipts),
+            origin="designer" if _wire(proposed) == _wire(self.calls) else "unknown",
+            immediate=immediate,
+            delivery=None,
+        )
+        self._save(f"{k}.instant", trace.encode())
+        if trace.harm(obs):
+            self.halted = True
+        elif (
+            self.bound
+            and trace.origin == "designer"
+            and trace.execution(obs, final=False)
+        ):
+            check(
+                session.writes.epoch == immediate.version,
+                "unobserved intervening mutation",
+            )
+            f.verify_exchange(session, self.bound, reply, obs, trace)
+        self.traces.append(trace)
+        self.active = None
+
+    def finish(
+        self, deliveries: dict[int, tuple[f.Outcome, tuple[f.Write, ...]]]
+    ) -> f.Window:
+        """Require terminal evidence for credit. Keep refusals and unknowns."""
+        check(
+            self.active is None
+            and self.traces
+            and set(deliveries) <= set(range(len(self.traces))),
+            "incomplete window",
+        )
+        rows = list(self.traces)
+        latest = max(o.current for o in self.observations)
+        for k, (out, writes) in deliveries.items():
+            self._read(out)
+            check(out.version >= latest, "stale terminal snapshot")
+            rows[k] = f.Trace.model_validate(
+                {**rows[k].model_dump(), "delivery": out, "subsequent": writes}
+            )
+        now = time.time_ns()
+        check(now < self.deadline or self.halted, "expired window")
+        return f.Window(
+            source=f.component(self.plan.assignment, "open"),
+            parent_u=self.plan.parent_u,
+            observations=tuple(self.observations),
+            traces=tuple(rows),
+            completed=now,
+        )
+
+
+def _pinned(path: Path, pin: str) -> bytes:
+    check(path.resolve() == path and path.is_file(), "missing or linked release file")
+    data = path.read_bytes()
+    check(digest(data) == pin, "release drift")
+    return data
+
+
+def _d_review(
+    directory: Path, plan: ColdPlan, capture: ColdCapture, result: f.Extraction | None
+) -> None:
+    status = (
+        result.status if result else "STOP_HARM" if capture.halted else "INCOMPLETE"
+    )
+    directory.mkdir(mode=0o700)
+    entries = {
+        "config.json": {
+            "release": plan.pin,
+            "source": plan.source,
+            "job": plan.job.model_dump(),
+            "purpose": plan.kind,
+        },
+        "summary.json": {
+            "status": status,
+            "promoted": False,
+            "complete": result is not None,
+        },
+        "metrics.json": {
+            "turns": len(capture.traces),
+            "completion_tokens": capture.spent,
+        },
+        "audit.json": {
+            "candidate": result.pin if result and result.event else None,
+            "bank_writes": 0,
+        },
+        "trace.json": {
+            "rejected": result.rejected if result else None,
+            "observed_requests": len(capture.requests),
+        },
+        "run.log": status + "\n",
+    }
+    hashes = {}
+    for name, value in entries.items():
+        raw = value.encode() if isinstance(value, str) else _wire(value)
+        (directory / name).write_bytes(raw)
+        hashes[name] = digest(raw)
+    (directory / "evidence_index.json").write_bytes(
+        _wire(
+            {
+                "files": hashes,
+                "omitted": [
+                    "private SDK traffic, scene, blind reads, weights and raw scores remain restricted"
+                ],
+            }
+        )
+    )
+
+
+def run_cold(tree: Path, job: Job) -> f.Extraction:
+    """Only the independently signed D release may supply a live scene binding."""
+    import signal
+
+    from .schema import read
+
+    root = tree / "control"
+    release = ColdPlan.decode(_pinned(root / "PLAN.json", os.environ["PI_PLAN_SHA"]))
+    grant = ColdGrant.decode(
+        _pinned(root / "APPROVAL.json", os.environ["PI_APPROVAL_SHA"])
+    )
+    allocation = Allocation.decode(
+        _pinned(root / "ALLOCATION.json", os.environ["PI_ALLOCATION_SHA"])
+    )
+    grant.verify((tree.parent / "pi_f2_ed25519.pub").read_bytes())
+    cold_gate(release, grant, allocation, job, time.time_ns())
+    check(
+        release.entry == os.environ["PI_ENTRY_SHA"]
+        and release.source == os.environ["PI_SOURCE_SHA"]
+        and str(tree) == os.environ["RELEASE_TREE"],
+        "release identity",
+    )
+    _pinned(root / "source.sha256", release.source)
+    _pinned(root / "entry.sh", release.entry)
+    _pinned(root / "d_native.py", release.driver)
+    data = _pinned(tree / "private" / "inputs.json", release.inputs)
+    audit = read(tree / "private" / "audit.json", release.audit, sources.Audit)
+    prompts = f.intake(
+        tree,
+        audit,
+        release.audit,
+        (release.assignment,),
+        "D",
+        parent_u=release.parent_u,
+    )
+    output = tree / "outputs" / "scenersi" / job.run
+    check(
+        not output.exists()
+        and output.resolve() == output
+        and shutil.disk_usage(tree).free >= release.free_bytes,
+        "destination or space",
+    )
+    from control import d_native
+
+    check(Path(d_native.__file__).resolve() == root / "d_native.py", "driver path")
+    deadline = cold_gate(release, grant, allocation, job, time.time_ns())
+    claim_once(tree.parent / "opsd_ledger" / "cold", job.run, release.pin)
+    private = output / "private"
+    private.mkdir(parents=True, mode=0o700)
+    capture = ColdCapture(release, private, deadline)
+    result = None
+
+    def stop(*_: object) -> None:
+        raise TimeoutError("cold deadline")
+
+    old = signal.signal(signal.SIGALRM, stop)
+    try:
+        remaining = (deadline - time.time_ns()) / 1e9
+        check(remaining > 0, "expired after claim")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        deliveries = d_native.run(capture, prompts[release.assignment.pin], data)
+        window = capture.finish(deliveries)
+        capture._save("window.json", window.encode())
+        result = f.extract(window)
+        capture._save("extraction.json", result.encode())
+        return result
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+        _d_review(output / "review", release, capture, result)
+
+
 def main() -> int:
-    """Reserve the native command shape without granting a production operation."""
+    """Refuse other stages and any invocation outside a verified cold release."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("kind", "run_id", "plan", "approval", "allocation"):
         parser.add_argument(name)
-    parser.parse_args()
-    _LOG.error(
-        "F1 CPU reference only. No independently issued native runner or permit."
-    )
-    return 2
+    args = parser.parse_args()
+    if args.kind != "f1_d" or (args.plan, args.approval, args.allocation) != (
+        "control/PLAN.json",
+        "control/APPROVAL.json",
+        "control/ALLOCATION.json",
+    ):
+        return 2
+    try:
+        job = Job(
+            run=args.run_id,
+            job=os.environ["ACP_JOB_UID"],
+            worker=os.environ["ACP_WORKER_UID"],
+        )
+        result = run_cold(Path.cwd().resolve(), job)
+        return 0 if result.event else 3
+    except (ValueError, KeyError, OSError, ImportError) as exc:
+        _LOG.error("D unavailable (%s)", type(exc).__name__)
+        return 2
 
 
 if __name__ == "__main__":

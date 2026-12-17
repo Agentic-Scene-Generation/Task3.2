@@ -83,8 +83,8 @@ ARMS = ("N", "P", "Z", "M")
 # Frozen, non-actionable controls; exact token parity is checked, never padded
 # after outcomes. A native tokenizer mismatch blocks this registration.
 CONTROL = {
-    "joint": b'{"condition":"archive_summary","relation":"metadata","procedure":"describe_record_type","boundary":"filing_only","reobserve":true}',
-    "access": b'{"condition":"archive_listing","relation":"labels","procedure":"read_catalogue","boundary":"record_format","reobserve":true}',
+    "joint": b'{"condition":"archive_file_summary","relation":"catalog_entry","procedure":"describe_record_type","boundary":"record_type_only","reobserve":true}',
+    "access": b'{"condition":"archive_file_type_summary","relation":"metadata","procedure":"describe_record_type","boundary":"record_type_only","reobserve":true}',
 }
 PROGRAM = b"Check the public obligations, geometry, support, collisions and access; reobserve after a change.\n"
 
@@ -176,6 +176,14 @@ def prepare(
         and zi != mi
         and len(encode(wires[2])) == len(encode(wires[3])),
         "unmatched control",
+    )
+    left, right = original[:offset] + PROGRAM, original[offset:]
+    check(
+        all(
+            encode(left + x + right) == encode(left) + encode(x) + encode(right)
+            for x in (b"", z, payload)
+        ),
+        "slot boundary merge",
     )
     return Registration(
         version=f.VERSION,
@@ -322,19 +330,19 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         aligned = t is not None and a.pre == obs.pin == t.observation
         i = t.immediate if aligned else None
         d = t.delivery if aligned else None
-        paired = bool(t and t.dispatch and t.receipts and t.receipts != b"[]")
-        immediate += i.y if i and paired else "?"
-        delivery += d.y if d and paired else "?"
-        action = t.action(obs) if aligned else None
-        if action is not None:
-            pose, obj, _, _ = action
-            if d.y == "1" and (
-                obj not in d.instances
-                or d.pose != pose
-                or not all(v.retained is True for v in (*i.reads, *d.reads))
-            ):
-                action = None
-        poses.append(action[0] if action else None)
+        try:
+            immediate_link = t.execution(obs, final=False) if aligned else None
+            pair = t.execution(obs) if immediate_link else None
+        except (ValueError, TypeError, KeyError):
+            immediate_link = pair = None
+        if pair and any(
+            x.y == "1" and not all(v.retained is True for v in x.reads) for x in (i, d)
+        ):
+            pair = None
+        immediate += i.y if immediate_link else "?"
+        delivery += d.y if pair else "?"
+        native = pair and t.origin == "designer" and t.dispatch == t.proposal
+        poses.append(pair[0] if native else None)
         slots.append(i.slots(obs) if i else None)
     m = poses[-1]
     diffs = []
@@ -347,7 +355,11 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
                 and m
                 and p.asset_id == m.asset_id
                 and None not in (getattr(p, k), getattr(m, k))
-                and getattr(p, k) != getattr(m, k)
+                and (
+                    not f.same_angle(p.yaw, m.yaw)
+                    if k == "yaw"
+                    else getattr(p, k) != getattr(m, k)
+                )
             }
         )
     y = "".join(

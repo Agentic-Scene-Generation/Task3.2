@@ -160,7 +160,14 @@ def trace(
         [
             {
                 "tool_call_id": "call",
-                "output": {"success": True, "asset_id": "seat", "object_id": "new"},
+                "output": {
+                    "success": True,
+                    "asset_id": "seat",
+                    "object_id": "new",
+                    "position": {"x": x, "y": 2, "z": 0},
+                    "rotation": {"roll": 0, "pitch": 0, "yaw": 0},
+                    "has_geometry": True,
+                },
             }
         ]
     )
@@ -186,7 +193,12 @@ def trace(
             for name in ("one", "two")
         )
         return f.Outcome(
-            state=state, version=8, instances=("new",), pose=f.Pose(**args), reads=reads
+            state=state,
+            version=8,
+            instances=("new",),
+            instance_id="new",
+            pose=f.Measured(**args, z=0, roll=0, pitch=0, yaw=0),
+            reads=reads,
         )
 
     return f.Trace(
@@ -195,6 +207,7 @@ def trace(
         dispatch=proposal,
         receipts=receipts,
         origin="designer",
+        subsequent=(),
         immediate=outcome("instant"),
         delivery=outcome("terminal"),
     )
@@ -634,3 +647,371 @@ def test_halt_and_pair_evidence() -> None:
             h("length"),
             encode,
         )
+
+
+def noise_pose(profile: str) -> f.Pose:
+    """Use the unmodified placement RNG. A test carrier replaces Drake only if absent."""
+    import importlib.util
+    import math
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    try:
+        from pydrake.all import RigidTransform, RollPitchYaw
+
+        from scenesmith.agent_utils.placement_noise import apply_placement_noise
+    except ModuleNotFoundError as err:
+        if err.name not in ("pydrake", "pydrake.all"):
+            raise
+
+        class RollPitchYaw:
+            def __init__(self, *args):
+                self.xyz = args if len(args) == 3 else args[0].xyz
+
+            def roll_angle(self):
+                return self.xyz[0]
+
+            def pitch_angle(self):
+                return self.xyz[1]
+
+            def yaw_angle(self):
+                return self.xyz[2]
+
+        class RigidTransform:
+            def __init__(self, rpy, p):
+                self.rpy, self.p = rpy, p
+
+            def translation(self):
+                return self.p
+
+            def rotation(self):
+                return self.rpy
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "scenesmith/agent_utils/placement_noise.py"
+        )
+        spec = importlib.util.spec_from_file_location("f2_noise_probe", path)
+        mod = importlib.util.module_from_spec(spec)
+        carrier = SimpleNamespace(
+            RigidTransform=RigidTransform, RollPitchYaw=RollPitchYaw
+        )
+        with pytest.MonkeyPatch.context() as substitute:
+            substitute.setitem(sys.modules, "pydrake.all", carrier)
+            spec.loader.exec_module(mod)
+        apply_placement_noise = mod.apply_placement_noise
+    xy, yaw = {"off": (0.0, 0.0), "perfect": (0.001, 0.1), "natural": (0.03, 1.0)}[
+        profile
+    ]
+    out = apply_placement_noise(
+        RigidTransform(rpy=RollPitchYaw(0.0, 0.0, 0.0), p=[1.0, 2.0, 0.0]), xy, yaw
+    )
+    x, y, _ = out.translation()
+    return f.Pose(
+        asset_id="seat",
+        x=x,
+        y=y,
+        yaw=math.degrees(RollPitchYaw(out.rotation()).yaw_angle()),
+    )
+
+
+def actual_add(
+    obs: f.Observation,
+    profile: str = "natural",
+    *,
+    copy: bool = False,
+    dx: float = 0.0,
+    wrong: bool = False,
+    rewrite: bool = False,
+) -> f.Trace:
+    """Synthetic SDK call and FurniturePlacementResult-shaped JSON strings."""
+    t = trace(obs)
+    measured = f.Measured(**noise_pose(profile).model_dump(), z=0, roll=0, pitch=0)
+    call = json.loads(t.proposal)[0]
+    call["type"] = "function"
+    call["function"]["arguments"] = json.dumps(call["function"]["arguments"])
+    proposal = raw([call])
+    if rewrite:
+        call["function"]["arguments"] = json.dumps({"asset_id": "seat", "x": 0, "y": 2})
+    result = {
+        "success": True,
+        "message": "synthetic",
+        "asset_id": "seat",
+        "object_id": "different" if wrong else "new",
+        "position": {"x": measured.x + dx, "y": measured.y, "z": 0.0},
+        "rotation": {"yaw": measured.yaw, "roll": 0.0, "pitch": 0.0},
+        "has_geometry": True,
+        "error_type": None,
+        "suggested_action": None,
+    }
+    receipt = raw([{"tool_call_id": "call", "output": json.dumps(result)}])
+    return edit(
+        t,
+        proposal=proposal,
+        dispatch=raw([call]),
+        receipts=receipt,
+        immediate=t.immediate if copy else edit(t.immediate, pose=measured),
+        delivery=t.delivery if copy else edit(t.delivery, pose=measured),
+    )
+
+
+def probe_f2() -> dict:
+    """Keep identical adversarial input bytes on both sides of the code change."""
+    w = donor()
+    obs = w.observations[0]
+    cases = {k: actual_add(obs, k) for k in ("off", "perfect", "natural")}
+    cases.update(
+        copy=actual_add(obs, copy=True),
+        metre=actual_add(obs, "off", copy=True, dx=1.0),
+        wrong=actual_add(obs, wrong=True),
+        rewrite=actual_add(obs, rewrite=True),
+        empty=edit(cases["natural"], proposal=b"[]", dispatch=b"[]", receipts=b"[ ]"),
+    )
+    decisions = {k: f.extract(edit(w, traces=(v,))).status for k, v in cases.items()}
+    plan = trial()
+    arms = plan.calibration.arms
+    for data in (b"[]", b"[ ]", b"null"):
+        n = edit(arms[0], trace=edit(arms[0].trace, origin="unknown", receipts=data))
+        group = edit(plan.calibration, arms=(n, *arms[1:]))
+        decisions["N_" + data.decode()] = c.qualify(
+            group, plan.bank, encode
+        ).verdict.status
+    return {
+        "poses": {k: noise_pose(k).model_dump() for k in ("off", "perfect", "natural")},
+        "cases": decisions,
+        "input_sha": {
+            k: digest(v.proposal + v.dispatch + v.receipts) for k, v in cases.items()
+        },
+    }
+
+
+def test_f2_real_add_series():
+    data = probe_f2()
+    positive = {"off", "perfect", "natural"}
+    assert {k for k, v in data["cases"].items() if v == "first_placement"} == positive
+    assert all(v == "UNKNOWN" for k, v in data["cases"].items() if k not in positive)
+    w = donor()
+    o = w.observations[0]
+    t = actual_add(o)
+
+    def accept(v):
+        return f.extract(edit(w, traces=(v,))).event is not None
+
+    assert t.action(o)[0].yaw is None
+    i, d = t.immediate, t.delivery
+    snap = edit(i.pose, x=round(i.pose.x, 4), y=round(i.pose.y, 4))
+    assert not accept(edit(t, immediate=edit(i, pose=snap)))
+    assert accept(edit(t, immediate=edit(i, pose=snap, serializer="xy4")))
+    for delta in (1e-7, 0.001, 1):
+        assert not accept(
+            edit(t, delivery=edit(d, pose=edit(d.pose, x=d.pose.x + delta)))
+        )
+    for field in ("immediate", "delivery"):
+        frame = getattr(t, field)
+        for other in (
+            edit(frame, instance_id="another"),
+            edit(frame, instances=()),
+            edit(frame, pose=edit(frame.pose, z=1.0)),
+            edit(frame, pose=edit(frame.pose, asset_id="another")),
+        ):
+            assert not accept(edit(t, **{field: other}))
+    rewrites = tuple(
+        f.Write(version=k, call_id=f"x{k}", affected=("new",)) for k in (9, 10)
+    )
+    later = edit(t, delivery=edit(d, version=10))
+    assert not accept(later) and not accept(edit(later, subsequent=rewrites))
+    assert accept(
+        edit(later, subsequent=tuple(edit(x, affected=("another",)) for x in rewrites))
+    )
+    assert not accept(edit(t, subsequent=None))
+    assert not accept(edit(t, delivery=edit(d, pose=None)))
+    assert not accept(edit(t, delivery=None))
+    assert not accept(edit(t, receipts=None))
+    for key, value in (
+        ("has_geometry", False),
+        ("success", False),
+        ("position", {}),
+        ("rotation", None),
+    ):
+        r = json.loads(t.receipts)
+        r[0]["output"] = json.dumps({**json.loads(r[0]["output"]), key: value})
+        assert not accept(edit(t, receipts=raw(r)))
+    with pytest.raises(ValueError):
+        edit(i, reads=())
+    with pytest.raises(ValueError):
+        edit(i, reads=(i.reads[0],) * 2)
+    late = observation("D", 1)
+    empty = edit(
+        t, proposal=b"[]", dispatch=b"[]", receipts=b"[]", immediate=None, delivery=None
+    )
+    assert not f.extract(
+        edit(w, observations=(o, late), traces=(empty, trace(late)))
+    ).event
+
+
+def cold_fixtures():
+    """In-memory control records with an invalid signature, never a production permit."""
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    row, family = sources.CANDIDATES["108"]
+    source = assignment("D")
+    a = edit(
+        source,
+        task=edit(
+            source.task,
+            namespace=sources.NAMESPACE,
+            case="108",
+            raw_row=row,
+            family=family,
+        ),
+    )
+    plan = e.ColdPlan(
+        schema_id="scenersi.f2.cold.1",
+        kind="f1_d",
+        owner="A",
+        job=job("fake"),
+        assignment=a,
+        audit=h("audit"),
+        parent_u=h("cold"),
+        bundle=e.contract.BUNDLE_SHA,
+        policy=h("policy"),
+        tools=h("tools"),
+        source=h("source"),
+        driver=h("driver"),
+        inputs=h("inputs"),
+        entry=h("entry"),
+        readers=(h("one"), h("two")),
+        budget=BUDGET,
+        free_bytes=100,
+        start_ns=5,
+        expiry_ns=50,
+    )
+    allocation = e.Allocation(
+        job=plan.job, replicas=1, restarts=0, gpu=1, gpu_gb=80, deadline_ns=40
+    )
+    grant = e.ColdGrant(
+        order="SR-20261217-BF16-F2",
+        purpose="f1_d",
+        plan=plan.pin,
+        allocation=allocation.pin,
+        signature_hex="00" * 64,
+    )
+    return plan, allocation, grant
+
+
+def test_f2_cold_limits(tmp_path):
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    plan, allocation, g = cold_fixtures()
+    assert e.ColdPlan.decode(plan.encode()) == plan
+    assert e.cold_gate(plan, g, allocation, plan.job, 5) == 40
+    with pytest.raises(ValueError, match="untrusted"):
+        g.verify(bytes(range(32)))
+    for when in (4, 40, 51):
+        with pytest.raises(ValueError):
+            e.cold_gate(plan, g, allocation, plan.job, when)
+    for old in ({"schema_id": "scenersi.f1.v2"}, {"kind": "f1_r"}, {"owner": "B"}):
+        with pytest.raises(ValueError):
+            edit(plan, **old)
+    with pytest.raises(ValueError):
+        e.cold_gate(plan, g, allocation, job("new"), 10)
+    with pytest.raises(ValueError):
+        e.cold_gate(edit(plan, inputs=h("replacement")), g, allocation, plan.job, 10)
+    with pytest.raises(ValueError):
+        edit(g, order="SR-20261217-F1")
+    e.claim_once(tmp_path, plan.job.run, plan.pin)
+    with pytest.raises(FileExistsError):
+        e.claim_once(tmp_path, plan.job.run, h("different"))
+
+
+def test_f2_cold_session(tmp_path, monkeypatch):
+    """Real receive, SDK wrapper and callback. No HTTP, scene, key, weights or scheduler."""
+    import asyncio
+    import tarfile
+    import time
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from scenesmith.scene_expert.qwen4 import designer_feedback, designer_session
+    from scenesmith.scene_expert.qwen4.observation import VIEWS
+    from scenesmith.scene_expert.slow_memory.demonstration_cli import pack
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    plan, _, _ = cold_fixtures()
+    monkeypatch.chdir(tmp_path)
+    dest = tmp_path / "outputs" / "scenersi" / plan.job.run
+    private = dest / "private"
+    private.mkdir(parents=True)
+    cap = e.ColdCapture(plan, private, time.time_ns() + 10**10)
+    session = designer_session.DesignerSession("decision", "synthetic", initial=True)
+    obs = observation("D")
+    obs = edit(obs, pre=edit(obs.pre, template_sha=e.contract.TEMPLATE_SHA))
+    t = actual_add(obs)
+    session.state = "sent"
+    session.epoch = obs.current
+    session.writes.epoch = obs.current
+    session.live = "frame"
+    session.rid = "req"
+    session.enabled = {f.ADD}
+    session.observations = {
+        "frame": {
+            "scene_sha256": obs.pre.observation_sha,
+            "views": [
+                {"view": v, "sha256": img} for v, img in zip(VIEWS, obs.pre.images)
+            ],
+        }
+    }
+    session.intent = SimpleNamespace(
+        template_sha256=obs.pre.template_sha,
+        tools_sha256=obs.pre.tools_sha,
+        images=tuple((1, i, x) for i, x in enumerate(obs.pre.images)),
+    )
+    monkeypatch.setattr(session, "_current", lambda: True)
+    monkeypatch.setattr(designer_feedback, "check_intent", lambda *a: None)
+    cap.sent(session, obs, b"synthetic")
+    calls = json.loads(t.proposal)
+    reply = raw(
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "tool_calls": calls},
+                }
+            ],
+            "usage": {"completion_tokens": 15},
+        }
+    )
+    session.receive("req", reply)
+
+    @dataclass
+    class Tool:
+        name: str
+        on_invoke_tool: object
+
+    async def handler(ctx, arguments):
+        return json.loads(t.receipts)[0]["output"]
+
+    tool = session.wrap(cap.watch(Tool(f.ADD, handler)))
+    asyncio.run(
+        tool.on_invoke_tool(
+            SimpleNamespace(tool_call_id="call"), calls[0]["function"]["arguments"]
+        )
+    )
+    cap.returned(session, reply, t.immediate)
+    w = cap.finish({0: (t.delivery, ())})
+    result = f.extract(f.Window.decode(w.encode()))
+    assert (
+        result.event
+        and result.event.instance_id == "new"
+        and result.event.call_id == "call"
+    )
+    e._d_review(dest / "review", plan, cap, result)
+    pack(dest / "review")
+    prefix = (dest / "review").relative_to(tmp_path).as_posix()
+    with tarfile.open(dest / "review" / "review.tar.gz") as bundle:
+        entries = json.load(bundle.extractfile(prefix + "/manifest.json"))
+        assert len(entries) == 7 and len(bundle.getnames()) == 8
+        for row in entries:
+            assert row["path"].startswith(prefix + "/") and not row["omission"]
+            assert digest(bundle.extractfile(row["path"]).read()) == row["sha256"]
