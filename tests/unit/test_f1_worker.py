@@ -465,9 +465,10 @@ def _identity(**updates: object) -> rt.PairIdentity:
     return rt.PairIdentity(**{**data, **updates})
 
 
-def _stream(kind: str, ctx: rt.PairIdentity) -> rt.ScoreStream:
+def _stream(kind: str, ctx: rt.PairIdentity, t: b.Trace | None = None) -> rt.ScoreStream:
     """Use cumulative sums for teacher forcing and a streaming state for decoding."""
-    t = trace(kind).model_copy(update={"history_sha": digest(ctx.history)})
+    if t is None:
+        t = trace(kind).model_copy(update={"history_sha": digest(ctx.history)})
     tokens = [0 if token is None else token for token in t.prompt] + list(t.reply)
     forced = np.cumsum(tokens, dtype=np.int64)
     indices = ctx.mask()
@@ -678,3 +679,229 @@ for fn, reason in [
         raise SystemExit(2)
 """
     subprocess.run([sys.executable, "-O", "-B", "-c", child], check=True, timeout=30)
+
+
+_REG = (b'{"protocol":"scenersi.f1.v2","version":1,"status":"success",'
+        b'"available_assets":["chair_01","stool_01"]}')
+_RAW = (b"<think>K</think>\n<tool_call>\n<function=add_furniture_to_scene_tool>\n"
+        b"<parameter=asset_id>\nchair_01\n</parameter>\n"
+        b"<parameter=x>\n-1.2\n</parameter>\n<parameter=y>\n0\n</parameter>\n"
+        b"<parameter=yaw>\n90\n</parameter>\n</function>\n</tool_call>")
+_NAMES = frozenset({"chair_01", "stool_01"})
+
+
+@pytest.fixture(scope="module")
+def processor_root() -> Path:
+    import os
+
+    if "WORKER_F2_PROCESSOR" not in os.environ:
+        pytest.skip("requires explicitly mounted frozen Qwen4 processor")
+    return Path(os.environ["WORKER_F2_PROCESSOR"])
+
+
+def _reposition(stream: rt.ScoreStream, j: int, delta: int) -> rt.ScoreStream:
+    coords = list(stream.trace.coordinates)
+    coords[j] = tuple(x + delta for x in coords[j])
+    t = stream.trace.model_copy(update={"coordinates": tuple(coords)})
+    return replace(stream, trace=t, rows=tuple(
+        replace(r, prefix_sha=rt.prefix_pin(t, stream.identity, r.i)) for r in stream.rows
+    ))
+
+
+def test_rehashed_insertion() -> None:
+    ctx = _identity()
+    s, t = _stream("student", ctx), _stream("teacher", ctx)
+    assert b'"layout"' not in t.trace.model_dump_json().encode()
+    for j in range(t.trace.token_offset, t.trace.token_offset + len(t.trace.inserted)):
+        with pytest.raises(ValueError, match="inserted position drift"):
+            rt.pair_scores(s, _reposition(t, j, 1), ctx.mask())
+
+
+def test_frozen_replay(processor_root: Path) -> None:
+    vocab = b.FrozenVocabulary(processor_root)
+    snap = g.load_snapshot(_REG, sha(_REG), vocab.raw, rt.DESIGNER, 1)
+    assert snap.assets == ((33064, 62, 15, 16), NAME)
+    assert b"".join(vocab.recover(NAME, b"stool_01")) == b"stool_01"
+    vocab.registry(_REG, snap, _NAMES)
+    with pytest.raises(ValueError, match="reply ID drift"):
+        vocab.recover(REPLY, _RAW)
+    for wrong in (snap.assets[::-1], (snap.assets[0], NAME[:-1])):
+        with pytest.raises(ValueError, match="asset encoding drift"):
+            vocab.registry(_REG, snap.model_copy(update={"assets": wrong}), _NAMES)
+    with pytest.raises(ValueError, match="public asset names"):
+        vocab.registry(_REG, snap, _PUBLIC)
+    for raw, terminal, expected, size, simulated in (
+        (_RAW, b"", 5, 17, REPLY),
+        (_RAW.replace(b"<parameter=yaw>\n90\n</parameter>\n", b""), b"", 4, 15, XY + CLOSE),
+        (_RAW + b"\n" + _RAW[_RAW.index(b"<tool_call>"):], b"", 0, 0, REPLY + (198,) + REPLY[4:]),
+        (_RAW + b"\n", b"\n", 5, 17, REPLY + (198,)),
+    ):
+        assert raw == b"".join(_PIECES[i] for i in simulated)
+        ids = vocab.encode(raw.decode())
+        pieces = vocab.recover(ids, raw)
+        spans = ds.segment_reply(raw, pieces, assets=_NAMES, observed=True, terminal=terminal)
+        assert sum(s.reason is None for s in spans) == expected
+        assert len(ds.loss_mask(spans, ds.KINDS)) == size
+        assert len(ds.loss_mask(_segments(simulated, terminal=terminal), ds.KINDS)) == (
+            size + int(size > 0)
+        )
+        if not expected:
+            assert len(spans) == 10 and all(s.reason == "AMBIGUOUS_BATCH" for s in spans)
+        else:
+            assert tuple(ids[i] for i in spans[1].indices) == snap.assets[0]
+        assert not ds.loss_mask(ds.segment_reply(
+            raw, pieces, assets=_NAMES, observed=False, terminal=terminal), ds.KINDS)
+
+
+def _source(raw: bytes, index: int = 0) -> b.FrozenSource:
+    from io import BytesIO
+    from PIL import Image
+
+    def png(color: str) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", (1536, 1536), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    messages = [{"role": "system", "content": "Design."},
+                {"role": "user", "content": [{"type": "text", "text": "Inspect.\n"},
+                                             {"type": "image"}, {"type": "image"}]}]
+    tools = [{"type": "function", "function": {"name": "add_furniture_to_scene_tool",
+              "parameters": {"type": "object", "properties": {}}}}]
+    return b.FrozenSource(json.dumps(messages).encode(), json.dumps(tools).encode(),
+                          (png("blue"), png("green")), _REG, _CONTROL[index],
+                          (JOINT, ACCESS)[index], raw)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_visual_slot(processor_root: Path, index: int) -> None:
+    src = _source(_RAW, index)
+    p, z, m = b.rebuild_views(processor_root, src, src.pin())
+    assert [len(x.inserted) for x in (p, z, m)] == [0, 29, 29]
+    assert z.inserted != m.inserted
+    for x, slot in zip((p, z, m), (b"", src.control, src.card), strict=True):
+        assert x.layout.grid == ((1, 96, 96),) * 2
+        assert x.layout.attention == (1,) * (len(x.prompt) + len(x.layout.reply_coordinates))
+        assert sum(x.layout.modality) == 4608
+        assert all(v.end - v.start == 2304 for v in x.views)
+        assert len(x.prompt) == x.text_tokens + 4606 == len(x.coordinates)
+        assert x.wire[x.byte_offset + len(slot):].startswith(b"<|vision_start|>")
+    with pytest.raises(ValueError, match="source drift"):
+        b.rebuild_views(processor_root, replace(src, images=src.images[::-1]), src.pin())
+    before, after = p.wire[:p.byte_offset].decode(), p.wire[p.byte_offset:].decode()
+    with pytest.raises(ValueError, match="empty boundary"):
+        b.check_slots(b.FrozenVocabulary(processor_root).encode, before, "\n" + after,
+                      src.control, src.card)
+
+
+def _receipts(
+    ctx: rt.PairIdentity, src: b.FrozenSource, precision: str = "Q8",
+) -> tuple[rt.CardGrant, rt.StudentRead]:
+    receiver = rt.Receiver(
+        precision="BF16", parent=rt.INDEX_SHA, adapter=ctx.adapter_sha, policy=ctx.policy_sha,
+        runtime=sha(b"runtime"), processor=rt.PROCESSOR_PIN, template=rt.EFFECTIVE_SHA,
+        tools=sha(src.tools),
+    )
+    grant = rt.CardGrant(
+        purpose="synthetic-card-only", donor_precision=precision, donor_event=sha(b"event"),
+        donor_lineage="pure-qwen", donor_tools=receiver.tools, donor_sample=sha(b"D"),
+        donor_policy=sha(b"q8") if precision == "Q8" else ctx.policy_sha, card=sha(src.card),
+        review=sha(b"review"), calibration=sha(b"C-proof"), calibration_sample=sha(b"C"),
+        receiver=receiver, fields=("x",),
+    )
+    return grant, rt.StudentRead(receiver=receiver, sample=sha(b"R"), source=src.pin(),
+                                 identity=ctx.fingerprint(), grant=grant.pin())
+
+
+@pytest.mark.parametrize("precision", ["Q8", "BF16"])
+def test_card_transfer(precision: str) -> None:
+    ctx = _identity(processor_sha=rt.PROCESSOR_PIN)
+    src = b.FrozenSource(b"[]", b"[]", (b"a", b"b"), _REG, _CONTROL[0], JOINT, ctx.raw)
+    grant, read = _receipts(ctx, src, precision)
+    rt.verify_transfer(grant, read, ctx, src, grant_pin=grant.pin(), read_pin=read.pin())
+    for field in ("donor_policy", "donor_event", "review", "calibration"):
+        changed = grant.model_copy(update={field: PIN})
+        replay = read.model_copy(update={"grant": changed.pin()})
+        with pytest.raises(ValueError, match="external pins"):
+            rt.verify_transfer(changed, replay, ctx, src,
+                               grant_pin=grant.pin(), read_pin=replay.pin())
+    for update in ({"donor_tools": PIN}, {"fields": ("y",)}, {"card": sha(ACCESS)},
+                   {"donor_precision": "Q8", "donor_policy": ctx.policy_sha},
+                   {"donor_lineage": "unknown"}, {"purpose": "unreviewed"}):
+        changed = grant.model_copy(update=update)
+        replay = read.model_copy(update={"grant": changed.pin()})
+        with pytest.raises(ValueError):
+            rt.verify_transfer(changed, replay, ctx, src,
+                               grant_pin=changed.pin(), read_pin=replay.pin())
+    for field in ("policy", "runtime", "tools", "adapter", "template", "processor", "parent"):
+        changed = read.receiver.model_copy(update={field: PIN})
+        replay = read.model_copy(update={"receiver": changed})
+        with pytest.raises(ValueError):
+            rt.verify_transfer(grant, replay, ctx, src,
+                               grant_pin=grant.pin(), read_pin=replay.pin())
+    for sample in (grant.donor_sample, grant.calibration_sample):
+        replay = read.model_copy(update={"sample": sample})
+        with pytest.raises(ValueError, match="reused sample"):
+            rt.verify_transfer(grant, replay, ctx, src,
+                               grant_pin=grant.pin(), read_pin=replay.pin())
+    with pytest.raises(ValueError, match="sample drift"):
+        rt.verify_transfer(grant, read, ctx, replace(src, reply=b"previous"),
+                           grant_pin=grant.pin(), read_pin=read.pin())
+
+
+def _capture_visual(root: Path, src: b.FrozenSource) -> tuple[rt.ScoreStream, rt.ScoreStream]:
+    vocab = b.FrozenVocabulary(root)
+    ids = vocab.encode(src.reply.decode())
+    ctx = _identity(raw=src.reply, reply_ids=ids, pieces=vocab.recover(ids, src.reply),
+                    registry_sha=sha(src.registry), assets=_NAMES, processor_sha=rt.PROCESSOR_PIN)
+    obs = g.load_snapshot(src.registry, ctx.registry_sha, vocab.raw, rt.DESIGNER, 1)
+    p, _, m = b.rebuild_views(root, src, src.pin())
+
+    def capture(kind: str, x: b.Expansion, card: bytes) -> rt.ScoreStream:
+        t = trace(kind, ids).model_copy(update=dict(
+            history_sha=digest(ctx.history), tools_sha=sha(src.tools), observation=obs,
+            wire=x.wire, wire_sha=sha(x.wire), byte_offset=x.byte_offset, card=card,
+            token_offset=x.token_offset, inserted=x.inserted, prompt=x.prompt,
+            coordinates=x.coordinates, views=x.views, layout=x.layout,
+        ))
+        return _stream(kind, ctx, b.Trace.model_validate(t))
+
+    return capture("student", p, b""), capture("teacher", m, src.card)
+
+
+def test_frozen_pair(processor_root: Path) -> None:
+    src = _source(_RAW)
+    student, teacher = _capture_visual(processor_root, src)
+    ctx = student.identity
+    grant, read = _receipts(ctx, src)
+
+    def score(s: rt.ScoreStream, t: rt.ScoreStream) -> list:
+        return list(rt.frozen_pair_scores(
+            s, t, ctx.mask(), root=processor_root, source=src, grant=grant,
+            read=read, grant_pin=grant.pin(), read_pin=read.pin(),
+        ))
+
+    assert [r[0] for r in score(student, teacher)] == list(ctx.mask())
+    assert len(student.rows) == 4
+    assert all(t.causal == s.causal + 29 for s, t in zip(student.rows, teacher.rows, strict=True))
+    with pytest.raises(ValueError, match="use frozen"):
+        rt.pair_scores(student, teacher, ctx.mask())
+    with pytest.raises(ValueError, match="reconstructed position"):
+        score(student, _reposition(teacher, teacher.trace.token_offset, 1))
+    # Relative alignment alone cannot catch identical drift in both visual streams.
+    s = _reposition(student, student.trace.views[0].start, 1)
+    t = _reposition(teacher, teacher.trace.views[0].start, 1)
+    b.align(s.trace, t.trace)
+    with pytest.raises(ValueError, match="reconstructed position"):
+        score(s, t)
+    layout = teacher.trace.layout
+    assert layout is not None
+    for change in (
+        dict(pixels_sha=PIN),
+        dict(grid=((1, 48, 192), layout.grid[1])),
+        dict(attention=(*layout.attention[:-1], 0)),
+        dict(modality=(1, *layout.modality[1:])),
+        dict(reply_coordinates=(*layout.reply_coordinates[:-1], (999, 999, 999))),
+    ):
+        altered = teacher.trace.model_copy(update={"layout": layout.model_copy(update=change)})
+        with pytest.raises(ValueError, match="grid, mask or reply"):
+            score(student, replace(teacher, trace=altered))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
 from typing import Callable, Iterator, Literal, Mapping
@@ -11,11 +12,14 @@ from typing import Callable, Iterator, Literal, Mapping
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .add_gate import Pin, Tokens
-from .binding_v2 import Trace, align
-from .contract import digest, require, sha
+from .add_gate import Pin, StrictRecord, Tokens
+from .binding_v2 import (
+    CONFIG_SHA, PROCESSOR_SHA, FrozenSource, FrozenVocabulary, Trace, align, card_bytes,
+    rebuild_views,
+)
+from .contract import EFFECTIVE_SHA, digest, require, sha
 from .decision_spans import loss_mask, segment_reply
-from .score_adapter import V
+from .score_adapter import TOKENIZER, V
 
 REVISION = "be841953a262e728c8cee0ce171d052a070ad512"
 INDEX_SHA = "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
@@ -145,6 +149,15 @@ def _verify_stream(stream: ScoreStream, indices: tuple[int, ...]) -> None:
 
 
 def pair_scores(
+    student: ScoreStream, teacher: ScoreStream, indices: tuple[int, ...]
+) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+    """Legacy abstract vectors only. Captured layouts require independent replay."""
+    require(student.trace.layout is None and teacher.trace.layout is None,
+            "use frozen_pair_scores")
+    return _checked_rows(student, teacher, indices)
+
+
+def _checked_rows(
     student: ScoreStream, teacher: ScoreStream, indices: tuple[int, ...]
 ) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
     """Check every selected position before exposing any raw pair to the consumer."""
@@ -278,3 +291,98 @@ def host_lookup(shards: tuple[np.ndarray, ...], ids: np.ndarray) -> np.ndarray:
         local = ids[mask].astype(np.int64) - (ends[k - 1] if k else 0)
         result[mask] = shards[k][local]
     return result
+
+
+PROCESSOR_PIN = digest([TOKENIZER, EFFECTIVE_SHA, CONFIG_SHA, PROCESSOR_SHA, "5.27.1", "0.23.3"])
+
+
+class Receiver(StrictRecord):
+    """Identity shared by calibration and the current BF16 sampling process."""
+
+    precision: Literal["BF16"]
+    parent: Literal[INDEX_SHA]
+    adapter: Pin
+    policy: Pin
+    runtime: Pin
+    processor: Literal[PROCESSOR_PIN]
+    template: Literal[EFFECTIVE_SHA]
+    tools: Pin
+
+
+class CardGrant(StrictRecord):
+    """Synthetic upstream decision. Nothing here signs or authorizes a real sample."""
+
+    purpose: Literal["synthetic-card-only"]
+    donor_precision: Literal["Q8", "BF16"]
+    donor_policy: Pin
+    donor_event: Pin
+    donor_lineage: Literal["pure-qwen"]
+    donor_tools: Pin
+    donor_sample: Pin
+    card: Pin
+    review: Pin
+    calibration: Pin
+    calibration_sample: Pin
+    receiver: Receiver
+    fields: tuple[str, ...]
+
+    def pin(self) -> str:
+        """For the independent issuer of the simulated D/C decision."""
+        return digest(self.model_dump())
+
+
+class StudentRead(StrictRecord):
+    """External synthetic receipt tying a fresh sample to its actual R inputs."""
+
+    receiver: Receiver
+    sample: Pin
+    source: Pin
+    identity: Pin
+    grant: Pin
+
+    def pin(self) -> str:
+        """Compare against a separately retained sampling receipt."""
+        return digest(self.model_dump())
+
+
+def verify_transfer(
+    grant: CardGrant, read: StudentRead, ctx: PairIdentity, source: FrozenSource,
+    *, grant_pin: str, read_pin: str,
+) -> None:
+    """Cross precision transfers a reviewed card only, never a donor response."""
+    grant = CardGrant.model_validate(grant)
+    read = StudentRead.model_validate(read)
+    ctx = PairIdentity.model_validate(ctx)
+    require(grant.pin() == grant_pin == read.grant and read.pin() == read_pin, "external pins")
+    require(len({grant.donor_sample, grant.calibration_sample, read.sample}) == 3,
+            "reused sample")
+    r = read.receiver
+    require(grant.receiver == r and r.adapter == ctx.adapter_sha and r.policy == ctx.policy_sha
+            and r.processor == ctx.processor_sha, "receiver drift")
+    require(r.tools == grant.donor_tools == sha(source.tools), "tool semantics")
+    require(grant.donor_precision == "BF16" or grant.donor_policy != r.policy,
+            "cross-precision policy alias")
+    require(grant.card == sha(card_bytes(source.card)) and grant.fields
+            and grant.fields == tuple(sorted(ctx.approved)), "card or scope drift")
+    require(read.identity == ctx.fingerprint() and read.source == source.pin()
+            and source.reply == ctx.raw, "sample drift")
+
+
+def frozen_pair_scores(
+    student: ScoreStream, teacher: ScoreStream, indices: tuple[int, ...], *,
+    root: Path, source: FrozenSource, grant: CardGrant, read: StudentRead,
+    grant_pin: str, read_pin: str,
+) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+    """CPU reference. Use independently pinned synthetic receipts, never caller row hashes alone."""
+    ctx = student.identity
+    verify_transfer(grant, read, ctx, source, grant_pin=grant_pin, read_pin=read_pin)
+    require(ctx == teacher.identity and ctx.observed and bool(indices), "missing aligned decision")
+    vocab = FrozenVocabulary(root)
+    require(vocab.recover(ctx.reply_ids, source.reply) == ctx.pieces, "byte partition drift")
+    vocab.registry(source.registry, student.trace.observation, ctx.assets)
+    require(student.trace.tools_sha == sha(source.tools) and teacher.trace.card == source.card,
+            "source binding")
+    p, _, m = rebuild_views(root, source, read.source)
+    p.verify(student.trace)
+    m.verify(teacher.trace)
+    return _checked_rows(student, teacher, indices)
