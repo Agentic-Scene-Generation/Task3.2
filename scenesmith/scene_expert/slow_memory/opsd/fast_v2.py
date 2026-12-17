@@ -668,6 +668,14 @@ def extract(window: Window) -> Extraction:
         alt = t.alternative
         prevention = None
         if alt:
+            # A lossy XY serializer must not create a counterfactual that
+            # coincides with the unrounded action recorded by the tool.
+            receipt = _read_json(t.receipts)[index]["output"]
+            if isinstance(receipt, str):
+                receipt = _read_json(receipt.encode())
+            measured = Measured(
+                asset_id=pose.asset_id, **receipt["position"], **receipt["rotation"]
+            )
             expected = next(
                 (
                     a
@@ -680,6 +688,7 @@ def extract(window: Window) -> Extraction:
                 expected == alt.pose
                 and i.pose is not None
                 and not alt.pose.same_decision(i.pose)
+                and not alt.pose.same_decision(measured)
                 and alt.observation == obs.pin
                 and alt.legal
                 and kept

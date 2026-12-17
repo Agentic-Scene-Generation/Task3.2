@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from typing import Literal
 
 from pydantic import Field
 
 from ...memory import experience_v2 as api
-from ...qwen4 import binding_v2
+from ...qwen4 import bf16_runtime as bf
+from ...qwen4 import binding_v2, contract
 from . import fast_v2 as f
 from .schema import Assignment, Hash, Job, Nat, check, digest
+from .sources import Audit
 
 Slots = frozenset[str] | None
 Reason = Literal["rescue", "local", "tie", "unmatched", "unknown", "loss", "no_gain"]
@@ -96,6 +99,58 @@ class Budget(f.F1):
     milliseconds: Nat
 
 
+class Feasibility(f.F1):
+    """Frozen CPU geometry for translated footprints with orientation-independent clearance.
+
+    A cell is the precomputed closed region of first-object centers compatible
+    with one remaining witness. Non-rectangular regions are unions of cells.
+    This fixture cannot certify an arbitrary native room.
+    """
+
+    kind: Literal["synthetic-translation-v1"]
+    frame: Hash
+    obligation: Hash
+    tolerance: Hash
+    asset: str
+    readers: tuple[Hash, Hash]
+    cells: tuple[tuple[Hash, tuple[tuple[float, float, float, float], ...]], ...]
+
+    def verify(self, obs: f.Observation) -> None:
+        """Pin the entire witness universe before arm assignment."""
+        check(
+            self.pin == obs.witnesses.generator_sha
+            and self.obligation == obs.pre.obligation_sha
+            and self.frame == obs.pre.observation_sha
+            and self.tolerance == obs.witnesses.tolerance_sha
+            and f.unique(self.readers)
+            and tuple(key for key, _ in self.cells) == obs.witnesses.members
+            and all(
+                x0 <= x1 and y0 <= y1
+                for _, regions in self.cells
+                for x0, y0, x1, y1 in regions
+            ),
+            "unbound witness geometry",
+        )
+
+    def compute(self, obs: f.Observation, out: f.Outcome) -> Slots:
+        """Recompute from the measured center, independently of reported survivors."""
+        self.verify(obs)
+        p = out.pose
+        if (
+            not p
+            or p.asset_id != self.asset
+            or not self.cells
+            or set(out.instances) != set(obs.instances) | {out.instance_id}
+            or {r.reader for r in out.reads} != set(self.readers)
+        ):
+            return None
+        return frozenset(
+            key
+            for key, areas in self.cells
+            if any(x0 <= p.x <= x1 and y0 <= p.y <= y1 for x0, y0, x1, y1 in areas)
+        )
+
+
 class Registration(f.F1):
     """Pre-commit all four sends; neither outcomes nor a chosen arm are inputs."""
 
@@ -110,6 +165,7 @@ class Registration(f.F1):
     encoder: Hash
     issued: Nat
     sent: tuple[Hash, Hash, Hash, Hash]
+    fit: Feasibility | None = None
 
 
 def inject(base: bytes, offset: int, arm: ArmName, payload: bytes) -> bytes:
@@ -154,6 +210,7 @@ def prepare(
     issued: int,
     encoder: Hash,
     encode: Encoder,
+    fit: Feasibility | None = None,
 ) -> Registration | None:
     """Use only the first pre-action opportunity. No card means fallback to P."""
     obs = f.first(observations)
@@ -166,6 +223,9 @@ def prepare(
         and source.purpose == "C",
         "calibration opportunity",
     )
+    if fit:
+        check(source.domain == "synthetic", "synthetic geometry only")
+        fit.verify(obs)
     payload = bank.retrieve(source, obs)
     check(payload is not None, "lost registered card")
     z = CONTROL[obs.pre.kind]
@@ -189,6 +249,7 @@ def prepare(
         encoder=encoder,
         issued=issued,
         sent=tuple(map(digest, wires)),
+        fit=fit,
     )
 
 
@@ -233,6 +294,9 @@ class Qualification(f.F1):
     verdict: Verdict
     completed: Nat
     parameters: tuple[Literal["x", "y", "yaw"], ...]
+    issues: tuple[str, ...]
+    static_input: Hash
+    static_comparison: str
 
 
 def validate_arms(cal: Calibration, bank: f.Bank, encode: Encoder) -> None:
@@ -249,6 +313,7 @@ def validate_arms(cal: Calibration, bank: f.Bank, encode: Encoder) -> None:
             r.issued,
             r.encoder,
             encode,
+            r.fit,
         )
         == r,
         "registration drift",
@@ -307,6 +372,66 @@ def validate_arms(cal: Calibration, bank: f.Bank, encode: Encoder) -> None:
         )
 
 
+def _differences(a: f.Pose, b: f.Pose) -> set[str]:
+    """Compare the executed defaults, without labelling an omitted argument."""
+    result = {k for k in ("x", "y") if getattr(a, k) != getattr(b, k)}
+    if not f.same_angle(a.yaw or 0.0, b.yaw or 0.0):
+        result.add("yaw")
+    return result
+
+
+def _check_effects(
+    cal: Calibration, obs: f.Observation, valid: list[bool]
+) -> tuple[set[str], list[Slots]]:
+    """One state has one answer per preregistered reader and witness plan."""
+    seen = {}
+    receipts = set()
+    issues = set()
+    slots = []
+    fit = cal.registration.fit
+    for ok, arm in zip(valid, cal.arms, strict=True):
+        t = arm.trace
+        if not ok:
+            slots.append(None)
+            continue
+        receipt = digest(
+            json.dumps(
+                f._read_json(t.receipts), sort_keys=True, separators=(",", ":")
+            ).encode()
+        )
+        if receipt in receipts:
+            issues.add("reused_receipt")
+        receipts.add(receipt)
+        for phase, out in (("instant", t.immediate), ("delivery", t.delivery)):
+            observed = out.slots(obs)
+            expected = (
+                fit.compute(obs, out)
+                if fit and not (phase == "delivery" and t.subsequent)
+                else None
+            )
+            if phase == "instant":
+                slots.append(expected)
+            if observed is None or expected is None or expected != observed:
+                issues.add("witness_conflict")
+            key = (
+                out.state,
+                obs.pre.obligation_sha,
+                obs.pre.witnesses_sha,
+                tuple(sorted(r.reader for r in out.reads)),
+            )
+            evidence = (observed, out.y, out.instance_id, out.pose)
+            prior = seen.setdefault(key, evidence)
+            if (
+                prior[:3] != evidence[:3]
+                or not prior[3].same_decision(out.pose)
+                or prior[3].z != out.pose.z
+                or not f.same_angle(prior[3].roll, out.pose.roll)
+                or not f.same_angle(prior[3].pitch, out.pose.pitch)
+            ):
+                issues.add("state_conflict")
+    return issues, slots
+
+
 def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
     """Rebuild Y and action differences; there are no caller-supplied win flags."""
     validate_arms(cal, bank, encode)
@@ -315,7 +440,7 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
     harm = False
     immediate = delivery = ""
     poses = []
-    slots = []
+    valid = []
     for a in cal.arms:
         t = a.trace
         harm |= bool(t and t.harm(obs))
@@ -335,25 +460,38 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         delivery += d.y if pair else "?"
         native = pair and t.origin == "designer" and t.dispatch == t.proposal
         poses.append(pair[0] if native else None)
-        slots.append(i.slots(obs) if i else None)
+        valid.append(bool(pair))
+    issues, slots = _check_effects(cal, obs, valid)
     m = poses[-1]
     diffs = []
-    for p in poses[1:3]:
-        diffs.append(
-            {
-                k
-                for k in ("x", "y", "yaw")
-                if p
-                and m
-                and p.asset_id == m.asset_id
-                and None not in (getattr(p, k), getattr(m, k))
-                and (
-                    not f.same_angle(p.yaw, m.yaw)
-                    if k == "yaw"
-                    else getattr(p, k) != getattr(m, k)
-                )
-            }
-        )
+    ties = []
+    measured = cal.arms[-1].trace
+    identifiable = True
+    for arm, p in zip(cal.arms[1:3], poses[1:3], strict=True):
+        diff = set()
+        tied = False
+        if m and p and m.asset_id == p.asset_id:
+            a, b = arm.trace.immediate, measured.immediate
+            if a.instance_id != b.instance_id or a.serializer != b.serializer:
+                issues.add("unmatched_execution")
+            else:
+                requested = _differences(p, m)
+                actual = _differences(a.pose, b.pose)
+                tied = not actual
+                if tied and (a.y != b.y or arm.trace.delivery.y != measured.delivery.y):
+                    issues.add("effect_conflict")
+                diff = requested & actual
+                if (
+                    len(requested) != 1
+                    or actual != requested
+                    or any(
+                        getattr(p, k) is None or getattr(m, k) is None
+                        for k in requested
+                    )
+                ):
+                    identifiable = False
+        ties.append(tied)
+        diffs.append(diff)
     y = "".join(
         "?" if "?" in (i, d) else "1" if i == d == "1" else "0"
         for i, d in zip(immediate, delivery, strict=True)
@@ -362,6 +500,21 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         harm = True
     protected = False if harm else None if "?" in immediate + delivery else True
     verdict = classify(y, tuple(slots[1:]), tuple(bool(x) for x in diffs), harm=harm)
+    if not harm and issues:
+        verdict = Verdict(
+            status="UNKNOWN", vs_p="unknown", vs_z="unknown", strict_rescue=False
+        )
+        protected = None
+    elif verdict.status == "FAST_ONLY":
+        verdict = verdict.model_copy(
+            update={
+                k: "tie"
+                for k, equal in zip(("vs_p", "vs_z"), ties, strict=True)
+                if equal
+            }
+        )
+    fixed = inject(r.original, r.offset, "M", api.visible(obs.pre.kind))
+
     return Qualification(
         version=f.VERSION,
         donor=bank.card.event_sha,
@@ -377,8 +530,13 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         native=tuple(x is not None for x in poses),
         # A label needs both controls. Disjoint differences cannot identify a parameter.
         parameters=tuple(sorted(set.intersection(*diffs)))
-        if verdict.status.startswith("QUALIFY_")
+        if identifiable and verdict.status.startswith("QUALIFY_")
         else (),
+        issues=tuple(sorted(issues)),
+        static_input=digest(fixed),
+        static_comparison=api.compare_inputs(cal.arms[3].sent, fixed)
+        if cal.arms[3].sent
+        else "UNKNOWN",
     )
 
 
@@ -429,6 +587,13 @@ class Input(f.F1):
     expanded: Hash
 
 
+class Transfer(f.F1):
+    """A synthetic, independently pinned D -> BF16 card grant, without response data."""
+
+    grant: bf.CardGrant
+    lineage: Audit
+
+
 class Trial(f.F1):
     """A sealed CPU-only proof. It cannot be cast to a native run permit."""
 
@@ -443,11 +608,83 @@ class Trial(f.F1):
     observations: tuple[f.Observation, ...]
     inputs: tuple[Input, ...]
     collect_job: Job
+    transfer: Transfer | None = None
     start: Nat
     expiry: Nat
 
 
-def approve_v2(plan: Trial, external_pin: str, encode: Encoder) -> Qualification:
+def _transfer(
+    plan: Trial, event: api.Event, q: Qualification, grant_pin: str | None
+) -> None:
+    """Keep Q8 lineage independent of BF16 execution identity and use permissions."""
+    proof = plan.transfer
+    donor = event.pre
+    student = plan.calibration.registration.observations[-1].pre
+    if proof is None:
+        check(
+            grant_pin is None
+            and donor.policy_sha == q.policy
+            and donor.template_sha == student.template_sha,
+            "policy or class drift",
+        )
+        return
+    g = proof.grant
+    a = proof.lineage
+    r = g.receiver
+    source = plan.roster[0]
+    check(
+        g.pin() == grant_pin
+        and g.review == plan.review.pin == plan.bank.review
+        and g.donor_event == plan.bank.card.event_sha
+        and g.donor_policy == donor.policy_sha
+        and g.donor_tools == donor.tools_sha == r.tools == student.tools_sha
+        and g.donor_sample == event.proposal_sha
+        and g.card == plan.bank.card.visible_sha
+        and g.calibration == plan.calibration.pin
+        and g.fields == q.parameters
+        and g.calibration_sample == digest(plan.calibration.arms[-1].trace.proposal)
+        and r.policy == q.policy
+        and r.template == student.template_sha
+        and g.donor_sample != g.calibration_sample,
+        "unapproved transfer",
+    )
+    check(
+        a.assignments == (source.pin,)
+        and a.fresh_geometry
+        and a.public_roles_verified
+        and a.protected_components
+        and not set(a.protected_components + a.protected_shells).intersection(
+            {
+                source.task.component,
+                source.task.shell,
+                *(node.artifact for node in a.graph),
+            }
+        ),
+        "donor source",
+    )
+    a.pure(
+        {
+            source.task.raw_row,
+            source.task.shell,
+            source.task.component,
+            plan.window.parent_u,
+            donor.policy_sha,
+            event.proposal_sha,
+        }
+    )
+    # This external graph schema can only certify Q8 ancestry. Equal-precision
+    # synthetic trials follow the original fully matched route above.
+    check(
+        g.donor_precision == "Q8"
+        and donor.template_sha == contract.TEMPLATE_SHA
+        and donor.policy_sha != r.policy,
+        "Q8 identity",
+    )
+
+
+def approve_v2(
+    plan: Trial, external_pin: str, encode: Encoder, *, grant_pin: str | None = None
+) -> Qualification:
     """Re-derive the entire D/C/R proof before each use, including reload."""
     check(type(plan) is Trial and plan.pin == external_pin, "unbound F1 plan")
     plan = Trial.decode(plan.encode())
@@ -475,7 +712,14 @@ def approve_v2(plan: Trial, external_pin: str, encode: Encoder) -> Qualification
         and len({x.controller for x in plan.inputs}) == 1,
         "no calibrated advantage",
     )
-    for item in (event.pre, *(o.pre for o in plan.observations)):
+    check(
+        event
+        and event.pre.tools_sha == obs.pre.tools_sha
+        and event.pre.kind == obs.pre.kind,
+        "donor tool semantics",
+    )
+    _transfer(plan, event, q, grant_pin)
+    for item in (o.pre for o in plan.observations):
         check(
             (item.policy_sha, item.tools_sha, item.template_sha, item.kind)
             == (q.policy, obs.pre.tools_sha, obs.pre.template_sha, obs.pre.kind),

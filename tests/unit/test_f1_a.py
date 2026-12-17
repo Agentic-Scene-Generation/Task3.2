@@ -171,14 +171,19 @@ def raw(value: object) -> bytes:
 
 
 def trace(
-    obs: f.Observation, x: int = 1, y: str = "1", slots: str = "a", harm: bool = False
+    obs: f.Observation,
+    x: int = 1,
+    y: str = "1",
+    slots: str = "a",
+    harm: bool = False,
+    call_id: str = "call",
 ) -> f.Trace:
     args = {"asset_id": "seat", "x": x, "y": 2}
-    proposal = raw([{"id": "call", "function": {"name": f.ADD, "arguments": args}}])
+    proposal = raw([{"id": call_id, "function": {"name": f.ADD, "arguments": args}}])
     receipts = raw(
         [
             {
-                "tool_call_id": "call",
+                "tool_call_id": call_id,
                 "output": {
                     "success": True,
                     "asset_id": "seat",
@@ -260,27 +265,80 @@ def trial(
     harm: bool = False,
     policy: str | None = None,
     history: str | None = None,
+    cross: bool = False,
+    native=None,
 ) -> c.Trial:
-    w = donor()
-    if policy:
+    w = native[1] if native else donor()
+    offset = w.completed - 10
+    if policy and not native:
         o = w.observations[0]
-        o = edit(o, pre=edit(o.pre, policy_sha=policy))
+        o = edit(
+            o,
+            pre=edit(
+                o.pre,
+                policy_sha=h("pure Q8") if cross else policy,
+                template_sha=c.contract.TEMPLATE_SHA if cross else c.bf.EFFECTIVE_SHA,
+            ),
+        )
         w = edit(w, observations=(o,), traces=(trace(o, slots="ab"),))
     rev = review(w, h("root"))
     bank = f.snapshot(w, rev, rev.pin)
     obs = observation("C")
     if policy:
-        obs = edit(obs, pre=edit(obs.pre, policy_sha=policy))
+        obs = edit(
+            obs,
+            pre=edit(
+                obs.pre,
+                policy_sha=policy,
+                template_sha=c.bf.EFFECTIVE_SHA,
+                tools_sha=w.observations[0].pre.tools_sha,
+            ),
+        )
     source = f.component(assignment("C"), "synthetic")
+    # Synthetic rooms have fixed, independently checkable clearance constraints.
+    all_centers = ((-3.0, -3.0, 3.0, 5.0),)
+    areas = {"a": all_centers, "b": ((1.5, 1.5, 2.5, 2.5),), "c": ()}
+    if pattern == ("a", "ab", "a", "ac"):
+        areas = {
+            "a": all_centers,
+            "b": ((0.5, 1.5, 1.5, 2.5),),
+            "c": ((1.5, 1.5, 2.5, 2.5),),
+        }
+    elif pattern == ("", "", "", ""):
+        areas = {k: () for k in "abc"}
+    fit = c.Feasibility(
+        kind="synthetic-translation-v1",
+        frame=obs.pre.observation_sha,
+        obligation=obs.pre.obligation_sha,
+        tolerance=obs.witnesses.tolerance_sha,
+        asset="seat",
+        readers=(h("one"), h("two")),
+        cells=tuple(sorted((h(k), v) for k, v in areas.items())),
+    )
+    witnesses = edit(obs.witnesses, generator_sha=fit.pin)
+    obs = edit(
+        obs,
+        witnesses=witnesses,
+        pre=edit(obs.pre, witnesses_sha=digest(witnesses.encode())),
+    )
     reg = c.prepare(
-        bank, source, (obs,), BUDGET, b"base\nimages", 5, 13, h("cpu-codec"), encode
+        bank,
+        source,
+        (obs,),
+        BUDGET,
+        b"base\nimages",
+        5,
+        offset + 13,
+        h("cpu-codec"),
+        encode,
+        fit,
     )
     arms = tuple(
         c.Arm(
             arm=k,
             job=job(k),
-            start=14 + i * 2,
-            end=15 + i * 2,
+            start=offset + 14 + i * 2,
+            end=offset + 15 + i * 2,
             pre=obs.pin,
             cache=h("cache" + k),
             session=h("session" + k),
@@ -289,23 +347,31 @@ def trial(
             sent=c.inject(reg.original, reg.offset, k, api.visible("joint")),
             trace=trace(
                 obs,
-                2 if changed and k == "M" else 1,
+                (-1, 1, 0, 2 if changed else 1)[i],
                 y[i],
                 pattern[i],
                 harm and k == "M",
+                call_id="call" + k,
             ),
             cost=BUDGET,
             missing=None,
         )
         for i, k in enumerate(c.ARMS)
     )
-    cal = c.Calibration(registration=reg, arms=arms, completed=23)
+    cal = c.Calibration(registration=reg, arms=arms, completed=offset + 23)
     from scenesmith.scene_expert.slow_memory.opsd.schema import Prompt
 
     student = observation("R")
     if policy:
         student = edit(
-            student, pre=edit(student.pre, policy_sha=policy, history_sha=history)
+            student,
+            pre=edit(
+                student.pre,
+                policy_sha=policy,
+                history_sha=history,
+                template_sha=c.bf.EFFECTIVE_SHA,
+                tools_sha=w.observations[0].pre.tools_sha,
+            ),
         )
     r = student.pre
     n = len(encode(c.PROGRAM))
@@ -321,7 +387,11 @@ def trial(
     return c.Trial(
         version=f.VERSION,
         purpose="synthetic",
-        roster=tuple(map(assignment, "DCR")),
+        roster=(
+            native[0].assignment if native else assignment("D"),
+            assignment("C"),
+            assignment("R"),
+        ),
         window=w,
         review=rev,
         bank=bank,
@@ -339,8 +409,8 @@ def trial(
             ),
         ),
         collect_job=job("collect"),
-        start=24,
-        expiry=200,
+        start=offset + 24,
+        expiry=offset + 200,
     )
 
 
@@ -385,7 +455,7 @@ def test_donor_credit() -> None:
         ("1111", ("a", "ab", "a", "ac"), True, False, "FAST_ONLY"),
         ("11?1", ("a", "a", "a", "ab"), True, False, "UNKNOWN"),
         ("1111", ("a", "a", "a", "ab"), True, True, "STOP_HARM"),
-        ("1111", ("a", "a", "a", "ab"), False, False, "FAST_ONLY"),
+        ("1111", ("a", "a", "a", "ab"), False, False, "UNKNOWN"),
         ("1011", ("a", "a", "a", "ab"), True, False, "QUALIFY_LOCAL"),
     ],
 )
@@ -1631,7 +1701,7 @@ def test_f2_circular_and_receipts_all_arms():
                 and q.delivery[k] == "?"
             )
     arms = []
-    for arm in trial(changed=False).calibration.arms:
+    for arm in trial(changed=False, pattern=("a",) * 4).calibration.arms:
         yaw = 360 if arm.arm == "M" else 0
         t = arm.trace
         proposal = json.loads(t.proposal)
@@ -1654,7 +1724,7 @@ def test_f2_circular_and_receipts_all_arms():
     assert result.event.prevention_sha is None
 
 
-def bf_pair():
+def bf_pair(*, cross=False, native=None):
     """Synthetic byte partitions and two active vocabulary entries, no model call."""
     import numpy as np
 
@@ -1667,11 +1737,17 @@ def bf_pair():
         index=bf.INDEX_SHA,
         role=bf.DESIGNER,
         parent=h("adapter0"),
-        processor=h("processor"),
+        processor=bf.PROCESSOR_PIN,
+        runtime=h("BF16 reference CPU"),
         sampling=h("sampling"),
     )
     history = ((h("call"), h("receipt"), h("reobservation")),)
-    plan = trial(policy=policy.pin, history=l.contract.digest(history))
+    plan = trial(
+        policy=policy.pin,
+        history=l.contract.digest(history),
+        cross=cross,
+        native=native,
+    )
     src = f.component(plan.roster[-1], "synthetic")
     o = plan.observations[0]
     pre = o.pre
@@ -2103,20 +2179,315 @@ def test_f2_recheck_action_scope():
     assert q.verdict.status == "STOP_HARM" and not q.parameters
     # Local gains against P on x and against Z on y do not identify a shared label.
     z = cal.arms[2]
-    baseline = trace(cal.registration.observations[0], x=2)
+    baseline = trace(cal.registration.observations[0], x=2, call_id="z-alt")
     calls = json.loads(baseline.proposal)
     calls[0]["function"]["arguments"]["y"] = 4
     results = json.loads(baseline.receipts)
     results[0]["output"]["position"]["y"] = 4
+
+    def moved(frame):
+        state = h(frame.state + "y=4")
+        return edit(
+            frame,
+            state=state,
+            pose=edit(frame.pose, y=4),
+            reads=tuple(edit(r, state=state) for r in frame.reads),
+        )
+
     changed = edit(
         baseline,
         proposal=raw(calls),
         dispatch=raw(calls),
         receipts=raw(results),
-        immediate=edit(baseline.immediate, pose=edit(baseline.immediate.pose, y=4)),
-        delivery=edit(baseline.delivery, pose=edit(baseline.delivery.pose, y=4)),
+        immediate=moved(baseline.immediate),
+        delivery=moved(baseline.delivery),
     )
     q = c.qualify(
         edit(cal, arms=(*cal.arms[:2], edit(z, trace=changed), a)), p.bank, encode
     )
     assert q.verdict.status == "QUALIFY_LOCAL" and not q.parameters
+
+
+def shifted_trace(t, *, x=None, y=None, yaw=None):
+    """Build measured states and raw DTOs independently of the proposal."""
+    results = json.loads(t.receipts)
+    result = results[0]["output"]
+    changes = {k: v for k, v in (("x", x), ("y", y), ("yaw", yaw)) if v is not None}
+    for key, value in changes.items():
+        result["rotation" if key == "yaw" else "position"][key] = value
+
+    def move(frame):
+        p = edit(frame.pose, **changes)
+        state = digest(p.encode())
+        return edit(
+            frame,
+            pose=p,
+            state=state,
+            reads=tuple(edit(r, state=state) for r in frame.reads),
+        )
+
+    return edit(
+        t, receipts=raw(results), immediate=move(t.immediate), delivery=move(t.delivery)
+    )
+
+
+def after_effects():
+    """Repeat the PI attacks with independently sealed policy evidence."""
+    plan = trial()
+    cal = plan.calibration
+    n, p, z, m = cal.arms
+
+    def grade(t):
+        return c.qualify(edit(cal, arms=(n, p, z, edit(m, trace=t))), plan.bank, encode)
+
+    def claimed(out):
+        return edit(
+            out, reads=tuple(edit(r, survivors=(h("a"), h("b"))) for r in out.reads)
+        )
+
+    copied = edit(p.trace, proposal=m.trace.proposal, dispatch=m.trace.dispatch)
+    # The proposal retains the ID of P to test a byte-for-byte copied callback.
+    calls = json.loads(copied.proposal)
+    calls[0]["id"] = json.loads(p.trace.proposal)[0]["id"]
+    copied = edit(copied, dispatch=raw(calls), proposal=raw(calls))
+    conflict = edit(
+        copied, immediate=claimed(p.trace.immediate), delivery=claimed(p.trace.delivery)
+    )
+    independent = shifted_trace(m.trace, x=1, yaw=360)
+    independent = edit(
+        independent,
+        immediate=edit(p.trace.immediate, pose=independent.immediate.pose),
+        delivery=edit(p.trace.delivery, pose=independent.delivery.pose),
+    )
+    both = json.loads(m.trace.proposal)
+    both[0]["function"]["arguments"]["y"] = 2.25
+    coupled = shifted_trace(
+        edit(m.trace, proposal=raw(both), dispatch=raw(both)), y=2.25
+    )
+    return {
+        "control": plan.qualification,
+        "copied": grade(copied),
+        "conflict": grade(conflict),
+        "independent": grade(independent),
+        "coupled": grade(coupled),
+        "different_state_same_center": grade(shifted_trace(m.trace, x=1)),
+    }
+
+
+def test_no_teaching_from_aliases():
+    q = after_effects()
+    assert (
+        q["control"].parameters == ("x",)
+        and q["control"].static_comparison == "SAME_INPUT"
+    )
+    reg = trial().calibration.registration
+    assert q["control"].static_input == reg.sent[3] != reg.sent[1]
+    assert "reused_receipt" in q["copied"].issues
+    assert (
+        "state_conflict" in q["conflict"].issues
+        and "witness_conflict" in q["conflict"].issues
+    )
+    for k in ("conflict", "copied", "different_state_same_center"):
+        assert q[k].verdict.status == "UNKNOWN"
+    assert (
+        q["independent"].verdict.status == "FAST_ONLY"
+        and q["independent"].verdict.vs_p == "tie"
+    )
+    assert q["coupled"].verdict.status == "QUALIFY_LOCAL"
+    assert not any(v.parameters for k, v in q.items() if k != "control")
+    with pytest.raises(ValueError, match="witness geometry"):
+        edit(reg.fit, tolerance=h("unapproved")).verify(reg.observations[-1])
+    obs = observation("D")
+    alt = noise_pose("natural")
+    obs = edit(
+        obs, alternatives=(alt,), pre=edit(obs.pre, candidates_sha=digest(alt.encode()))
+    )
+    evidence = f.Alternative(observation=obs.pin, pose=alt, legal=True, survivors=())
+    tr = edit(actual_add(obs), alternative=evidence)
+    result = f.extract(edit(donor(), observations=(obs,), traces=(tr,)))
+    assert result.event and result.event.prevention_sha is None
+    instant = tr.immediate
+    rounded = edit(instant.pose, x=round(instant.pose.x, 4), y=round(instant.pose.y, 4))
+    stored = edit(tr, immediate=edit(instant, pose=rounded, serializer="xy4"))
+    same = f.extract(edit(donor(), observations=(obs,), traces=(stored,)))
+    assert same.event and same.event.prevention_sha is None
+
+
+def cross_pair(native=None):
+    """Fabricated review, historical context and new read, only for the CPU reference."""
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    plan, ticket, pairs = bf_pair(cross=True, native=native)
+    ctx = pairs[0][0].identity
+    d = plan.roster[0]
+    policy = ticket.policy
+    pre = plan.window.observations[0].pre
+    rx = c.bf.Receiver(
+        precision="BF16",
+        parent=c.bf.INDEX_SHA,
+        adapter=policy.parent,
+        policy=policy.pin,
+        runtime=policy.runtime,
+        processor=policy.processor,
+        template=c.bf.EFFECTIVE_SHA,
+        tools=pre.tools_sha,
+    )
+    grant = c.bf.CardGrant(
+        purpose="synthetic-card-only",
+        donor_precision="Q8",
+        donor_policy=pre.policy_sha,
+        donor_event=plan.bank.card.event_sha,
+        donor_lineage="pure-qwen",
+        donor_tools=pre.tools_sha,
+        donor_sample=digest(plan.window.traces[0].proposal),
+        card=plan.bank.card.visible_sha,
+        review=plan.bank.review,
+        calibration=plan.calibration.pin,
+        calibration_sample=digest(plan.calibration.arms[-1].trace.proposal),
+        receiver=rx,
+        fields=plan.qualification.parameters,
+    )
+    roots = (
+        d.task.raw_row,
+        d.task.shell,
+        d.task.component,
+        plan.window.parent_u,
+        pre.policy_sha,
+        grant.donor_sample,
+    )
+    audit = sources.Audit(
+        version="opsd.source.v1",
+        assignments=(d.pin,),
+        protected_components=(h("excluded"),),
+        protected_shells=(),
+        component_review=h("cpu-review"),
+        public_roles_verified=True,
+        fresh_geometry=True,
+        prior_ineligible=(),
+        graph=tuple(
+            sources.Ancestor(artifact=x, provider="q8", parents=()) for x in roots
+        ),
+    )
+    plan = edit(plan, transfer=c.Transfer(grant=grant, lineage=audit))
+    source = c.bf.FrozenSource(
+        messages=pairs[0][0].trace.wire,
+        tools=native[2] if native else b"tools",
+        images=(b"topR", b"sideR"),
+        registry=plan.observations[0].registry.encode(),
+        control=c.CONTROL["joint"],
+        card=api.visible("joint"),
+        reply=ctx.raw,
+    )
+    sampled = plan.start + 1
+    read = c.bf.StudentRead(
+        receiver=rx,
+        sample=l.contract.digest(
+            [plan.collect_job.pin, plan.inputs[0].pin, sampled, digest(ctx.raw)]
+        ),
+        source=source.pin(),
+        identity=ctx.fingerprint(),
+        grant=grant.pin(),
+    )
+    sample = l.Sample(read, source, sampled)
+    return (
+        plan,
+        edit(ticket, trial=plan.pin, grant=grant.pin(), reads=(read.pin(),)),
+        pairs,
+        sample,
+    )
+
+
+def test_f2_reviewed_q8_transfer_only():
+    from dataclasses import replace
+
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    plan, ticket, pairs, sample = cross_pair()
+    grant = plan.transfer.grant
+    proof = l.evaluate(plan, ticket, ticket.pin, pairs, encode, samples=(sample,))
+    assert proof.weights and len(proof.weights) == 4
+    assert plan.window.observations[0].pre.policy_sha != ticket.policy.pin
+    with pytest.raises(ValueError, match="unapproved transfer"):
+        c.approve_v2(plan, plan.pin, encode)
+    unapproved = edit(plan, transfer=None)
+    with pytest.raises(ValueError, match="policy or class drift"):
+        c.approve_v2(unapproved, unapproved.pin, encode)
+    audit = plan.transfer.lineage
+    foreign = edit(
+        audit, graph=(edit(audit.graph[0], provider="astra"), *audit.graph[1:])
+    )
+    mixed = edit(plan, transfer=edit(plan.transfer, lineage=foreign))
+    with pytest.raises(ValueError, match="closed ancestor"):
+        c.approve_v2(mixed, mixed.pin, encode, grant_pin=ticket.grant)
+    for field in ("policy_sha", "template_sha", "tools_sha"):
+        o = plan.observations[0]
+        altered = edit(o, pre=edit(o.pre, **{field: h("other")}))
+        moved = edit(
+            plan,
+            observations=(altered,),
+            inputs=(edit(plan.inputs[0], observation=altered.pin),),
+        )
+        with pytest.raises(ValueError, match="policy or class drift"):
+            c.approve_v2(moved, moved.pin, encode, grant_pin=ticket.grant)
+    for k in ("adapter", "runtime", "policy", "tools"):
+        altered = edit(grant.receiver, **{k: h("other")})
+        ref = edit(sample.read, receiver=altered)
+        new_ticket = edit(ticket, reads=(ref.pin(),))
+        with pytest.raises(ValueError):
+            l.evaluate(
+                plan,
+                new_ticket,
+                new_ticket.pin,
+                pairs,
+                encode,
+                samples=(replace(sample, read=ref),),
+            )
+    for old in (grant.donor_sample, grant.calibration_sample):
+        ref = edit(sample.read, sample=old)
+        new_ticket = edit(ticket, reads=(ref.pin(),))
+        with pytest.raises(ValueError, match="stale sample"):
+            l.evaluate(
+                plan,
+                new_ticket,
+                new_ticket.pin,
+                pairs,
+                encode,
+                samples=(replace(sample, read=ref),),
+            )
+    for bad in (
+        replace(sample, sampled=0),
+        replace(
+            sample, source=replace(sample.source, reply=plan.window.traces[0].proposal)
+        ),
+        replace(sample, source=replace(sample.source, tools=b"mutated")),
+    ):
+        with pytest.raises(ValueError):
+            l.evaluate(plan, ticket, ticket.pin, pairs, encode, samples=(bad,))
+    with pytest.raises(ValueError, match="missing independent"):
+        l.evaluate(plan, ticket, ticket.pin, pairs, encode)
+
+
+def linked_replay(directory):
+    """Connect the sealed SDK D window to the four synthetic arms and CPU R score."""
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    outer = e.ColdPlan.decode((directory / "outer.json").read_bytes())
+    window = f.Window.decode((directory / "window.json").read_bytes())
+    result = f.Extraction.decode((directory / "extraction.json").read_bytes())
+    tools = raw(json.loads((directory / "1.request").read_bytes())["tools"])
+    assert digest(tools) == outer.tools and result == f.extract(window)
+    assert window.source == f.component(outer.assignment, "synthetic")
+    plan, ticket, pairs, sample = cross_pair((outer, window, tools))
+    assert plan.bank.card.event_sha == digest(result.event.encode())
+    assert plan.window.encode() == (directory / "window.json").read_bytes()
+    proof = l.evaluate(plan, ticket, ticket.pin, pairs, encode, samples=(sample,))
+    assert len(proof.weights) == 4 and proof.loss > 0
+    assert plan.qualification.verdict.status == "QUALIFY_LOCAL"
+    assert plan.qualification.static_comparison == "SAME_INPUT"
+    return plan, ticket, sample, proof
+
+
+def test_f2_one_sdk_window_through_calibration_and_scoring(tmp_path):
+    cap, _, _ = sdk_visit(tmp_path)
+    linked_replay(cap.private)

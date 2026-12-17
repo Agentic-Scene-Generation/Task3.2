@@ -29,6 +29,7 @@ class Policy(f.F1):
     parent: Hash
     sampling: Hash
     processor: Hash
+    runtime: Hash
 
 
 class Ticket(f.F1):
@@ -40,6 +41,8 @@ class Ticket(f.F1):
     library: Hash
     code: Hash
     batch: tuple[Hash, ...]
+    grant: Hash | None = None
+    reads: tuple[Hash, ...] = ()
 
     @property
     def key(self) -> str:
@@ -93,12 +96,65 @@ class Evidence:
     score_pin: str
 
 
+@dataclass(frozen=True)
+class Sample:
+    """Independent immutable sampling receipt. The source is never used as a prompt."""
+
+    read: bf.StudentRead
+    source: bf.FrozenSource
+    sampled: int
+    root: Path | None = None
+
+
+def _verify_sample(
+    plan: c.Trial, ticket: Ticket, k: int, sample: Sample, stream: bf.ScoreStream
+) -> None:
+    grant = plan.transfer.grant
+    r = grant.receiver
+    source = sample.source
+    raw = stream.identity.raw
+    old = {
+        digest(t.proposal)
+        for t in (*plan.window.traces, *(a.trace for a in plan.calibration.arms))
+        if t
+    }
+    check(
+        plan.start <= sample.sampled < plan.expiry
+        and r.runtime == ticket.policy.runtime
+        and r.adapter == ticket.policy.parent
+        and r.processor == ticket.policy.processor
+        and r.policy == ticket.policy.pin
+        and sample.read.sample
+        == contract.digest(
+            [plan.collect_job.pin, plan.inputs[k].pin, sample.sampled, digest(raw)]
+        )
+        and sample.read.sample not in old
+        and digest(raw) not in old
+        and tuple(digest(img) for img in source.images)
+        == plan.observations[k].pre.images
+        and source.registry == plan.observations[k].registry.encode()
+        and (sample.root is not None or source.messages == stream.trace.wire)
+        and source.control == c.CONTROL[plan.observations[k].pre.kind],
+        "stale sample or receiver",
+    )
+    bf.verify_transfer(
+        grant,
+        sample.read,
+        stream.identity,
+        source,
+        grant_pin=ticket.grant,
+        read_pin=ticket.reads[k],
+    )
+
+
 def evaluate(
     plan: c.Trial,
     ticket: Ticket,
     pinned: str,
     pairs: tuple[tuple[bf.ScoreStream, bf.ScoreStream], ...],
     encode: c.Encoder,
+    *,
+    samples: tuple[Sample, ...] = (),
 ) -> Evidence:
     """Rebuild action scopes from C, verify BOTH causal prefixes, stream FP32 KL."""
     check(
@@ -109,9 +165,24 @@ def evaluate(
         and f.unique(ticket.batch),
         "batch scope",
     )
-    q = c.approve_v2(plan, ticket.trial, encode)
+    q = c.approve_v2(plan, ticket.trial, encode, grant_pin=ticket.grant)
+    check(
+        (plan.transfer is None and not samples and not ticket.reads)
+        or (
+            plan.transfer is not None
+            and len(samples) == len(ticket.reads) == len(pairs)
+            and f.unique(ticket.reads)
+            and f.unique(tuple(item.read.sample for item in samples))
+        ),
+        "missing independent sampling receipt",
+    )
     policy = ticket.policy
-    check(q.policy == policy.pin, "requires same-precision BF16 calibration")
+    check(
+        q.policy == policy.pin
+        and plan.calibration.registration.observations[-1].pre.template_sha
+        == bf.EFFECTIVE_SHA,
+        "requires same-precision BF16 calibration",
+    )
     family = f.component(plan.roster[-1], "synthetic")
     decisions = []
     counts = []
@@ -157,6 +228,8 @@ def evaluate(
             and t.trace.inserted == encode(t.trace.card),
             "unbound student or teacher",
         )
+        if samples:
+            _verify_sample(plan, ticket, k, samples[k], s)
         segments = spans.segment_reply(
             ctx.raw,
             ctx.pieces,
@@ -210,7 +283,24 @@ def evaluate(
                     "reason": "NO_ACTION",
                 }
             )
-        for i, student, teacher in bf.pair_scores(s, t, mask):
+        if tr.layout is not None or t.trace.layout is not None:
+            check(samples and samples[k].root is not None, "frozen replay required")
+            sample = samples[k]
+            rows = bf.frozen_pair_scores(
+                s,
+                t,
+                mask,
+                root=sample.root,
+                source=sample.source,
+                grant=plan.transfer.grant,
+                read=sample.read,
+                grant_pin=ticket.grant,
+                read_pin=ticket.reads[k],
+            )
+        else:
+            check(not samples or samples[k].root is None, "missing frozen layout")
+            rows = bf.pair_scores(s, t, mask)
+        for i, student, teacher in rows:
             losses[reply, i] = float(bf.forward_kl(student, teacher))
             hashes.append(
                 (reply, i, digest(student.tobytes()), digest(teacher.tobytes()))
