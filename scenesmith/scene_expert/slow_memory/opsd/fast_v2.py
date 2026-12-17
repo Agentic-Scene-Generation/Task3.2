@@ -158,10 +158,27 @@ class Write(F1):
     affected: tuple[Key, ...] = Field(min_length=1)
 
 
+def view_pin(
+    instances: tuple[str, ...],
+    state: str,
+    epoch: int,
+    registry: str,
+    images: tuple[str, ...],
+    geometry: str | None = None,
+) -> str:
+    """Bind both camera receipts to a single scene revision and catalog."""
+    return digest(
+        json.dumps(
+            [instances, state, epoch, registry, images, geometry], separators=(",", ":")
+        ).encode()
+    )
+
+
 class Observation(F1):
     """Pre-action only. No proposal, result or hidden labels."""
 
     pre: api.Pre
+    geometry: Hash | None = None
     registry: Registry
     instances: tuple[Key, ...]
     witnesses: api.WitnessPlan
@@ -179,7 +196,14 @@ class Observation(F1):
             p.assets_sha == self.registry.pin
             and p.scene_version == self.registry.version
             and p.instances_sha
-            == digest(json.dumps(self.instances, separators=(",", ":")).encode())
+            == view_pin(
+                self.instances,
+                p.observation_sha,
+                p.scene_version,
+                p.assets_sha,
+                p.images,
+                self.geometry,
+            )
             and p.witnesses_sha == digest(w.encode())
             and p.obligation_sha == w.obligation_sha
             and unique(p.images)
@@ -522,6 +546,8 @@ class Trace(F1):
             if (
                 not t.matches(obj, actual)
                 or writes is None
+                or not (set(t.instances) ^ set(i.instances))
+                <= {k for w in writes for k in w.affected}
                 or t.version != i.version + len(writes)
                 or not unique((m.call_id, *(w.call_id for w in writes)))
                 or any(
@@ -652,6 +678,8 @@ def extract(window: Window) -> Extraction:
             )
             if (
                 expected == alt.pose
+                and i.pose is not None
+                and not alt.pose.same_decision(i.pose)
                 and alt.observation == obs.pin
                 and alt.legal
                 and kept

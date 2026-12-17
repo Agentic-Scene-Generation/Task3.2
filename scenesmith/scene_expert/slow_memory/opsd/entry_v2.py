@@ -594,7 +594,12 @@ class Validation(f.F1):
 class ColdPlan(f.F1):
     """PI release for one initial Q8 D. No bank, adapter or command override."""
 
-    schema_id: Literal["scenersi.f2.cold.1"]
+    schema_id: Literal["scenersi.f2.cold.2"]
+    visit: Hash
+    channel: Literal["base"]
+    prompt: Hash
+    rendered: Hash
+    provider: Hash
     kind: Literal["f1_d"]
     owner: Literal["A"]
     job: Job
@@ -701,12 +706,71 @@ def _wire(value: object) -> bytes:
     ).encode()
 
 
+class Instance(f.F1):
+    """Canonical transform and asset as read from the native registry."""
+
+    identity: Key
+    asset: Key
+    matrix: tuple[float, ...] = Field(min_length=16, max_length=16)
+    scale: float = Field(gt=0)
+
+
+class Snapshot(f.F1):
+    """Immutable raw evidence shared by the readers, never inferred from a tool result."""
+
+    version: Nat
+    state: Hash
+    objects: tuple[Instance, ...]
+
+    @property
+    def ids(self) -> tuple[str, ...]:
+        return tuple(item.identity for item in self.objects)
+
+    @classmethod
+    def read(cls, scene: Any, version: int, resolve: Any) -> Snapshot:
+        """Capture all objects, including unrelated furniture, in stable order."""
+        state = vision.version(scene)
+        objects = []
+        for obj in scene.objects.values():
+            matrix = np.array(obj.transform.GetAsMatrix4(), dtype=float, copy=True)
+            check(
+                matrix.shape == (4, 4) and np.array_equal(matrix[3], [0, 0, 0, 1]),
+                "invalid transform",
+            )
+            objects.append(
+                Instance(
+                    identity=str(obj.object_id),
+                    asset=resolve(obj),
+                    scale=float(obj.scale_factor),
+                    matrix=tuple(map(float, matrix.flat)),
+                )
+            )
+        snap = cls(
+            state=state,
+            version=version,
+            objects=tuple(sorted(objects, key=lambda obj: obj.identity)),
+        )
+        check(
+            f.unique(snap.ids) and vision.version(scene) == state, "unstable inventory"
+        )
+        return snap
+
+    def changes(self, other: Snapshot) -> tuple[str, ...]:
+        """Additions, removals, transforms, scales and asset substitutions."""
+        a, b = ({o.identity: o for o in s.objects} for s in (self, other))
+        return tuple(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))
+
+
 def _scene_read(scene: Any, frame: f.Outcome) -> None:
     """Bind the independent state reader to the actual live transform inventory."""
     check(scene is not None and vision.version(scene) == frame.state, "foreign state")
+    objects = {str(x.object_id): x for x in scene.objects.values()}
+    check(
+        len(objects) == len(scene.objects) and set(objects) == set(frame.instances),
+        "scene inventory",
+    )
     if frame.pose is None or not frame.instance_id:
         return
-    objects = {str(x.object_id): x for x in scene.objects.values()}
     check(
         frame.instance_id in objects and len(objects) == len(scene.objects),
         "missing instance",
@@ -742,7 +806,10 @@ class ColdCapture:
     callbacks, before the next prepare. Neither evidence nor hints enter prompts.
     """
 
-    def __init__(self, plan: ColdPlan, private: Path, deadline: int):
+    def __init__(
+        self, plan: ColdPlan, private: Path, deadline: int, *, rehearsal: bool = False
+    ):
+        self.rehearsal = rehearsal
         self.plan = plan
         self.private = private
         self.deadline = deadline
@@ -753,6 +820,75 @@ class ColdCapture:
         self.active: DesignerSession | None = None
         self.spent = 0
         self.halted = False
+        self.terminal = False
+        self.history: list[Snapshot] = []
+        self.writes: list[f.Write] = []
+        self.frames: dict[str, tuple[Snapshot, tuple[str, ...], int]] = {}
+        self.clock = 0
+        self.decision = None
+
+    def bind(self, source: str, launch: dict, resolve: Any) -> None:
+        """One-way signed D -> pinned visit -> native launch. Never relabel the receipt."""
+        p = self.plan
+        check(
+            not hasattr(self, "launch")
+            and digest(source.encode()) == p.prompt
+            and launch["arm"] == p.channel
+            and launch["plan_sha256"] == p.visit
+            and launch["assignment_id"] == p.assignment.pin
+            and launch["attempt_id"] == p.job.run
+            and launch["job_uid"] == p.job.job
+            and launch["worker_uid"] == p.job.worker
+            and launch["target"]["case_id"] == p.assignment.task.case
+            and launch["target"]["prompt_sha256"] == p.prompt
+            and launch["fast_condition"] == "cold_empty"
+            and launch["identity"]
+            == contract.identity(launch["identity"]["session"], p.visit),
+            "foreign visit",
+        )
+        self.launch = digest(_wire(launch))
+        self.resolve = resolve
+        self._save(
+            "link.json",
+            _wire(
+                {
+                    "outer": p.pin,
+                    "role": p.assignment.role,
+                    "visit": p.visit,
+                    "launch": self.launch,
+                    "source": p.prompt,
+                    "rendered": p.rendered,
+                    "channel": p.channel,
+                    "job": p.job.model_dump(),
+                }
+            ),
+        )
+
+    def snapshot(self) -> Snapshot:
+        """Read the current scene, rejecting any mutation outside the observer."""
+        now = Snapshot.read(self.scene, self.history[-1].version, self.resolve)
+        check(now == self.history[-1], "unlogged change")
+        return now
+
+    def transition(self, call_id: str, version: int) -> None:
+        """Observe every native write immediately, including delivery-time changes."""
+        self._live()
+        previous = self.history[-1]
+        after = Snapshot.read(self.scene, version, self.resolve)
+        affected = previous.changes(after)
+        check(
+            version == previous.version + 1
+            and call_id not in {x.call_id for x in self.writes},
+            "write order",
+        )
+        self._save(f"scene.{version}.json", after.encode())
+        self.history.append(after)
+        if affected:
+            write = f.Write(version=version, call_id=call_id, affected=affected)
+            self.writes.append(write)
+            self._save(f"write.{version}.json", write.encode())
+        else:
+            self._save(f"noop.{version}", call_id.encode())
 
     def _live(self) -> None:
         check(not self.halted and time.time_ns() < self.deadline, "cold stop")
@@ -776,8 +912,12 @@ class ColdCapture:
             and session.initial
             and session.state == "sent"
             and session.rid not in self.requests
-            and row["plan_sha256"] == self.plan.pin
-            and row["arm"] == "D"
+            and not self.terminal
+            and hasattr(self, "launch")
+            and session.turn == k
+            and (k == 0 or self.decision == session.decision)
+            and row["plan_sha256"] == self.plan.visit
+            and row["arm"] == self.plan.channel
             and row["case_id"] == self.plan.assignment.task.case
             and row["stage"] == "furniture"
             and row["role"] == "designer"
@@ -795,9 +935,30 @@ class ColdCapture:
             "cold context",
         )
         self._save(f"{k}.request", request)
-        self._save(f"{k}.dispatch", _wire(row["designer_binding"]))
+        self._save(f"{k}.dispatch", _wire(row))
         if k == 0:
             self.scene = session.scene
+            self.decision = session.decision
+            check(
+                session.intent.messages_sha256 == self.plan.rendered, "template source"
+            )
+            initial = Snapshot.read(self.scene, session.writes.epoch, self.resolve)
+            self.history.append(initial)
+            self._save(f"scene.{initial.version}.json", initial.encode())
+        current = self.snapshot()
+        check(current.version == session.writes.epoch, "wrong epoch")
+        self._save(
+            f"{k}.join",
+            _wire(
+                {
+                    "source": self.plan.prompt,
+                    "template": self.plan.rendered,
+                    "projected": session.intent.messages_sha256,
+                    "request": digest(request),
+                    "scene": current.pin,
+                }
+            ),
+        )
         check(
             session.scene is not None and self.scene is session.scene,
             "scene replacement",
@@ -810,7 +971,20 @@ class ColdCapture:
         else:
             p = obs.pre
             check(
-                p.opportunity == len(self.traces)
+                p.prompt_sha == self.plan.prompt
+                and obs.instances == current.ids
+                and obs.geometry == current.pin
+                and p.observation_sha == current.state
+                and session.live in self.frames
+                and self.frames[session.live]
+                == (
+                    current,
+                    p.images,
+                    session.observations[session.live]["observed_ns"],
+                )
+                and obs.current == current.version
+                and p.scene_version == current.version
+                and p.opportunity == len(self.traces)
                 and p.policy_sha == self.plan.policy
                 and p.template_sha == contract.TEMPLATE_SHA
                 and p.tools_sha == self.plan.tools
@@ -858,7 +1032,15 @@ class ColdCapture:
 
                 check(tool.name not in MUTATIONS, "unobserved mutation")
             self.calls.append(row)
-            return await tool.on_invoke_tool(ctx, arguments)
+            from ...group_accounting import MUTATIONS
+
+            before = self.snapshot()
+            result = await tool.on_invoke_tool(ctx, arguments)
+            if tool.name in MUTATIONS:
+                self.transition(cid, self.active.writes.epoch)
+            else:
+                check(self.snapshot() == before, "read changed scene")
+            return result
 
         return replace(tool, on_invoke_tool=invoke)
 
@@ -871,7 +1053,18 @@ class ColdCapture:
             if snapshot.harm:
                 self.halted = True
             else:
+                current = self.snapshot()
+                check(current.version == snapshot.version, "snapshot time")
                 _scene_read(self.scene, snapshot)
+                if snapshot.pose:
+                    check(
+                        any(
+                            o.identity == snapshot.instance_id
+                            and o.asset == snapshot.pose.asset_id
+                            for o in current.objects
+                        ),
+                        "asset substitution",
+                    )
 
     def returned(
         self, session: DesignerSession, reply: bytes, immediate: f.Outcome | None
@@ -885,6 +1078,30 @@ class ColdCapture:
             and session.state in ("tools", "done"),
             "response drift",
         )
+        self._live()
+        self.terminal = session.state == "done"
+        if session.live and session.live not in self.frames:
+            frame = session.observations[session.live]
+            current = self.snapshot()
+            images = tuple(v["sha256"] for v in vision.media(session.urls))
+            when = frame["observed_ns"]
+            check(
+                self.clock < when <= time.time_ns()
+                and frame["scene_sha256"] == current.state
+                and session.live in session.results
+                and session.calls[session.live][0] == "observe_scene"
+                and not any(
+                    pic == images and prev != current
+                    for prev, pic, _ in self.frames.values()
+                ),
+                "stale render",
+            )
+            self.frames[session.live] = (current, images, when)
+            self.clock = when
+            self._save(
+                f"{k}.render",
+                _wire({"scene": current.pin, "frame": frame, "images": images}),
+            )
         self._read(immediate)
         body = f._read_json(reply)
         tokens = body["usage"]["completion_tokens"]
@@ -939,6 +1156,14 @@ class ColdCapture:
                 "unobserved intervening mutation",
             )
             f.verify_exchange(session, self.bound, reply, obs, trace)
+        if not self.halted and immediate and trace.execution(obs, final=False):
+            check(
+                self.writes
+                and self.writes[-1].version == immediate.version
+                and self.writes[-1].affected == (immediate.instance_id,)
+                and self.writes[-1].call_id == trace.execution(obs, final=False)[2],
+                "unexpected ADD effects",
+            )
         self.traces.append(trace)
         self.active = None
 
@@ -949,6 +1174,7 @@ class ColdCapture:
         check(
             self.active is None
             and self.requests
+            and (self.terminal or self.halted)
             and set(deliveries) <= set(range(len(self.traces))),
             "incomplete window",
         )
@@ -956,16 +1182,26 @@ class ColdCapture:
         latest = max((o.current for o in self.observations), default=0)
         for k, (out, writes) in deliveries.items():
             self._read(out)
-            check(out.version >= latest, "stale terminal snapshot")
+            instant = rows[k].immediate
+            check(
+                instant
+                and out.version >= latest
+                and out.version >= instant.version
+                and writes
+                == tuple(w for w in self.writes if w.version > instant.version),
+                "stale terminal snapshot",
+            )
             rows[k] = f.Trace.model_validate(
                 {**rows[k].model_dump(), "delivery": out, "subsequent": writes}
             )
         now = time.time_ns()
         check(now < self.deadline or self.halted, "expired window")
-        if not rows:
+        if not rows or self.halted:
             return None
         return f.Window(
-            source=f.component(self.plan.assignment, "open"),
+            source=f.component(
+                self.plan.assignment, "synthetic" if self.rehearsal else "open"
+            ),
             parent_u=self.plan.parent_u,
             observations=tuple(self.observations),
             traces=tuple(rows),
@@ -1056,6 +1292,7 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
     _pinned(root / "source.sha256", release.source)
     _pinned(root / "entry.sh", release.entry)
     _pinned(root / "d_native.py", release.driver)
+    _pinned(root / "d_provider.py", release.provider)
     data = _pinned(tree / "private" / "inputs.json", release.inputs)
     audit = read(tree / "private" / "audit.json", release.audit, sources.Audit)
     prompts = f.intake(
@@ -1097,7 +1334,11 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
             capture._save("window.json", window.encode())
             result = f.extract(window)
         else:
-            result = f.Extraction(status="UNKNOWN", event=None, rejected=())
+            result = f.Extraction(
+                status="STOP_HARM" if capture.halted else "UNKNOWN",
+                event=None,
+                rejected=(),
+            )
         capture._save("extraction.json", result.encode())
         return result
     finally:

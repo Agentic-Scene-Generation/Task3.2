@@ -125,7 +125,9 @@ def observation(role: str, index: int = 0) -> f.Observation:
         images=(h("top" + role), h("side" + role)),
         scene_version=7,
         assets_sha=reg.pin,
-        instances_sha=h("[]"),
+        instances_sha=f.view_pin(
+            (), h("public" + role), 7, reg.pin, (h("top" + role), h("side" + role))
+        ),
         candidates_sha=digest(alt.encode()),
         budget_sha=BUDGET.pin,
         opportunity=index,
@@ -900,7 +902,12 @@ def cold_fixtures():
         ),
     )
     plan = e.ColdPlan(
-        schema_id="scenersi.f2.cold.1",
+        schema_id="scenersi.f2.cold.2",
+        visit=h("visit"),
+        channel="base",
+        prompt=h("taskD"),
+        rendered=h("rendered"),
+        provider=h("provider"),
         kind="f1_d",
         owner="A",
         job=job("fake"),
@@ -958,192 +965,55 @@ def test_f2_cold_limits(tmp_path):
         e.claim_once(tmp_path, plan.job.run, h("different"))
 
 
-def test_f2_cold_session(tmp_path, monkeypatch):
-    """Real receive, SDK wrapper and callback. No HTTP, scene, key, weights or scheduler."""
+def sdk_visit(tmp_path, case="control"):
+    """A three-turn real SDK rehearsal. All world and model inputs are synthetic."""
     import asyncio
-    import tarfile
     import time
-    from dataclasses import dataclass
+    from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
+    import httpx
     import numpy as np
+    from agents import (
+        Agent,
+        FunctionTool,
+        ModelSettings,
+        OpenAIChatCompletionsModel,
+        RunConfig,
+    )
+    from agents.tool import ToolOutputImage, ToolOutputText
+    from openai import AsyncOpenAI
+    from PIL import Image
 
-    from scenesmith.scene_expert.qwen4 import designer_intent, designer_session
+    from control import d_native
+    from scenesmith.scene_expert import natural_visit
+    from scenesmith.scene_expert.qwen4 import designer_intent as di
+    from scenesmith.scene_expert.qwen4 import designer_session, visit
     from scenesmith.scene_expert.qwen4 import observation as vision
-    from scenesmith.scene_expert.qwen4.observation import VIEWS
-    from scenesmith.scene_expert.slow_memory.demonstration_cli import pack
+    from scenesmith.scene_expert.slow_memory import repair_boundaries, repair_policy
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 
     plan, _, _ = cold_fixtures()
-    monkeypatch.chdir(tmp_path)
-    dest = tmp_path / "outputs" / "scenersi" / plan.job.run
-    private = dest / "private"
+    original = "A seat near a table."
+    instructions = "Use the public furniture tools."
+    text = "Design the room. " + original
+    private = tmp_path / "outputs" / "scenersi" / plan.job.run / "private"
     private.mkdir(parents=True)
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64," + img},
-                }
-                for img in ("dG9w", "c2lkZQ==")
-            ],
-        }
-    ]
-    tools = [
-        {
-            "type": "function",
-            "function": {"name": f.ADD, "parameters": {"type": "object"}},
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_available_assets",
-                "parameters": {"type": "object"},
-            },
-        },
-    ]
-    intent = designer_intent.freeze_turn(messages, tools)
-    wire = raw(
-        {
-            "model": intent.model,
-            "messages": messages,
-            "tools": tools,
-            **designer_intent.chat_template_kwargs_from_effort(
-                designer_intent.effort("furniture", "designer"), intent.model
-            ),
-        }
-    )
-    plan = edit(plan, tools=intent.tools_sha256)
-    cap = e.ColdCapture(plan, private, time.time_ns() + 10**10)
-    session = designer_session.DesignerSession("decision", "synthetic", initial=True)
-    scene = SimpleNamespace(objects={}, content_hash=lambda: "synthetic")
-    session.scene = session.writes.scene = scene
-    obs = observation("D")
-    images = tuple(v[2] for v in intent.images)
-    context = edit(
-        obs.pre.context,
-        views=tuple(
-            edit(v, image_sha=img)
-            for v, img in zip(obs.pre.context.views, images, strict=True)
-        ),
-    )
-    obs = edit(
-        obs,
-        pre=edit(
-            obs.pre,
-            template_sha=e.contract.TEMPLATE_SHA,
-            images=images,
-            observation_sha=vision.version(scene),
-            tools_sha=plan.tools,
-            context=context,
-        ),
-    )
-    t = actual_add(obs)
-    session.state = "projected"
-    session.epoch = obs.current
-    session.writes.epoch = obs.current
-    session.live = "frame"
-    session.rid = "req"
-    session.enabled = {f.ADD}
-    session.observations = {
-        "frame": {
-            "scene_sha256": obs.pre.observation_sha,
-            "views": [
-                {"view": v, "sha256": img} for v, img in zip(VIEWS, obs.pre.images)
-            ],
-        }
-    }
-    session.intent = intent
-    session.slot = None
-    session.outputs = {}
-    session.projected = []
-    row = {
-        "plan_sha256": plan.pin,
-        "arm": "D",
-        "job_uid": plan.job.job,
-        "worker_uid": plan.job.worker,
-        "case_id": plan.assignment.task.case,
-        "role": "designer",
-        "stage": "furniture",
-        "event": "request_initial_design",
-        "decision_id": session.decision,
-        "request_id": "req",
-        "request_sha256": digest(wire),
-    }
+    scene = SimpleNamespace(objects={}, content_hash=lambda: "fixture-room")
+    pixels = tmp_path / "pixels"
+    pixels.mkdir()
+    for idx, view in enumerate(vision.VIEWS):
+        Image.new("RGB", (1536, 1536), (40 + idx, 108, 22)).save(
+            pixels / (view + ".png")
+        )
 
-    @dataclass
-    class ReadTool:
-        name: str
-        on_invoke_tool: object
-
-    async def listing(ctx, args):
-        return '{"success":true,"assets":["seat"]}'
-
-    initial = designer_session.DesignerSession("look", "synthetic", initial=True)
-    initial.state = "projected"
-    initial.scene = initial.writes.scene = scene
-    initial.slot = None
-    initial.outputs = {}
-    initial.projected = []
-    initial.enabled = {"list_available_assets", f.ADD}
-    initial.intent = intent
-    first = {**row, "request_id": "read", "decision_id": "look"}
-    initial.dispatch(first, wire)
-    cap.sent(initial, None, wire, first)
-    answer = raw(
-        {
-            "choices": [
-                {
-                    "finish_reason": "tool_calls",
-                    "message": {
-                        "role": "assistant",
-                        "tool_calls": [
-                            {
-                                "id": "list",
-                                "type": "function",
-                                "function": {
-                                    "name": "list_available_assets",
-                                    "arguments": "{}",
-                                },
-                            }
-                        ],
-                    },
-                }
-            ],
-            "usage": {"completion_tokens": 10},
-        }
-    )
-    initial.receive("read", answer)
-    read_tool = initial.wrap(cap.watch(ReadTool("list_available_assets", listing)))
-    asyncio.run(read_tool.on_invoke_tool(SimpleNamespace(tool_call_id="list"), "{}"))
-    cap.returned(initial, answer, None)
-    assert (
-        cap.spent == 10 and not cap.observations and (private / "0.receipts").exists()
-    )
-    session.dispatch(row, wire)
-    with pytest.raises(ValueError, match="cold context"):
-        cap.sent(session, obs, wire, {**row, "worker_uid": "other"})
-    cap.sent(session, obs, wire, row)
-    calls = json.loads(t.proposal)
-    reply = raw(
-        {
-            "choices": [
-                {
-                    "finish_reason": "tool_calls",
-                    "message": {"role": "assistant", "tool_calls": calls},
-                }
-            ],
-            "usage": {"completion_tokens": 15},
-        }
-    )
-    session.receive("req", reply)
-
-    @dataclass
-    class Tool:
-        name: str
-        on_invoke_tool: object
+    async def look(ctx, args):
+        assert args == "{}"
+        urls = vision.CAPTURE.get()(pixels)
+        return [
+            *(ToolOutputImage(image_url=url) for url in urls),
+            ToolOutputText(text="views recorded"),
+        ]
 
     async def handler(ctx, arguments):
         import math
@@ -1166,6 +1036,7 @@ def test_f2_cold_session(tmp_path, monkeypatch):
         matrix[:3, 3] = [physical.x, physical.y, 0.0]
         scene.objects["new"] = SimpleNamespace(
             object_id="new",
+            asset_id="seat",
             transform=SimpleNamespace(GetAsMatrix4=lambda: matrix),
             scale_factor=1.0,
         )
@@ -1188,38 +1059,394 @@ def test_f2_cold_session(tmp_path, monkeypatch):
             success=True,
             message="synthetic",
             asset_id="seat",
-            object_id="new",
+            object_id="wrong" if case == "wrong" else "new",
             position=dto["Position3D"](*matrix[:3, 3]),
-            rotation=dto["Rotation3D"](0.0, 0.0, physical.yaw),
+            rotation=dto["Rotation3D"](
+                0.0, 0.0, math.degrees(math.atan2(matrix[1, 0], matrix[0, 0]))
+            ),
             has_geometry=True,
         ).to_json()
 
-    tool = session.wrap(cap.watch(Tool(f.ADD, handler)))
-    asyncio.run(
-        tool.on_invoke_tool(
-            SimpleNamespace(tool_call_id="call"), calls[0]["function"]["arguments"]
+    def tool(name, fn, properties):
+        return FunctionTool(
+            name=name,
+            description=name,
+            params_json_schema={
+                "type": "object",
+                "properties": properties,
+                "required": [k for k in properties if k != "yaw"],
+                "additionalProperties": False,
+            },
+            strict_json_schema=False,
+            on_invoke_tool=fn,
         )
+
+    tools = [
+        tool("observe_scene", look, {}),
+        tool(
+            f.ADD,
+            handler,
+            {
+                "asset_id": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "yaw": {"type": "number"},
+            },
+        ),
+    ]
+    intent = di.freeze_sdk_turn(
+        designer_session.initial_messages(
+            instructions, [{"role": "user", "content": text}]
+        ),
+        tools,
     )
-    state = vision.version(scene)
+    policy = {
+        "schema": repair_policy.SCHEMA,
+        "base_model": visit.ALIAS,
+        "condition": "base",
+        "base_sha256": visit.BUNDLE_SHA,
+        "fast_sha256": h("empty"),
+        "processor_sha256": h("proc"),
+    }
+    task = plan.assignment.task
+    target = {
+        "namespace": task.namespace,
+        "case_id": task.case,
+        "raw_row_sha256": task.raw_row,
+        "family": task.family,
+        "prompt_sha256": h(original),
+        "geometry_source": "fresh_text",
+    }
+    semantics = {
+        "spans": ["seat near a table"],
+        "predicate": {
+            "stage": "furniture",
+            "relation": "near",
+            "strength": "hard",
+            "source": "explicit_prompt",
+            "subjects": {"category": "seat", "count": 1},
+            "targets": {"category": "table", "count": 1},
+            "groups": [],
+        },
+    }
+    repair = {
+        "schema": repair_boundaries.SCHEMA,
+        "template_sha256": h("processor-template"),
+        "prompt_sha256": h(original),
+        "constraints": {"pair": "furniture"},
+        "protections": ["seat"],
+        "semantics": {"pair": semantics},
+    }
+    mapping = {
+        "gguf_bundle_sha256": visit.BUNDLE_SHA,
+        "processor_sha256": h("proc"),
+        "template_sha256": visit.TEMPLATE_SHA,
+        "processor_template_sha256": repair["template_sha256"],
+        "base_source_sha256": h("test source"),
+    }
+    spec = {
+        "schema": visit.VERSION,
+        "profile": visit.profile(),
+        "views": ["top", "side"],
+        "render": {"engine": "EEVEE", "pixels": 1536, "samples": 4},
+        "stage_budget": natural_visit.baseline_stage_budget(),
+        "attempts": 1,
+        "training": False,
+        "mapping": mapping,
+    }
+    inner = raw(
+        {
+            "q4_visit": spec,
+            "target": target,
+            "policy_content_sha256": natural_visit.row_sha256(policy),
+            "arm_order": ["base"],
+            "assignment_id": plan.assignment.pin,
+            "attempt_id": plan.job.run,
+            "purpose": "natural_first_visit",
+            "training_authorized": False,
+            "f2_use": "D_candidate_only",
+            "repair_observation": repair,
+            "fast_condition": "cold_empty",
+        }
+    )
+    data = raw({"visit": inner.decode(), "policy": policy})
+    plan = edit(
+        plan,
+        prompt=h(original),
+        policy=natural_visit.row_sha256(policy),
+        visit=digest(inner),
+        inputs=digest(data),
+        rendered=intent.messages_sha256,
+        tools=intent.tools_sha256,
+        budget=edit(BUDGET, calls=3, milliseconds=60000),
+    )
+    cap = e.ColdCapture(plan, private, time.time_ns() + 60 * 10**9, rehearsal=True)
+    sent = []
 
-    def read(x):
-        return edit(x, state=state, reads=tuple(edit(r, state=state) for r in x.reads))
+    def transport(req):
+        idx = len(sent)
+        sent.append(req.content)
+        if idx == 1 and case == "receipt":
+            # Swap the sealed application request after dispatch, before receive.
+            rid = req.extensions["q4_dispatch"]["request_id"]
+            path = (
+                private / "application_dispatch" / task.case / (rid + ".dispatch.json")
+            )
+            path.write_bytes(
+                raw({**json.loads(path.read_bytes()), "worker_uid": "foreign"})
+            )
+        if case == "interrupt" and idx == 1:
+            raise httpx.ReadError("synthetic interruption")
+        message = {"role": "assistant"}
+        if idx < 2:
+            name, args = (
+                ("observe_scene", {})
+                if not idx
+                else (f.ADD, {"x": 1, "y": 2, "asset_id": "seat"})
+            )
+            message.update(
+                tool_calls=[
+                    {
+                        "id": ("look", "call")[idx],
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                ]
+            )
+        else:
+            message.update(content="Finished.")
+        return httpx.Response(
+            200,
+            json={
+                "id": "test-" + str(idx),
+                "model": visit.ALIAS,
+                "object": "chat.completion",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": message,
+                        "finish_reason": "tool_calls" if idx < 2 else "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 24,
+                    "completion_tokens": 10,
+                    "total_tokens": 34,
+                },
+            },
+        )
 
-    with pytest.raises(ValueError, match="foreign translation"):
-        e._scene_read(
-            scene, read(edit(t.immediate, pose=edit(t.immediate.pose, x=2.0)))
+    endpoint = "https://offline.invalid/v1"
+
+    @asynccontextmanager
+    async def designer(source, hooks):
+        assert source == original
+        async with httpx.AsyncClient(
+            event_hooks=hooks, transport=httpx.MockTransport(transport), trust_env=False
+        ) as http:
+            client = AsyncOpenAI(
+                api_key="unused-offline",
+                base_url=endpoint,
+                http_client=http,
+                max_retries=0,
+            )
+            model = OpenAIChatCompletionsModel(visit.ALIAS, client)
+            settings = ModelSettings(
+                extra_body=di.chat_template_kwargs_from_effort(
+                    di.effort("furniture", "designer"), visit.ALIAS
+                )
+            )
+            agent = Agent(
+                name="Designer",
+                instructions=instructions,
+                model=visit.ALIAS,
+                tools=tools,
+                model_settings=settings,
+            )
+            config = RunConfig(
+                model=visit.ALIAS,
+                model_provider=SimpleNamespace(get_model=lambda n: model),
+                tracing_disabled=True,
+            )
+            yield config, {"starting_agent": agent, "input": text, "max_turns": 3}
+
+    def observe(snap, live, index):
+        obs = observation("D")
+        reg = edit(obs.registry, version=snap.version)
+        images = tuple(row["sha256"] for row in live["views"])
+        state = f.view_pin(
+            snap.ids, snap.state, snap.version, reg.pin, images, snap.pin
         )
-    with pytest.raises(ValueError, match="foreign rotation"):
-        e._scene_read(
-            scene, read(edit(t.immediate, pose=edit(t.immediate.pose, yaw=90.0)))
+        ctx = edit(
+            obs.pre.context,
+            views=tuple(
+                edit(v, scene_version=snap.version, state_sha=state, image_sha=img)
+                for v, img in zip(obs.pre.context.views, images, strict=True)
+            ),
         )
-    cap.returned(session, reply, read(t.immediate))
-    w = cap.finish({0: (read(t.delivery), ())})
-    result = f.extract(f.Window.decode(w.encode()))
+        p = edit(
+            obs.pre,
+            prompt_sha=h("other") if case == "prompt" else h(original),
+            opportunity=index + int(case == "skip"),
+            assets_sha=reg.pin,
+            template_sha=visit.TEMPLATE_SHA,
+            policy_sha=plan.policy,
+            tools_sha=plan.tools,
+            images=images,
+            observation_sha=snap.state,
+            instances_sha=state,
+            scene_version=snap.version,
+            context=ctx,
+            budget_sha=plan.budget.pin,
+        )
+        return edit(
+            obs,
+            pre=p,
+            instances=snap.ids,
+            geometry=snap.pin,
+            current=snap.version,
+            registry=reg,
+        )
+
+    def subject(blob):
+        import math
+
+        snap = e.Snapshot.decode(blob)
+        obj = next(o for o in snap.objects if o.asset == "seat")
+        matrix = obj.matrix
+        return obj.identity, f.Measured(
+            asset_id=obj.asset,
+            x=matrix[3],
+            y=matrix[7],
+            z=matrix[11],
+            roll=0.0,
+            pitch=0.0,
+            yaw=math.degrees(math.atan2(matrix[4], matrix[0])),
+        )
+
+    def reading(author, state, ok):
+        return f.Reading(
+            reader=author,
+            state=state,
+            target=ok,
+            retained=ok,
+            survivors=(h("a"),),
+            guards=f.Guards(
+                collision=case != "harm",
+                support=True,
+                passage=True,
+                quantity=True,
+                constraints=True,
+            ),
+        )
+
+    def one(blob, phase):
+        snap = e.Snapshot.decode(blob)
+        return reading(
+            h("one"),
+            snap.state,
+            any(o.asset == "seat" and 0 < o.matrix[3] < 2 for o in snap.objects),
+        )
+
+    def two(blob, phase):
+        if case == "missing":
+            return None
+        doc = json.loads(blob)
+        chairs = [r for r in doc["objects"] if r["asset"] == "seat"]
+        return reading(
+            h("two"),
+            doc["state"],
+            len(chairs) == 1 and abs(chairs[0]["matrix"][3] - 1) < 1,
+        )
+
+    async def deliver(record):
+        if case in ("extra", "delete"):
+            scene.objects["extra"] = SimpleNamespace(
+                object_id="extra",
+                asset_id="lamp",
+                scale_factor=1.0,
+                transform=SimpleNamespace(GetAsMatrix4=lambda: np.eye(4)),
+            )
+            record("later", 2)
+            if case == "delete":
+                del scene.objects["extra"]
+        if case == "move":
+            scene.objects["new"].transform.GetAsMatrix4()[0, 3] += 1
+        if case == "reverse":
+            record("late", 0)
+
+    runtime = SimpleNamespace(
+        scene=scene,
+        endpoint=endpoint,
+        admission={"records": {"success": [], "failure": []}},
+        case=SimpleNamespace(
+            scene_id="scene_000",
+            artifacts=lambda path: {
+                "status": path / "scene_000/status.json",
+                "trace": path / "trace",
+            },
+        ),
+        asset=lambda obj: obj.asset_id,
+        designer=designer,
+        observe=observe,
+        readers={h("one"): one, h("two"): two},
+        subject=subject,
+        deliver=deliver,
+    )
+    if case == "uid":
+        original_bind = cap.bind
+
+        def crossed(source, row, asset):
+            return original_bind(source, {**row, "job_uid": "other"}, asset)
+
+        cap.bind = crossed
+    if case == "plan":
+        cap.plan = edit(plan, visit=h("unrelated"))
+    if case == "task":
+        cap.plan = edit(
+            plan, assignment=edit(plan.assignment, task=edit(task, case="105"))
+        )
+    if case == "rendered":
+        cap.plan = edit(plan, rendered=h("other"))
+    deliveries = asyncio.run(d_native.exercise(cap, original, data, runtime))
+    if case == "ghost":
+        deliveries[0] = (edit(deliveries[0][0], instances=("new", "not_in_scene")), ())
+    window = cap.finish(deliveries)
+    assert cap.spent == 30 and len(sent) == 3 and len(window.observations) == 1
+    assert all(
+        raw == (private / f"{i}.request").read_bytes() for i, raw in enumerate(sent)
+    )
+    cap._save("window.json", window.encode())
+    result = f.extract(f.Window.decode(window.encode()))
+    cap._save("extraction.json", result.encode())
+    return cap, window, result
+
+
+def test_f2_cold_session(tmp_path, monkeypatch):
+    """Review only anonymized evidence. Keep synthetic raw data for offline replay."""
+    import tarfile
+
+    from scenesmith.scene_expert.slow_memory.demonstration_cli import pack
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    monkeypatch.chdir(tmp_path)
+    cap, window, result = sdk_visit(tmp_path)
+    plan = cap.plan
+    assert window.source.domain == "synthetic"
+    dest = cap.private.parent
     assert (
         result.event
         and result.event.instance_id == "new"
         and result.event.call_id == "call"
+    )
+    assert result.event.prevention_sha is None
+    assert (cap.private / "0.receipts").exists() and (
+        cap.private / "2.receipts"
+    ).read_bytes() == b"[]"
+    assert all(
+        json.loads((cap.private / f"{i}.dispatch").read_bytes())["arm"] == "base"
+        for i in range(3)
     )
     e._d_review(dest / "review", plan, cap, result)
     pack(dest / "review")
@@ -1230,6 +1457,94 @@ def test_f2_cold_session(tmp_path, monkeypatch):
         for row in entries:
             assert row["path"].startswith(prefix + "/") and not row["omission"]
             assert digest(bundle.extractfile(row["path"]).read()) == row["sha256"]
+
+
+def test_f2_synthetic_positive_signature():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    secret = Ed25519PrivateKey.generate()
+    public = secret.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    p, a, g = cold_fixtures()
+    g = edit(
+        g,
+        signature_hex=secret.sign(
+            f"{g.order}/{g.purpose}/{p.pin}/{a.pin}".encode()
+        ).hex(),
+    )
+    g.verify(public)
+    assert e.cold_gate(p, g, a, p.job, 5) == 40
+    for bad in (edit(g, plan=h("swap")), edit(g, allocation=h("other"))):
+        with pytest.raises(ValueError, match="untrusted"):
+            bad.verify(public)
+    with pytest.raises(ValueError, match="untrusted"):
+        g.verify(bytes(range(32)))
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("uid", "foreign visit"),
+        ("plan", "changed visit plan"),
+        ("task", "foreign D"),
+        ("prompt", "cold pre-state"),
+        ("skip", "cold pre-state"),
+        ("ghost", "scene inventory"),
+        ("rendered", "template source"),
+        ("reverse", "write order"),
+        ("move", "unlogged change"),
+        ("delete", "unlogged change"),
+        ("receipt", "changed dispatch"),
+        ("harm", "STOP_HARM"),
+    ],
+)
+def test_d_reject(tmp_path, case, reason):
+    import openai
+    from agents.exceptions import UserError
+
+    with pytest.raises((ValueError, openai.APIConnectionError, UserError)) as caught:
+        sdk_visit(tmp_path, case)
+    failure = caught.value
+    while failure.__cause__ is not None:
+        failure = failure.__cause__
+    assert isinstance(failure, ValueError) and reason in str(failure)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [("extra", "first_placement"), ("wrong", "UNKNOWN"), ("missing", "UNKNOWN")],
+)
+def test_d_receipt_and_inventory(tmp_path, case, expected):
+    cap, window, result = sdk_visit(tmp_path, case)
+    assert window.source.domain == "synthetic" and result.status == expected
+    if case == "extra":
+        assert window.traces[0].subsequent[0].affected == ("extra",)
+        assert set(window.traces[0].delivery.instances) == {"extra", "new"}
+        obs = window.observations[0]
+        with pytest.raises(ValueError, match="unbound public"):
+            edit(obs, pre=edit(obs.pre, observation_sha=h("state2")))
+        with pytest.raises(ValueError, match="unbound public"):
+            edit(obs, geometry=h("reused"))
+        with pytest.raises(ValueError, match="foreign translation"):
+            from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+            last = window.traces[0].delivery
+            e._scene_read(cap.scene, edit(last, pose=edit(last.pose, x=2.0)))
+        with pytest.raises(ValueError, match="foreign rotation"):
+            e._scene_read(cap.scene, edit(last, pose=edit(last.pose, yaw=90.0)))
+
+
+def test_d_interruption(tmp_path):
+    import openai
+
+    with pytest.raises(openai.APIConnectionError):
+        sdk_visit(tmp_path, "interrupt")
+    (receipt,) = tmp_path.rglob("interruption.json")
+    row = json.loads(receipt.read_bytes())
+    assert row["sent"] == 2 and row["returned"] == 1 and row["tokens"] == 10
+    assert not (receipt.parent / "extraction.json").exists()
 
 
 def test_f2_fallback_boundaries_and_denominator():
