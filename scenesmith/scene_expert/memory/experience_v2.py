@@ -76,6 +76,8 @@ class Record(BaseModel):
         frozen=True,
         extra="forbid",
         allow_inf_nan=False,
+        # Nested instance revalidation uses field names. decode still enforces aliases.
+        populate_by_name=True,
         revalidate_instances="always",
     )
 
@@ -162,6 +164,7 @@ class Pre(Record):
     candidates_sha: Sha
     budget_sha: Sha
     opportunity: Count
+    duty_sha: Sha
     obligation_sha: Sha
     witnesses_sha: Sha
     kind: Kind
@@ -210,6 +213,7 @@ class CardEnvelope(Record):
     credit: Literal["first_placement"]
     kind: Kind
     visible_sha: Sha
+    duty_sha: Sha
     obligation_sha: Sha
     evidence_sha: Sha
     prevention_sha: Sha | None
