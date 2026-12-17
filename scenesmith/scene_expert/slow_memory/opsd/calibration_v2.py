@@ -1,0 +1,478 @@
+"""F1 four-way calibration. No V1 grant or verdict is accepted as evidence."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from typing import Literal
+
+from pydantic import Field
+
+from ...memory import experience_v2 as api
+from . import fast_v2 as f
+from .schema import Assignment, Hash, Job, Nat, check, digest
+
+Slots = frozenset[str] | None
+Reason = Literal["rescue", "local", "tie", "unmatched", "unknown", "loss", "no_gain"]
+Status = Literal[
+    "FAST_ONLY", "STOP_HARM", "UNKNOWN", "QUALIFY_LOCAL", "QUALIFY_RESCUE", "FALLBACK"
+]
+
+
+class Verdict(f.F1):
+    """Logical eligibility is distinct from authorization and publication."""
+
+    status: Status
+    vs_p: Reason
+    vs_z: Reason
+    strict_rescue: bool
+    authorized: Literal[False] = False
+    promoted: Literal[False] = False
+
+
+def classify(
+    y: str, slots: tuple[Slots, Slots, Slots], matched: tuple[bool, bool], *, harm: bool
+) -> Verdict:
+    """Apply the partial order only to already paired, adjudicated observations."""
+    check(
+        len(y) == 4
+        and set(y) <= set("01?")
+        and len(slots) == 3
+        and len(matched) == 2
+        and all(type(x) is bool for x in (*matched, harm)),
+        "invalid vector",
+    )
+    m = y[-1]
+
+    def contrast(i: int) -> Reason:
+        other = y[i + 1]
+        if "?" in (m, other):
+            return "unknown"
+        if m == "0":
+            return "loss" if other == "1" else "no_gain"
+        if not matched[i]:
+            return "unmatched"
+        if other == "0":
+            return "rescue"
+        left, right = slots[2], slots[i]
+        if left is None or right is None:
+            return "unknown"
+        if api.compare(left, right) == "superset":
+            return "local"
+        return "tie" if left == right else "no_gain"
+
+    p, z = contrast(0), contrast(1)
+    status: Status
+    if harm or (m == "0" and "1" in y[:3]):
+        status = "STOP_HARM"
+    elif "?" in y or "unknown" in (p, z):
+        status = "UNKNOWN"
+    elif p == z == "rescue":
+        status = "QUALIFY_RESCUE"
+    elif {p, z} <= {"local", "rescue"}:
+        status = "QUALIFY_LOCAL"
+    else:
+        status = "FAST_ONLY"
+    return Verdict(
+        status=status, vs_p=p, vs_z=z, strict_rescue=status == "QUALIFY_RESCUE"
+    )
+
+
+ArmName = Literal["N", "P", "Z", "M"]
+Encoder = Callable[[bytes], tuple[int, ...]]
+ARMS = ("N", "P", "Z", "M")
+# Frozen, non-actionable controls; exact token parity is checked, never padded
+# after outcomes. A native tokenizer mismatch blocks this registration.
+CONTROL = {
+    "joint": b'{"condition":"archive_summary","relation":"metadata","procedure":"describe_record_type","boundary":"filing_only","reobserve":true}',
+    "access": b'{"condition":"archive_listing","relation":"labels","procedure":"read_catalogue","boundary":"record_format","reobserve":true}',
+}
+PROGRAM = b"Check the public obligations, geometry, support, collisions and access; reobserve after a change.\n"
+
+
+class Budget(f.F1):
+    calls: Nat
+    tokens: Nat
+    milliseconds: Nat
+
+
+class Registration(f.F1):
+    """Pre-commit all four sends; neither outcomes nor a chosen arm are inputs."""
+
+    version: Literal["scenersi.f1.v2"]
+    source: api.Source
+    observations: tuple[f.Observation, ...]
+    budget: Budget
+    bank: Hash
+    offset: Nat
+    original: bytes
+    control: Hash
+    encoder: Hash
+    issued: Nat
+    sent: tuple[Hash, Hash, Hash, Hash]
+
+
+def inject(base: bytes, offset: int, arm: ArmName, payload: bytes) -> bytes:
+    """Return a new byte stream; Z has no card or bank identity."""
+    kind = api.parse_visible(payload)
+    check(
+        arm in ARMS
+        and 0 <= offset <= len(base)
+        and base
+        and PROGRAM not in base
+        and all(api.visible(k) not in base and CONTROL[k] not in base for k in CONTROL),
+        "unsafe insertion",
+    )
+    addition = {
+        "N": b"",
+        "P": PROGRAM,
+        "Z": PROGRAM + CONTROL[kind],
+        "M": PROGRAM + payload,
+    }[arm]
+    return base[:offset] + addition + base[offset:]
+
+
+def coverage(
+    bank: f.Bank, source: api.Source, observations: tuple[f.Observation, ...]
+) -> Literal["NO_OPPORTUNITY", "REDUNDANT", "FALLBACK", "HIT"]:
+    """Keep the assigned denominator when there is no applicable nonredundant card."""
+    obs = f.first(observations)
+    if not obs:
+        return "NO_OPPORTUNITY"
+    if obs.program_equivalent:
+        return "REDUNDANT"
+    return "HIT" if bank.retrieve(source, obs) is not None else "FALLBACK"
+
+
+def prepare(
+    bank: f.Bank,
+    source: api.Source,
+    observations: tuple[f.Observation, ...],
+    budget: Budget,
+    original: bytes,
+    offset: int,
+    issued: int,
+    encoder: Hash,
+    encode: Encoder,
+) -> Registration | None:
+    """Use only the first pre-action opportunity. No card means fallback to P."""
+    obs = f.first(observations)
+    if coverage(bank, source, observations) != "HIT":
+        return None
+    check(
+        obs == observations[-1]
+        and obs.pre.budget_sha == budget.pin
+        and issued > bank.card.published_at_ns
+        and source.purpose == "C",
+        "calibration opportunity",
+    )
+    payload = bank.retrieve(source, obs)
+    check(payload is not None, "lost registered card")
+    z = CONTROL[obs.pre.kind]
+    zi, mi = encode(z), encode(payload)
+    wires = tuple(inject(original, offset, k, payload) for k in ARMS)
+    check(
+        zi
+        and len(zi) == len(mi)
+        and zi != mi
+        and len(encode(wires[2])) == len(encode(wires[3])),
+        "unmatched control",
+    )
+    return Registration(
+        version=f.VERSION,
+        source=source,
+        observations=observations,
+        budget=budget,
+        bank=bank.pin,
+        offset=offset,
+        original=original,
+        control=digest(z),
+        encoder=encoder,
+        issued=issued,
+        sent=tuple(map(digest, wires)),
+    )
+
+
+class Arm(f.F1):
+    arm: ArmName
+    job: Job | None
+    start: Nat
+    end: Nat
+    pre: Hash
+    cache: Hash
+    session: Hash
+    rng: Hash
+    log: Hash
+    sent: bytes | None
+    trace: f.Trace | None
+    cost: Budget
+    missing: (
+        Literal[
+            "not_run", "no_action", "missing_receipt", "no_observation", "interrupted"
+        ]
+        | None
+    )
+
+
+class Calibration(f.F1):
+    registration: Registration
+    arms: tuple[Arm, Arm, Arm, Arm]
+    completed: Nat
+
+
+class Qualification(f.F1):
+    version: Literal["scenersi.f1.v2"]
+    donor: Hash
+    bank: Hash
+    calibration: Hash
+    policy: Hash
+    source: Hash
+    immediate: str = Field(pattern=r"^[01?]{4}$")
+    delivery: str = Field(pattern=r"^[01?]{4}$")
+    protected: bool | None
+    native: tuple[bool, bool, bool, bool]
+    verdict: Verdict
+    completed: Nat
+    parameters: tuple[Literal["x", "y", "yaw"], ...]
+
+
+def validate_arms(cal: Calibration, bank: f.Bank, encode: Encoder) -> None:
+    """Resolve every send from the frozen slot, including session and cost isolation."""
+    r = cal.registration
+    check(
+        prepare(
+            bank,
+            r.source,
+            r.observations,
+            r.budget,
+            r.original,
+            r.offset,
+            r.issued,
+            r.encoder,
+            encode,
+        )
+        == r,
+        "registration drift",
+    )
+    check(tuple(a.arm for a in cal.arms) == ARMS, "arm order")
+    for field in ("cache", "session", "rng", "log"):
+        check(f.unique(tuple(getattr(a, field) for a in cal.arms)), "shared arm state")
+    for field in ("job", "worker", "run"):
+        check(
+            f.unique(tuple(getattr(a.job, field) for a in cal.arms if a.job)),
+            "shared job",
+        )
+    last = r.issued
+    halted = False
+    obs = r.observations[-1]
+    for a, expected in zip(cal.arms, r.sent, strict=True):
+        check(
+            (not halted or a.missing == "not_run")
+            and (a.job is not None or a.missing == "not_run")
+            and (
+                a.missing != "not_run"
+                or (
+                    a.job is None
+                    and a.sent is None
+                    and not any(a.cost.model_dump().values())
+                )
+            ),
+            "dispatch after stop",
+        )
+        check(
+            last <= a.start <= a.end <= cal.completed
+            and all(
+                cost <= limit
+                for cost, limit in zip(
+                    a.cost.model_dump().values(),
+                    r.budget.model_dump().values(),
+                    strict=True,
+                )
+            ),
+            "arm chronology or cost",
+        )
+        last = a.end
+        check(
+            (a.sent is not None or a.trace is None)
+            and (a.sent is None or digest(a.sent) == expected),
+            "actual send mismatch",
+        )
+        check(
+            (a.trace is None or a.trace.delivery is None) == (a.missing is not None),
+            "missing reason",
+        )
+        halted = (
+            halted
+            or a.pre != obs.pin
+            or bool(a.trace and (a.trace.observation != obs.pin or a.trace.harm(obs)))
+        )
+
+
+def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
+    """Rebuild Y and action differences; there are no caller-supplied win flags."""
+    validate_arms(cal, bank, encode)
+    r = cal.registration
+    obs = r.observations[-1]
+    harm = False
+    immediate = delivery = ""
+    poses = []
+    slots = []
+    for a in cal.arms:
+        t = a.trace
+        harm |= bool(t and t.harm(obs))
+        aligned = t is not None and a.pre == obs.pin == t.observation
+        i = t.immediate if aligned else None
+        d = t.delivery if aligned else None
+        paired = bool(t and t.dispatch and t.receipts and t.receipts != b"[]")
+        immediate += i.y if i and paired else "?"
+        delivery += d.y if d and paired else "?"
+        action = t.action(obs) if aligned else None
+        if action is not None:
+            pose, obj, _, _ = action
+            if d.y == "1" and (
+                obj not in d.instances
+                or d.pose != pose
+                or not all(v.retained is True for v in (*i.reads, *d.reads))
+            ):
+                action = None
+        poses.append(action[0] if action else None)
+        slots.append(i.slots(obs) if i else None)
+    m = poses[-1]
+    diffs = []
+    for p in poses[1:3]:
+        diffs.append(
+            {
+                k
+                for k in ("x", "y", "yaw")
+                if p
+                and m
+                and p.asset_id == m.asset_id
+                and None not in (getattr(p, k), getattr(m, k))
+                and getattr(p, k) != getattr(m, k)
+            }
+        )
+    y = "".join(
+        "?" if "?" in (i, d) else "1" if i == d == "1" else "0"
+        for i, d in zip(immediate, delivery, strict=True)
+    )
+    protected = False if harm else None if "?" in immediate + delivery else True
+    if any(values[-1] == "0" and "1" in values[:3] for values in (immediate, delivery)):
+        harm = True
+    verdict = classify(y, tuple(slots[1:]), tuple(bool(x) for x in diffs), harm=harm)
+    return Qualification(
+        version=f.VERSION,
+        donor=bank.card.event_sha,
+        bank=bank.pin,
+        calibration=cal.pin,
+        policy=obs.pre.policy_sha,
+        source=digest(r.source.encode()),
+        immediate=immediate,
+        delivery=delivery,
+        verdict=verdict,
+        completed=cal.completed,
+        protected=protected,
+        native=tuple(x is not None for x in poses),
+        parameters=tuple(sorted(set.union(*diffs))),
+    )
+
+
+def paired_report(groups: Iterable[Qualification]) -> dict:
+    """Pair each endpoint separately. Require one outcome per assigned family."""
+    rows = tuple(groups)
+    check(f.unique(tuple(q.source for q in rows)), "duplicate calibration family")
+    return {
+        name: {
+            arm: transitions((getattr(q, name)[j], getattr(q, name)[3]) for q in rows)
+            for j, arm in enumerate(ARMS[:3])
+        }
+        for name in ("immediate", "delivery")
+    }
+
+
+def transitions(pairs: Iterable[tuple[str, str]]) -> dict:
+    """One pair per assigned family, including non-triggers and unknown outcomes."""
+    counts = {k: 0 for k in ("00", "01", "10", "11", "unknown")}
+    for a, b in pairs:
+        check(a in ("0", "1", "?") and b in ("0", "1", "?"), "outcome")
+        counts["unknown" if "?" in (a, b) else a + b] += 1
+    n = sum(counts.values())
+    u = counts["unknown"]
+    delta = counts["01"] - counts["10"]
+    pos = counts["11"] + counts["10"]
+    neg = counts["01"] + counts["00"]
+    return {
+        "counts": counts,
+        "total": n,
+        "known": n - u,
+        "correction": counts["01"] / neg if neg else None,
+        "protection": counts["11"] / pos if pos else None,
+        "damage": counts["10"] / pos if pos else None,
+        "net": delta / (n - u) if n > u else None,
+        "bounds": ((delta - u) / n, (delta + u) / n) if n else None,
+    }
+
+
+class Input(f.F1):
+    """Sealed before a student is sampled. Contains no generated token."""
+
+    request: Hash
+    controller: Hash
+    byte_offset: Nat
+    token_offset: Nat
+    expanded: Hash
+
+
+class Trial(f.F1):
+    """A sealed CPU-only proof. It cannot be cast to a native run permit."""
+
+    version: Literal["scenersi.f1.v2"]
+    purpose: Literal["synthetic"]
+    roster: tuple[Assignment, Assignment, Assignment]
+    window: f.Window
+    review: f.Review
+    bank: f.Bank
+    calibration: Calibration
+    qualification: Qualification
+    observations: tuple[f.Observation, ...]
+    inputs: tuple[Input, ...]
+    collect_job: Job
+    start: Nat
+    expiry: Nat
+
+
+def approve_v2(plan: Trial, external_pin: str, encode: Encoder) -> Qualification:
+    """Re-derive the entire D/C/R proof before each use, including reload."""
+    check(type(plan) is Trial and plan.pin == external_pin, "unbound F1 plan")
+    plan = Trial.decode(plan.encode())
+    f.isolate(plan.roster, "R")
+    d, c, r = (f.component(a, "synthetic") for a in plan.roster)
+    cal = plan.calibration
+    reg = cal.registration
+    check(
+        d == plan.window.source
+        and c == reg.source
+        and f.snapshot(plan.window, plan.review, plan.bank.review) == plan.bank,
+        "donor or calibration drift",
+    )
+    q = qualify(cal, plan.bank, encode)
+    event = f.extract(plan.window).event
+    obs = reg.observations[-1]
+    check(
+        q == plan.qualification
+        and q.verdict.status in ("QUALIFY_LOCAL", "QUALIFY_RESCUE")
+        and q.protected is True
+        and q.parameters
+        and q.completed < plan.start < plan.expiry
+        and len(plan.observations) == len(plan.inputs) == len(plan.roster[-1].decisions)
+        and f.unique(tuple(x.request for x in plan.inputs))
+        and len({x.controller for x in plan.inputs}) == 1,
+        "no calibrated advantage",
+    )
+    for item in (event.pre, *(o.pre for o in plan.observations)):
+        check(
+            (item.policy_sha, item.tools_sha, item.template_sha, item.kind)
+            == (q.policy, obs.pre.tools_sha, obs.pre.template_sha, obs.pre.kind),
+            "policy or class drift",
+        )
+    for o in plan.observations:
+        check(plan.bank.retrieve(r, o) is not None, "unobservable R class")
+    return q
