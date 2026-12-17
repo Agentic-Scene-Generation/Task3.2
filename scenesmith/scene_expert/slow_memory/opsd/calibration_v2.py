@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import Field
 
 from ...memory import experience_v2 as api
+from ...qwen4 import binding_v2
 from . import fast_v2 as f
 from .schema import Assignment, Hash, Job, Nat, check, digest
 
@@ -168,22 +169,13 @@ def prepare(
     payload = bank.retrieve(source, obs)
     check(payload is not None, "lost registered card")
     z = CONTROL[obs.pre.kind]
-    zi, mi = encode(z), encode(payload)
     wires = tuple(inject(original, offset, k, payload) for k in ARMS)
-    check(
-        zi
-        and len(zi) == len(mi)
-        and zi != mi
-        and len(encode(wires[2])) == len(encode(wires[3])),
-        "unmatched control",
-    )
-    left, right = original[:offset] + PROGRAM, original[offset:]
-    check(
-        all(
-            encode(left + x + right) == encode(left) + encode(x) + encode(right)
-            for x in (b"", z, payload)
-        ),
-        "slot boundary merge",
+    binding_v2.check_slots(
+        lambda s: encode(s.encode()),
+        (original[:offset] + PROGRAM).decode(),
+        original[offset:].decode(),
+        z,
+        payload,
     )
     return Registration(
         version=f.VERSION,
@@ -366,9 +358,9 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         "?" if "?" in (i, d) else "1" if i == d == "1" else "0"
         for i, d in zip(immediate, delivery, strict=True)
     )
-    protected = False if harm else None if "?" in immediate + delivery else True
     if any(values[-1] == "0" and "1" in values[:3] for values in (immediate, delivery)):
         harm = True
+    protected = False if harm else None if "?" in immediate + delivery else True
     verdict = classify(y, tuple(slots[1:]), tuple(bool(x) for x in diffs), harm=harm)
     return Qualification(
         version=f.VERSION,
@@ -383,7 +375,10 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         completed=cal.completed,
         protected=protected,
         native=tuple(x is not None for x in poses),
-        parameters=tuple(sorted(set.union(*diffs))),
+        # A label needs both controls. Disjoint differences cannot identify a parameter.
+        parameters=tuple(sorted(set.intersection(*diffs)))
+        if verdict.status.startswith("QUALIFY_")
+        else (),
     )
 
 
@@ -427,6 +422,7 @@ class Input(f.F1):
     """Sealed before a student is sampled. Contains no generated token."""
 
     request: Hash
+    observation: Hash
     controller: Hash
     byte_offset: Nat
     token_offset: Nat
@@ -485,6 +481,79 @@ def approve_v2(plan: Trial, external_pin: str, encode: Encoder) -> Qualification
             == (q.policy, obs.pre.tools_sha, obs.pre.template_sha, obs.pre.kind),
             "policy or class drift",
         )
-    for o in plan.observations:
-        check(plan.bank.retrieve(r, o) is not None, "unobservable R class")
+    for o, item in zip(plan.observations, plan.inputs, strict=True):
+        check(
+            o.pin == item.observation and plan.bank.retrieve(r, o) is not None,
+            "unobservable R class",
+        )
     return q
+
+
+def assigned_report(
+    assigned: tuple[api.Source, ...],
+    groups: Iterable[Qualification],
+    missing: dict[
+        str, Literal["NO_OPPORTUNITY", "REDUNDANT", "FALLBACK", "NOT_RUN", "FAILED"]
+    ],
+) -> dict:
+    """Left join calibration outcomes; never silently shrink the family denominator."""
+    keys = tuple(digest(s.encode()) for s in assigned)
+    check(
+        all(s.purpose == "C" for s in assigned)
+        and f.unique(keys)
+        and f.unique(tuple(s.family_sha for s in assigned)),
+        "assigned families",
+    )
+    rows = {}
+    for q in groups:
+        check(
+            q.source in keys and q.source not in rows,
+            "unassigned or duplicate calibration",
+        )
+        rows[q.source] = q
+    check(
+        set(missing) <= set(keys) - rows.keys()
+        and all(
+            v in ("NO_OPPORTUNITY", "REDUNDANT", "FALLBACK", "NOT_RUN", "FAILED")
+            for v in missing.values()
+        ),
+        "missing classification",
+    )
+
+    def endpoints(name: str) -> list[str]:
+        return [getattr(rows[key], name) if key in rows else "????" for key in keys]
+
+    return {
+        "outcomes": {
+            key: rows[key].verdict.status
+            if key in rows
+            else missing.get(key, "NOT_RUN")
+            for key in keys
+        },
+        **{
+            name: {
+                arm: transitions((v[i], v[3]) for v in endpoints(name))
+                for i, arm in enumerate(ARMS[:3])
+            }
+            for name in ("immediate", "delivery")
+        },
+    }
+
+
+def history_check(
+    bank: f.Bank | None,
+    source: api.Source,
+    obs: f.Observation,
+    original: bytes,
+    offset: int,
+    fixed: bytes | None,
+) -> tuple[bytes, str]:
+    """Compare complete historical and static sends independently of efficacy."""
+    payload = bank.retrieve(source, obs) if bank is not None else None
+    sent = inject(
+        original,
+        offset,
+        "M" if payload is not None else "P",
+        payload or api.visible(obs.pre.kind),
+    )
+    return sent, api.compare_inputs(sent, fixed)

@@ -138,7 +138,7 @@ class Pose(F1):
 
 def same_angle(a: float, b: float) -> bool:
     """Compare rotations modulo turns, allowing only floating point wrap error."""
-    return math.remainder(b - a, 360.0) == 0.0
+    return api.same_pose((0.0, 0.0, a), (0.0, 0.0, b))
 
 
 class Measured(Pose):
@@ -340,7 +340,12 @@ class Outcome(F1):
 
     @property
     def harm(self) -> bool:
-        return any(r.guards.safe is False for r in self.reads)
+        return (
+            api.protection_status(
+                tuple(r.guards.safe for r in self.reads), incomplete=False
+            )
+            == "STOP_HARM"
+        )
 
     @property
     def y(self) -> str:
@@ -405,7 +410,11 @@ class Trace(F1):
             and blind
             and any(
                 row["function"]["name"]
-                not in ("observe_scene", "get_current_scene_state")
+                not in (
+                    "observe_scene",
+                    "get_current_scene_state",
+                    "list_available_assets",
+                )
                 for row in _read_json(self.dispatch)
             )
         )
@@ -711,6 +720,7 @@ def freeze(window: Window, review: Review, review_pin: str) -> api.CardEnvelope:
         kind=e.pre.kind,
         visible_sha=digest(api.visible(e.pre.kind)),
         duty_sha=e.pre.duty_sha,
+        applicability=e.pre.context.applicability if e.pre.context else None,
         obligation_sha=e.pre.obligation_sha,
         evidence_sha=result.pin,
         prevention_sha=e.prevention_sha,
@@ -749,7 +759,7 @@ class Bank(F1):
             not obs.eligible
             or obs.program_equivalent
             or self.card.kind != obs.pre.kind
-            or self.card.duty_sha != obs.pre.duty_sha
+            or api.select_history(obs.pre, source, (self.card,)) is None
         ):
             return None
         return api.visible(self.card.kind)

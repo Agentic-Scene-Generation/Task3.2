@@ -23,6 +23,7 @@ from ...qwen4 import add_gate as gate
 from ...qwen4 import binding_v2 as binding
 from ...qwen4 import contract
 from ...qwen4 import native_score_v2 as worker
+from ...qwen4 import observation as vision
 from ...qwen4 import score_adapter as adapter
 from ...qwen4.designer_session import DesignerSession
 from . import calibration_v2 as c
@@ -700,6 +701,40 @@ def _wire(value: object) -> bytes:
     ).encode()
 
 
+def _scene_read(scene: Any, frame: f.Outcome) -> None:
+    """Bind the independent state reader to the actual live transform inventory."""
+    check(scene is not None and vision.version(scene) == frame.state, "foreign state")
+    if frame.pose is None or not frame.instance_id:
+        return
+    objects = {str(x.object_id): x for x in scene.objects.values()}
+    check(
+        frame.instance_id in objects and len(objects) == len(scene.objects),
+        "missing instance",
+    )
+    matrix = objects[frame.instance_id].transform.GetAsMatrix4()
+    xyz = tuple(float(v) for v in matrix[:3, 3])
+    expected = (
+        xyz
+        if frame.serializer == "native"
+        else (round(xyz[0], 4), round(xyz[1], 4), xyz[2])
+    )
+    check((frame.pose.x, frame.pose.y, frame.pose.z) == expected, "foreign translation")
+    # The callback uses XYZ Euler angles in degrees. Compare rotations at
+    # double-precision roundoff, never at the scale of the placement noise.
+    a, b, g = np.deg2rad([frame.pose.roll, frame.pose.pitch, frame.pose.yaw])
+    x, y, z = np.cos([a, b, g])
+    u, v, w = np.sin([a, b, g])
+    rotation = [
+        [z * y, z * v * u - w * x, z * v * x + w * u],
+        [w * y, w * v * u + z * x, w * v * x - z * u],
+        [-v, y * u, y * x],
+    ]
+    check(
+        np.allclose(matrix[:3, :3], rotation, rtol=0.0, atol=32 * np.finfo(float).eps),
+        "foreign rotation",
+    )
+
+
 class ColdCapture:
     """Observer for a single release. The native runner owns the SDK and scene.
 
@@ -727,36 +762,73 @@ class ColdCapture:
             out.write(data)
 
     def sent(
-        self, session: DesignerSession, obs: f.Observation, request: bytes
+        self,
+        session: DesignerSession,
+        obs: f.Observation | None,
+        request: bytes,
+        row: dict,
     ) -> None:
         """Capture the actual serialized SDK request, including ineligible turns."""
         self._live()
-        k = len(self.traces)
-        p = obs.pre
+        k = len(self.requests)
         check(
             self.active is None
             and session.initial
             and session.state == "sent"
             and session.rid not in self.requests
-            and k == p.opportunity < self.plan.budget.calls
-            and p.phase == "request_initial_design"
-            and p.policy_sha == self.plan.policy
-            and p.template_sha == contract.TEMPLATE_SHA
-            and p.tools_sha == self.plan.tools
-            and p.budget_sha == self.plan.budget.pin
+            and row["plan_sha256"] == self.plan.pin
+            and row["arm"] == "D"
+            and row["case_id"] == self.plan.assignment.task.case
+            and row["stage"] == "furniture"
+            and row["role"] == "designer"
+            and row["event"] == "request_initial_design"
+            and row["job_uid"] == self.plan.job.job
+            and row["worker_uid"] == self.plan.job.worker
+            and row["decision_id"] == session.decision
+            and row["request_id"] == session.rid
+            and row["request_sha256"] == digest(request)
+            and row["designer_binding"]["turn"] == session.turn
+            and k < self.plan.budget.calls
+            and session.intent.tools_sha256 == self.plan.tools
+            and session.intent.template_sha256 == contract.TEMPLATE_SHA
             and self.spent < self.plan.budget.tokens,
             "cold context",
         )
         self._save(f"{k}.request", request)
-        self._save(f"{k}.pre", obs.encode())
-        self.bound = (
-            f.observe(session, obs, request, digest(request)) if obs.eligible else None
+        self._save(f"{k}.dispatch", _wire(row["designer_binding"]))
+        if k == 0:
+            self.scene = session.scene
+        check(
+            session.scene is not None and self.scene is session.scene,
+            "scene replacement",
         )
-        if self.bound:
-            self._save(f"{k}.binding", self.bound.encode())
+        self.pending = obs
+        self.bound = None
+        if obs is None:
+            check(not session.live, "unrecorded live observation")
+            self._save(f"{k}.ineligible", b"no current observation")
+        else:
+            p = obs.pre
+            check(
+                p.opportunity == len(self.traces)
+                and p.policy_sha == self.plan.policy
+                and p.template_sha == contract.TEMPLATE_SHA
+                and p.tools_sha == self.plan.tools
+                and p.budget_sha == self.plan.budget.pin
+                and (
+                    not obs.eligible
+                    or p.context is not None
+                    and p.context.applicability is not None
+                ),
+                "cold pre-state",
+            )
+            self._save(f"{k}.pre", obs.encode())
+            self.observations.append(obs)
+            if obs.eligible:
+                self.bound = f.observe(session, obs, request, digest(request))
+                self._save(f"{k}.binding", self.bound.encode())
         self.active = session
         self.requests.add(session.rid)
-        self.observations.append(obs)
         self.calls = []
 
     def watch(self, tool: Any) -> Any:
@@ -774,7 +846,17 @@ class ColdCapture:
                 "type": "function",
                 "function": {"name": tool.name, "arguments": arguments},
             }
-            self._save(f"{len(self.traces)}.{len(self.calls)}.callback", _wire(row))
+            self._save(
+                f"{len(self.requests) - 1}.{len(self.calls)}.callback", _wire(row)
+            )
+            if (
+                self.pending is None
+                or self.pending.required_observation
+                or self.pending.current != self.pending.pre.scene_version
+            ):
+                from ...group_accounting import MUTATIONS
+
+                check(tool.name not in MUTATIONS, "unobserved mutation")
             self.calls.append(row)
             return await tool.on_invoke_tool(ctx, arguments)
 
@@ -788,12 +870,14 @@ class ColdCapture:
             )
             if snapshot.harm:
                 self.halted = True
+            else:
+                _scene_read(self.scene, snapshot)
 
     def returned(
         self, session: DesignerSession, reply: bytes, immediate: f.Outcome | None
     ) -> None:
         """Bind the reobserved state while the sealed response is still current."""
-        k = len(self.traces)
+        k = len(self.requests) - 1
         self._save(f"{k}.reply", reply)
         check(
             self.active is session
@@ -824,7 +908,15 @@ class ColdCapture:
         receipts = [
             {"tool_call_id": cid, "output": session.results[cid]} for cid in ids
         ]
-        obs = self.observations[-1]
+        obs = self.pending
+        if obs is None:
+            self._save(f"{k}.receipts", _wire(receipts))
+            check(
+                immediate is None and _wire(proposed) == _wire(self.calls),
+                "unbound initial observation",
+            )
+            self.active = None
+            return
         trace = f.Trace(
             observation=obs.pin,
             proposal=_wire(proposed),
@@ -852,16 +944,16 @@ class ColdCapture:
 
     def finish(
         self, deliveries: dict[int, tuple[f.Outcome, tuple[f.Write, ...]]]
-    ) -> f.Window:
+    ) -> f.Window | None:
         """Require terminal evidence for credit. Keep refusals and unknowns."""
         check(
             self.active is None
-            and self.traces
+            and self.requests
             and set(deliveries) <= set(range(len(self.traces))),
             "incomplete window",
         )
         rows = list(self.traces)
-        latest = max(o.current for o in self.observations)
+        latest = max((o.current for o in self.observations), default=0)
         for k, (out, writes) in deliveries.items():
             self._read(out)
             check(out.version >= latest, "stale terminal snapshot")
@@ -870,6 +962,8 @@ class ColdCapture:
             )
         now = time.time_ns()
         check(now < self.deadline or self.halted, "expired window")
+        if not rows:
+            return None
         return f.Window(
             source=f.component(self.plan.assignment, "open"),
             parent_u=self.plan.parent_u,
@@ -906,7 +1000,8 @@ def _d_review(
             "complete": result is not None,
         },
         "metrics.json": {
-            "turns": len(capture.traces),
+            "turns": len(capture.requests),
+            "unobserved": len(capture.requests) - len(capture.traces),
             "completion_tokens": capture.spent,
         },
         "audit.json": {
@@ -998,8 +1093,11 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
         signal.setitimer(signal.ITIMER_REAL, remaining)
         deliveries = d_native.run(capture, prompts[release.assignment.pin], data)
         window = capture.finish(deliveries)
-        capture._save("window.json", window.encode())
-        result = f.extract(window)
+        if window is not None:
+            capture._save("window.json", window.encode())
+            result = f.extract(window)
+        else:
+            result = f.Extraction(status="UNKNOWN", event=None, rejected=())
         capture._save("extraction.json", result.encode())
         return result
     finally:

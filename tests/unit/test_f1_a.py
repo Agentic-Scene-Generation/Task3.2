@@ -134,8 +134,25 @@ def observation(role: str, index: int = 0) -> f.Observation:
         kind="joint",
         duty_sha=h("competing_seat"),
     )
+    context = api.PublicContext(
+        views=tuple(
+            api.View(
+                view=name,
+                scene_version=p.scene_version,
+                state_sha=p.instances_sha,
+                image_sha=im,
+            )
+            for name, im in zip(("top", "side"), p.images, strict=True)
+        ),
+        applicability=api.Applicability(
+            duty_class_sha=h("seat"),
+            constraint_class_sha=h("table"),
+            relation="joint_fit",
+            boundary_sha=h("boundary"),
+        ),
+    )
     return f.Observation(
-        pre=p,
+        pre=edit(p, context=context),
         registry=reg,
         instances=(),
         witnesses=w,
@@ -239,11 +256,19 @@ def trial(
     pattern: tuple = ("a", "a", "a", "ab"),
     changed: bool = True,
     harm: bool = False,
+    policy: str | None = None,
+    history: str | None = None,
 ) -> c.Trial:
     w = donor()
+    if policy:
+        o = w.observations[0]
+        o = edit(o, pre=edit(o.pre, policy_sha=policy))
+        w = edit(w, observations=(o,), traces=(trace(o, slots="ab"),))
     rev = review(w, h("root"))
     bank = f.snapshot(w, rev, rev.pin)
     obs = observation("C")
+    if policy:
+        obs = edit(obs, pre=edit(obs.pre, policy_sha=policy))
     source = f.component(assignment("C"), "synthetic")
     reg = c.prepare(
         bank, source, (obs,), BUDGET, b"base\nimages", 5, 13, h("cpu-codec"), encode
@@ -275,7 +300,12 @@ def trial(
     cal = c.Calibration(registration=reg, arms=arms, completed=23)
     from scenesmith.scene_expert.slow_memory.opsd.schema import Prompt
 
-    r = observation("R").pre
+    student = observation("R")
+    if policy:
+        student = edit(
+            student, pre=edit(student.pre, policy_sha=policy, history_sha=history)
+        )
+    r = student.pre
     n = len(encode(c.PROGRAM))
     expected = Prompt(
         ids=encode(c.PROGRAM) + (0, 0),
@@ -295,9 +325,10 @@ def trial(
         bank=bank,
         calibration=cal,
         qualification=c.qualify(cal, bank, encode),
-        observations=(observation("R"),),
+        observations=(student,),
         inputs=(
             c.Input(
+                observation=student.pin,
                 request=digest(c.PROGRAM + b"images"),
                 controller=h("controller"),
                 token_offset=n,
@@ -472,7 +503,9 @@ def test_pairs() -> None:
     )
     assert (
         c.coverage(
-            plan.bank, reg.source, (edit(obs, pre=edit(obs.pre, kind="access")),)
+            plan.bank,
+            reg.source,
+            (edit(obs, pre=edit(obs.pre, kind="access", context=None)),),
         )
         == "FALLBACK"
     )
@@ -933,7 +966,10 @@ def test_f2_cold_session(tmp_path, monkeypatch):
     from dataclasses import dataclass
     from types import SimpleNamespace
 
-    from scenesmith.scene_expert.qwen4 import designer_feedback, designer_session
+    import numpy as np
+
+    from scenesmith.scene_expert.qwen4 import designer_intent, designer_session
+    from scenesmith.scene_expert.qwen4 import observation as vision
     from scenesmith.scene_expert.qwen4.observation import VIEWS
     from scenesmith.scene_expert.slow_memory.demonstration_cli import pack
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
@@ -943,12 +979,69 @@ def test_f2_cold_session(tmp_path, monkeypatch):
     dest = tmp_path / "outputs" / "scenersi" / plan.job.run
     private = dest / "private"
     private.mkdir(parents=True)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64," + img},
+                }
+                for img in ("dG9w", "c2lkZQ==")
+            ],
+        }
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": f.ADD, "parameters": {"type": "object"}},
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_available_assets",
+                "parameters": {"type": "object"},
+            },
+        },
+    ]
+    intent = designer_intent.freeze_turn(messages, tools)
+    wire = raw(
+        {
+            "model": intent.model,
+            "messages": messages,
+            "tools": tools,
+            **designer_intent.chat_template_kwargs_from_effort(
+                designer_intent.effort("furniture", "designer"), intent.model
+            ),
+        }
+    )
+    plan = edit(plan, tools=intent.tools_sha256)
     cap = e.ColdCapture(plan, private, time.time_ns() + 10**10)
     session = designer_session.DesignerSession("decision", "synthetic", initial=True)
+    scene = SimpleNamespace(objects={}, content_hash=lambda: "synthetic")
+    session.scene = session.writes.scene = scene
     obs = observation("D")
-    obs = edit(obs, pre=edit(obs.pre, template_sha=e.contract.TEMPLATE_SHA))
+    images = tuple(v[2] for v in intent.images)
+    context = edit(
+        obs.pre.context,
+        views=tuple(
+            edit(v, image_sha=img)
+            for v, img in zip(obs.pre.context.views, images, strict=True)
+        ),
+    )
+    obs = edit(
+        obs,
+        pre=edit(
+            obs.pre,
+            template_sha=e.contract.TEMPLATE_SHA,
+            images=images,
+            observation_sha=vision.version(scene),
+            tools_sha=plan.tools,
+            context=context,
+        ),
+    )
     t = actual_add(obs)
-    session.state = "sent"
+    session.state = "projected"
     session.epoch = obs.current
     session.writes.epoch = obs.current
     session.live = "frame"
@@ -962,14 +1055,77 @@ def test_f2_cold_session(tmp_path, monkeypatch):
             ],
         }
     }
-    session.intent = SimpleNamespace(
-        template_sha256=obs.pre.template_sha,
-        tools_sha256=obs.pre.tools_sha,
-        images=tuple((1, i, x) for i, x in enumerate(obs.pre.images)),
+    session.intent = intent
+    session.slot = None
+    session.outputs = {}
+    session.projected = []
+    row = {
+        "plan_sha256": plan.pin,
+        "arm": "D",
+        "job_uid": plan.job.job,
+        "worker_uid": plan.job.worker,
+        "case_id": plan.assignment.task.case,
+        "role": "designer",
+        "stage": "furniture",
+        "event": "request_initial_design",
+        "decision_id": session.decision,
+        "request_id": "req",
+        "request_sha256": digest(wire),
+    }
+
+    @dataclass
+    class ReadTool:
+        name: str
+        on_invoke_tool: object
+
+    async def listing(ctx, args):
+        return '{"success":true,"assets":["seat"]}'
+
+    initial = designer_session.DesignerSession("look", "synthetic", initial=True)
+    initial.state = "projected"
+    initial.scene = initial.writes.scene = scene
+    initial.slot = None
+    initial.outputs = {}
+    initial.projected = []
+    initial.enabled = {"list_available_assets", f.ADD}
+    initial.intent = intent
+    first = {**row, "request_id": "read", "decision_id": "look"}
+    initial.dispatch(first, wire)
+    cap.sent(initial, None, wire, first)
+    answer = raw(
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "list",
+                                "type": "function",
+                                "function": {
+                                    "name": "list_available_assets",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"completion_tokens": 10},
+        }
     )
-    monkeypatch.setattr(session, "_current", lambda: True)
-    monkeypatch.setattr(designer_feedback, "check_intent", lambda *a: None)
-    cap.sent(session, obs, b"synthetic")
+    initial.receive("read", answer)
+    read_tool = initial.wrap(cap.watch(ReadTool("list_available_assets", listing)))
+    asyncio.run(read_tool.on_invoke_tool(SimpleNamespace(tool_call_id="list"), "{}"))
+    cap.returned(initial, answer, None)
+    assert (
+        cap.spent == 10 and not cap.observations and (private / "0.receipts").exists()
+    )
+    session.dispatch(row, wire)
+    with pytest.raises(ValueError, match="cold context"):
+        cap.sent(session, obs, wire, {**row, "worker_uid": "other"})
+    cap.sent(session, obs, wire, row)
     calls = json.loads(t.proposal)
     reply = raw(
         {
@@ -990,7 +1146,53 @@ def test_f2_cold_session(tmp_path, monkeypatch):
         on_invoke_tool: object
 
     async def handler(ctx, arguments):
-        return json.loads(t.receipts)[0]["output"]
+        import math
+        import runpy
+        import sys
+        from pathlib import Path
+
+        # Independently perturb the tool input; serialize the actual DTO from
+        # this transform. Neither the requested pose nor a receipt seeds the reader.
+        from types import SimpleNamespace
+
+        check = json.loads(arguments)
+        if check != {"x": 1, "y": 2, "asset_id": "seat"}:
+            raise ValueError("unexpected synthetic ADD")
+        physical = noise_pose("natural")
+        matrix = np.eye(4)
+        theta = math.radians(physical.yaw)
+        matrix[0, :2] = [math.cos(theta), -math.sin(theta)]
+        matrix[1, :2] = [math.sin(theta), math.cos(theta)]
+        matrix[:3, 3] = [physical.x, physical.y, 0.0]
+        scene.objects["new"] = SimpleNamespace(
+            object_id="new",
+            transform=SimpleNamespace(GetAsMatrix4=lambda: matrix),
+            scale_factor=1.0,
+        )
+        # Only type imports are needed by the real placement response dataclass.
+        dto_path = (
+            Path(__file__).resolve().parents[2]
+            / "scenesmith/furniture_agents/tools/response_dataclasses.py"
+        )
+        with pytest.MonkeyPatch.context() as sub:
+            sub.setitem(
+                sys.modules, "pydrake.all", SimpleNamespace(RollPitchYaw=object)
+            )
+            sub.setitem(
+                sys.modules,
+                "scenesmith.agent_utils.room",
+                SimpleNamespace(SceneObject=object),
+            )
+            dto = runpy.run_path(str(dto_path))
+        return dto["FurniturePlacementResult"](
+            success=True,
+            message="synthetic",
+            asset_id="seat",
+            object_id="new",
+            position=dto["Position3D"](*matrix[:3, 3]),
+            rotation=dto["Rotation3D"](0.0, 0.0, physical.yaw),
+            has_geometry=True,
+        ).to_json()
 
     tool = session.wrap(cap.watch(Tool(f.ADD, handler)))
     asyncio.run(
@@ -998,8 +1200,21 @@ def test_f2_cold_session(tmp_path, monkeypatch):
             SimpleNamespace(tool_call_id="call"), calls[0]["function"]["arguments"]
         )
     )
-    cap.returned(session, reply, t.immediate)
-    w = cap.finish({0: (t.delivery, ())})
+    state = vision.version(scene)
+
+    def read(x):
+        return edit(x, state=state, reads=tuple(edit(r, state=state) for r in x.reads))
+
+    with pytest.raises(ValueError, match="foreign translation"):
+        e._scene_read(
+            scene, read(edit(t.immediate, pose=edit(t.immediate.pose, x=2.0)))
+        )
+    with pytest.raises(ValueError, match="foreign rotation"):
+        e._scene_read(
+            scene, read(edit(t.immediate, pose=edit(t.immediate.pose, yaw=90.0)))
+        )
+    cap.returned(session, reply, read(t.immediate))
+    w = cap.finish({0: (read(t.delivery), ())})
     result = f.extract(f.Window.decode(w.encode()))
     assert (
         result.event
@@ -1015,3 +1230,578 @@ def test_f2_cold_session(tmp_path, monkeypatch):
         for row in entries:
             assert row["path"].startswith(prefix + "/") and not row["omission"]
             assert digest(bundle.extractfile(row["path"]).read()) == row["sha256"]
+
+
+def test_f2_fallback_boundaries_and_denominator():
+    p = trial()
+    reg = p.calibration.registration
+    o = reg.observations[0]
+
+    def send(bank, obs):
+        return c.history_check(
+            bank, reg.source, obs, reg.original, reg.offset, p.calibration.arms[3].sent
+        )
+
+    assert send(None, o)[0] == p.calibration.arms[1].sent
+    assert send(p.bank, o)[1] == "SAME_INPUT"
+    different = edit(o.pre.context.applicability, constraint_class_sha=h("door"))
+    changed = edit(
+        o, pre=edit(o.pre, context=edit(o.pre.context, applicability=different))
+    )
+    assert send(p.bank, changed)[0] == p.calibration.arms[1].sent
+    assert (
+        send(p.bank, edit(o, pre=edit(o.pre, duty_sha=h("local-instance"))))[1]
+        == "SAME_INPUT"
+    )
+    assert (
+        send(p.bank, edit(o, pre=edit(o.pre, context=None)))[0]
+        == p.calibration.arms[1].sent
+    )
+    with pytest.raises(ValueError):
+        edit(o.pre, images=o.pre.images[::-1])
+    assert p.bank.card.obligation_sha != o.pre.obligation_sha
+    assert all(digest(v) == c.binding_v2.CONTROL_SHA[k] for k, v in c.CONTROL.items())
+
+    def fused(v):
+        return encode(v) + ((33,) if b"\n\n" in v else ())
+
+    with pytest.raises(ValueError, match="empty boundary"):
+        c.prepare(
+            p.bank,
+            reg.source,
+            (o,),
+            BUDGET,
+            b"base\n\nimages",
+            5,
+            13,
+            h("merge"),
+            fused,
+        )
+    rest = tuple(
+        edit(reg.source, family_sha=h(key)) for key in ("no", "miss", "notrun")
+    )
+    report = c.assigned_report(
+        (reg.source, *rest),
+        (p.qualification,),
+        {
+            digest(rest[0].encode()): "NO_OPPORTUNITY",
+            digest(rest[1].encode()): "FALLBACK",
+        },
+    )
+    assert list(report["outcomes"].values()) == [
+        "QUALIFY_LOCAL",
+        "NO_OPPORTUNITY",
+        "FALLBACK",
+        "NOT_RUN",
+    ]
+    assert report["delivery"]["P"]["counts"]["unknown"] == 3
+    assert report["delivery"]["P"]["total"] == 4
+
+
+def test_f2_circular_and_receipts_all_arms():
+    p = trial()
+    cal = p.calibration
+    for k, arm in enumerate(cal.arms):
+        t = arm.trace
+        results = json.loads(t.receipts)
+        bad = json.loads(t.receipts)
+        bad[0]["output"]["position"]["x"] += 1
+        for missing in (b"[]", b"[ ]", b"null", raw(results * 2), raw(bad)):
+            arms = list(cal.arms)
+            arms[k] = edit(arm, trace=edit(t, receipts=missing))
+            q = c.qualify(edit(cal, arms=tuple(arms)), p.bank, encode)
+            assert (
+                q.verdict.status == "UNKNOWN"
+                and not q.parameters
+                and q.delivery[k] == "?"
+            )
+    arms = []
+    for arm in trial(changed=False).calibration.arms:
+        yaw = 360 if arm.arm == "M" else 0
+        t = arm.trace
+        proposal = json.loads(t.proposal)
+        proposal[0]["function"]["arguments"]["yaw"] = yaw
+        arms.append(
+            edit(arm, trace=edit(t, proposal=raw(proposal), dispatch=raw(proposal)))
+        )
+    q = c.qualify(edit(cal, arms=tuple(arms)), p.bank, encode)
+    assert not q.parameters and q.verdict.status == "FAST_ONLY"
+    w = donor()
+    o = w.observations[0]
+    alt = f.Pose(asset_id="seat", x=1, y=2, yaw=360)
+    o = edit(
+        o, pre=edit(o.pre, candidates_sha=digest(alt.encode())), alternatives=(alt,)
+    )
+    evidence = f.Alternative(observation=o.pin, pose=alt, legal=True, survivors=())
+    result = f.extract(
+        edit(w, observations=(o,), traces=(edit(trace(o), alternative=evidence),))
+    )
+    assert result.event.prevention_sha is None
+
+
+def bf_pair():
+    """Synthetic byte partitions and two active vocabulary entries, no model call."""
+    import numpy as np
+
+    from scenesmith.scene_expert.qwen4 import binding_v2 as b
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    bf = l.bf
+    policy = l.Policy(
+        revision=bf.REVISION,
+        index=bf.INDEX_SHA,
+        role=bf.DESIGNER,
+        parent=h("adapter0"),
+        processor=h("processor"),
+        sampling=h("sampling"),
+    )
+    history = ((h("call"), h("receipt"), h("reobservation")),)
+    plan = trial(policy=policy.pin, history=l.contract.digest(history))
+    src = f.component(plan.roster[-1], "synthetic")
+    o = plan.observations[0]
+    pre = o.pre
+    header = b"<tool_call>\n<function=add_furniture_to_scene_tool>\n"
+
+    def field(k, v):
+        return b"<parameter=" + k + b">\n" + v + b"\n</parameter>\n"
+
+    body = (
+        header
+        + field(b"asset_id", b"seat")
+        + field(b"x", b"-12.5")
+        + field(b"y", b"2")
+        + b"</function>\n</tool_call>"
+    )
+    pieces = tuple(re.findall(rb"seat|12|.", body, re.DOTALL))
+    ids = tuple(
+        encode(v)[0] if v == b"seat" else 1000 + v[0] if len(v) == 1 else 2000
+        for v in pieces
+    )
+    ctx = bf.PairIdentity(
+        origin="synthetic",
+        revision=bf.REVISION,
+        index_sha=bf.INDEX_SHA,
+        role=bf.DESIGNER,
+        family_sha=src.family_sha,
+        parent_house_sha=src.parent_house_sha,
+        purpose="R-reference",
+        turn=0,
+        library_sha=plan.bank.pin,
+        state_sha=pre.observation_sha,
+        budget_sha=pre.budget_sha,
+        instance_sha=pre.instances_sha,
+        policy_sha=policy.pin,
+        adapter_sha=policy.parent,
+        sampling_sha=policy.sampling,
+        processor_sha=policy.processor,
+        history=history,
+        raw=body,
+        pieces=pieces,
+        reply_ids=ids,
+        registry_sha=o.registry.pin,
+        assets=frozenset({"seat"}),
+        observed=True,
+        terminal=b"",
+        approved=frozenset({"x"}),
+    )
+    ticket = l.Ticket(
+        purpose="synthetic",
+        trial=plan.pin,
+        policy=policy,
+        library=plan.bank.pin,
+        code=h("code"),
+        batch=(ctx.fingerprint(),),
+    )
+
+    def stream(name):
+        card = api.visible("joint") if name == "teacher" else b""
+        wire = c.PROGRAM + card + b"images"
+        tok = encode(c.PROGRAM) + encode(card)
+        n = len(tok)
+        snap = l.add_gate.AddSnapshot(
+            role="furniture/designer",
+            observed_version=7,
+            current_version=7,
+            assets=(encode(b"seat"),),
+            registry_sha=o.registry.pin,
+            tokenizer_sha=l.add_gate.TOKENIZER,
+        )
+        tr = b.Trace(
+            origin="synthetic",
+            stream=name,
+            role=bf.DESIGNER,
+            policy_sha=policy.pin,
+            controller_sha=h("controller"),
+            tools_sha=pre.tools_sha,
+            history_sha=pre.history_sha,
+            cache_sha=h(name),
+            observation=snap,
+            wire=wire,
+            wire_sha=digest(wire),
+            byte_offset=len(c.PROGRAM),
+            card=card,
+            token_offset=len(encode(c.PROGRAM)),
+            inserted=encode(card),
+            prompt=tok + (None, None),
+            coordinates=tuple((i, i, i) for i in range(n + 2)),
+            views=tuple(
+                b.Span(image_sha=m, start=n + j, end=n + j + 1)
+                for j, m in enumerate(pre.images)
+            ),
+            reply=ctx.reply_ids,
+            clipped=False,
+        )
+
+        def row(i):
+            a = np.full(bf.V, -1000.0, dtype=np.float32)
+            a[:2] = [np.log(3.0) if card else 0.0, 0.0]
+            return bf.ScoreRow(i, n + 2 + i - 1, bf.prefix_pin(tr, ctx, i), a.copy(), a)
+
+        return bf.ScoreStream(tr, ctx, tuple(row(i) for i in ctx.mask()))
+
+    return plan, ticket, ((stream("student"), stream("teacher")),)
+
+
+def test_f2_measure_and_drift():
+    import math
+    from dataclasses import replace
+
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    p, t, pairs = bf_pair()
+    proof = l.evaluate(p, t, t.pin, pairs, encode)
+    assert len(proof.weights) == 4
+    assert sum(x["approved"] for x in proof.coverage) == 1
+    assert sum(x["legacy"] for x in proof.coverage) == 0
+    assert proof.loss == pytest.approx(
+        0.75 * math.log(1.5) + 0.25 * math.log(0.5), abs=1e-6
+    )
+
+    def item(fam, r, k, idx):
+        return l.Decision(fam, r, 0, k, idx)
+
+    w = l.weights(
+        (
+            item("a", "r", "x", (1, 2)),
+            item("a", "r", "y", (3,)),
+            item("a", "s", "asset", (0,)),
+            item("b", "t", "x", (3,)),
+        )
+    )
+    assert list(w.values()) == [1 / 16, 1 / 16, 1 / 8, 1 / 4, 1 / 2]
+    assert not l.weights(())
+    s, teacher = pairs[0]
+    for key in (
+        "library_sha",
+        "instance_sha",
+        "state_sha",
+        "policy_sha",
+        "sampling_sha",
+        "adapter_sha",
+        "processor_sha",
+        "budget_sha",
+        "family_sha",
+        "parent_house_sha",
+    ):
+        ctx = edit(s.identity, **{key: h("drift")})
+        altered = edit(t, batch=(ctx.fingerprint(),))
+        with pytest.raises(ValueError):
+            l.evaluate(
+                p,
+                altered,
+                altered.pin,
+                ((replace(s, identity=ctx), replace(teacher, identity=ctx)),),
+                encode,
+            )
+    for change in (
+        {"role": "critic"},
+        {"revision": "GGUF"},
+        {"history": s.identity.history * 2},
+    ):
+        with pytest.raises(ValueError):
+            edit(s.identity, **change)
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p,
+            t,
+            t.pin,
+            (
+                (
+                    s,
+                    replace(
+                        teacher,
+                        rows=(replace(teacher.rows[0], causal=0), *teacher.rows[1:]),
+                    ),
+                ),
+            ),
+            encode,
+        )
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p, t, t.pin, ((s, replace(teacher, rows=teacher.rows[:-1])),), encode
+        )
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p,
+            t,
+            t.pin,
+            ((s, replace(teacher, trace=edit(teacher.trace, history_sha=h("lost")))),),
+            encode,
+        )
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p,
+            t,
+            t.pin,
+            (
+                (
+                    s,
+                    replace(
+                        teacher,
+                        trace=edit(teacher.trace, views=teacher.trace.views[::-1]),
+                    ),
+                ),
+            ),
+            encode,
+        )
+    with pytest.raises(ValueError):
+        l.evaluate(trial(), t, t.pin, pairs, encode)
+
+
+def test_f2_candidate_and_validation(tmp_path):
+    import subprocess
+    import sys
+
+    import numpy as np
+
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    p, t, pairs = bf_pair()
+    proof = l.evaluate(p, t, t.pin, pairs, encode)
+    bf = l.bf
+    # Manufactured test factors, no optimization. Project into two synthetic logits.
+    data = np.ones(bf.validate_targets(bf.TARGETS), dtype="<f4").tobytes()
+    pin = bf.adapter_pin(data, t.policy.parent)
+    model = bf.Adapter(data, parent=t.policy.parent, pin=pin)
+
+    def score(model, s, i):
+        out = next(r.forced.copy() for r in s.rows if r.i == i)
+        runtime = bf.SerialRuntime(t.policy.parent)
+        x = np.zeros(2048, np.float32)
+        x[0] = np.log(2) / 16
+        with runtime.turn(bf.DESIGNER, model, expected=pin) as (apply, _cache):
+            out[0] += apply(next(iter(bf.TARGETS)), x, np.zeros(8192, np.float32))[0]
+        return out
+
+    after = l.check_fit(proof, model, pairs, score)
+    assert 0 < after < proof.loss
+    note = l.Candidate(
+        ticket=t.pin,
+        baseline=proof.score_pin,
+        adapter=pin,
+        after=after,
+        b_gradients=(1.0, 1.0, 1.0, 1.0),
+        base_frozen=True,
+        isolated=True,
+        protected=True,
+    )
+
+    def consume(path, note, raw=data):
+        return l.consume(
+            path, proof, note, raw, expected=note.pin, pairs=pairs, score=score
+        )
+
+    for k, changes in enumerate(
+        (
+            {"after": proof.loss},
+            {"after": 0.0},
+            {"protected": False},
+            {"base_frozen": False},
+            {"isolated": False},
+        )
+    ):
+        assert consume(tmp_path / str(k), edit(note, **changes)) == "ROLLBACK"
+    assert consume(tmp_path / "zero", edit(note, b_gradients=(0.0,) * 4)) == "NO_UPDATE"
+    assert consume(tmp_path / "bad", note, data[:-1]) == "ROLLBACK"
+    assert consume(tmp_path, note) == "REFERENCE_ONLY"
+    with pytest.raises(FileExistsError):
+        consume(tmp_path, note)
+    # A distinct interpreter must reload exactly once and cannot claim it again.
+    code = """import sys
+from pathlib import Path
+from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+root=Path(sys.argv[1])
+ticket=l.Ticket.decode((root/sys.argv[2]/'ticket').read_bytes())
+if l.reload_reference(root,ticket,sys.argv[3]).pin!=sys.argv[4]:raise SystemExit(3)
+try:l.claim_once(root,ticket.key,ticket.pin)
+except FileExistsError:raise SystemExit(0)
+raise SystemExit(4)
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", code, str(tmp_path), t.key, note.pin, pin],
+        check=True,
+        timeout=40,
+    )
+    obs = observation("V")
+    obs = edit(obs, pre=edit(obs.pre, policy_sha=t.policy.pin))
+
+    def validate(arms):
+        return l.validation(
+            tmp_path,
+            t,
+            note.pin,
+            p,
+            assignment("V"),
+            obs,
+            BUDGET,
+            b"base\nimages",
+            5,
+            arms,
+            tuple(a.pin for a in arms),
+        )
+
+    arms = tuple(
+        l.VArm(
+            source=assignment("V").pin,
+            job=job("v" + str(i)),
+            receipt=h("exec" + str(i)),
+            adapter=t.policy.parent if i % 2 == 0 else pin,
+            library=None if i < 2 else t.library,
+            pre=obs.pin,
+            sent=c.inject(
+                b"base\nimages", 5, "M" if i >= 2 else "P", api.visible("joint")
+            ),
+            trace=trace(obs, x=1 + i, y="0111"[i]),
+            cost=BUDGET,
+            started=50 + 2 * i,
+            finished=51 + 2 * i,
+        )
+        for i in range(4)
+    )
+    result = validate(arms)
+    assert result["status"] == "READ_ONLY" and result["delivery"]["off"] == 1
+    assert (
+        result["immediate"]["old_memory"] == 1 and result["delivery"]["new_memory"] == 0
+    )
+    with pytest.raises(ValueError):
+        validate((*arms[:3], arms[0]))
+    with pytest.raises(ValueError):
+        validate((arms[1], arms[0], *arms[2:]))
+    harmed = edit(arms[-1], trace=edit(trace(obs, harm=True), delivery=None))
+    assert validate((*arms[:3], harmed))["status"] == "STOP_HARM"
+    with pytest.raises(ValueError):
+        l.reload_reference(tmp_path, edit(t, batch=(h("new"),)), note.pin)
+
+
+def test_f2_zero_signal_and_cli_rejections(monkeypatch, tmp_path):
+    import sys
+    from dataclasses import replace
+
+    import numpy as np
+
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    p, t, pairs = bf_pair()
+    s, teacher = pairs[0]
+    zeros = replace(
+        teacher,
+        rows=tuple(
+            replace(r, forced=x.forced.copy(), incremental=x.forced.copy())
+            for x, r in zip(s.rows, teacher.rows, strict=True)
+        ),
+    )
+    proof = l.evaluate(p, t, t.pin, ((s, zeros),), encode)
+    assert proof.loss == 0
+    invalid = np.full(l.bf.V, np.nan, np.float32)
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p,
+            t,
+            t.pin,
+            (
+                (
+                    s,
+                    replace(
+                        teacher,
+                        rows=(
+                            replace(teacher.rows[0], forced=invalid),
+                            *teacher.rows[1:],
+                        ),
+                    ),
+                ),
+            ),
+            encode,
+        )
+    with pytest.raises(ValueError):
+        l.evaluate(
+            p,
+            t,
+            t.pin,
+            (
+                (
+                    s,
+                    replace(
+                        teacher, trace=edit(teacher.trace, cache_sha=s.trace.cache_sha)
+                    ),
+                ),
+            ),
+            encode,
+        )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ACP_JOB_UID", raising=False)
+    for kind in ("f1_d", "f1_c_n", "f1_r", "f1_update", "f1_v_1on", "f1_r2"):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "entry",
+                kind,
+                "no_job",
+                "control/PLAN.json",
+                "control/APPROVAL.json",
+                "control/ALLOCATION.json",
+            ],
+        )
+        assert e.main() == 2
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_f2_recheck_action_scope():
+    p = trial()
+    cal = p.calibration
+    a = cal.arms[3]
+    t = a.trace
+    wrong = edit(t, origin="controller")
+    r = c.qualify(edit(cal, arms=(*cal.arms[:3], edit(a, trace=wrong))), p.bank, encode)
+    assert r.delivery == "1111" and not r.native[3] and not r.parameters
+    immediate = edit(
+        t.immediate,
+        reads=tuple(
+            edit(x, guards=edit(x.guards, collision=False)) for x in t.immediate.reads
+        ),
+    )
+    interrupted = edit(
+        a, trace=edit(t, immediate=immediate, delivery=None), missing="interrupted"
+    )
+    q = c.qualify(edit(cal, arms=(*cal.arms[:3], interrupted)), p.bank, encode)
+    assert q.verdict.status == "STOP_HARM" and not q.parameters
+    # Local gains against P on x and against Z on y do not identify a shared label.
+    z = cal.arms[2]
+    baseline = trace(cal.registration.observations[0], x=2)
+    calls = json.loads(baseline.proposal)
+    calls[0]["function"]["arguments"]["y"] = 4
+    results = json.loads(baseline.receipts)
+    results[0]["output"]["position"]["y"] = 4
+    changed = edit(
+        baseline,
+        proposal=raw(calls),
+        dispatch=raw(calls),
+        receipts=raw(results),
+        immediate=edit(baseline.immediate, pose=edit(baseline.immediate.pose, y=4)),
+        delivery=edit(baseline.delivery, pose=edit(baseline.delivery.pose, y=4)),
+    )
+    q = c.qualify(
+        edit(cal, arms=(*cal.arms[:2], edit(z, trace=changed), a)), p.bank, encode
+    )
+    assert q.verdict.status == "QUALIFY_LOCAL" and not q.parameters
