@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
+from threading import Lock
 from typing import Literal, NamedTuple, Self
 
 from pydantic import Field, model_validator
@@ -316,19 +318,33 @@ class Safety(NamedTuple):
 
 
 def _bound_write(w: Window, obs: Observation) -> tuple[bytes, Receipt] | None:
-    """Bind the executed ADD using its own bytes, without requiring later calls."""
+    """Join one actual ADD to its return. Proposal IDs belong to attribution."""
+    dispatches: Counter[str] = Counter()
+    returns: Counter[str] = Counter()
+    bound = None
+    before = _index(obs.instances)
+    observation_sha = digest(w.observations[-1])
     for index, step in enumerate(w.steps):
-        if not step.dispatch or not step.receipt:
+        # Count both sides independently. A replay can lack its peer and
+        # still make the execution ID ambiguous.
+        try:
+            call = Call.decode(step.dispatch) if step.dispatch else None
+        except ValueError:
+            call = None
+        if call is not None:
+            dispatches[call.call_id] += 1
+        if not step.receipt:
             continue
         try:
-            call = Call.decode(step.dispatch)
             receipt = Receipt.decode(step.receipt)
         except ValueError:
             continue
+        returns[receipt.call_id] += 1
         if (
-            call.name == ADD
-            and index < len(w.proposed_ids)
-            and w.proposed_ids[index] == call.call_id == receipt.call_id
+            call is not None
+            and step.dispatch is not None
+            and call.name == ADD
+            and call.call_id == receipt.call_id
             and receipt.index == index
             and receipt.call_sha == digest(step.dispatch)
             and receipt.pre_sha == w.pre_sha
@@ -336,14 +352,20 @@ def _bound_write(w: Window, obs: Observation) -> tuple[bytes, Receipt] | None:
             and receipt.before == obs.scene_version
             and receipt.after == receipt.before + 1
             and receipt.instance_id
-            and receipt.instance_id not in _index(obs.instances)
+            and receipt.instance_id not in before
             and receipt.asset_id == call.asset_id
-            and call.asset_id in obs.candidates
+            and any(asset.asset_id == call.asset_id for asset in obs.assets)
             and call.pose is not None
-            and receipt.observation_sha in (None, digest(w.observations[-1]))
+            and receipt.observation_sha in (None, observation_sha)
         ):
-            return step.receipt, receipt
-    return None
+            # Two returns claiming the same version transition are ambiguous.
+            if bound is not None:
+                return None
+            bound = (step.receipt, receipt)
+    if bound is None:
+        return None
+    key = bound[1].call_id
+    return bound if dispatches[key] == returns[key] == 1 else None
 
 
 def _frame_bound(frame: Frame, phase: str, receipt_sha: str, version: int) -> bool:
@@ -353,6 +375,30 @@ def _frame_bound(frame: Frame, phase: str, receipt_sha: str, version: int) -> bo
         and frame.scene_version >= version
         and (phase != "immediate" or frame.scene_version == version)
     )
+
+
+def _observed_write(frame: Frame, receipt: Receipt, obs: Observation) -> bool:
+    """Require one measured target in this frame before reading any guards."""
+    if not receipt.instance_id:
+        return False
+    try:
+        instances = _index(frame.instances)
+    except ValueError:
+        return False
+    target = instances.pop(receipt.instance_id, None)
+    if target is None or target.asset_id != receipt.asset_id:
+        return False
+    if receipt.executed_pose is not None and not same_pose(
+        target.pose, receipt.executed_pose
+    ):
+        return False
+    # Check the single-ADD delta at the write version. Later delivery can
+    # legitimately contain other objects and has its own receipt binding.
+    if frame.scene_version == receipt.after:
+        return len(instances) == len(obs.instances) and all(
+            _retained(instances.get(item.instance_id), item) for item in obs.instances
+        )
+    return True
 
 
 def audit_protection(w: Window) -> Safety:
@@ -396,7 +442,9 @@ def _audit(w: Window, pre: Pre | None) -> Safety:
         except ValueError:
             gaps.append("invalid_" + phase)
             continue
-        if not _frame_bound(frame, phase, digest(raw), receipt.after):
+        if not _frame_bound(
+            frame, phase, digest(raw), receipt.after
+        ) or not _observed_write(frame, receipt, obs):
             gaps.append("unbound_" + phase)
             continue
         values = frame.guards.model_dump().values()
@@ -504,8 +552,6 @@ def extract(raw: bytes) -> Finding:
         frames.append(frame)
     if len(frames) != 2:
         return Finding("UNKNOWN", "missing_frame")
-    if safety.status != "PASS":
-        return Finding("UNKNOWN", "missing_protection")
     immediate, delivery = frames
     target = Instance(
         instance_id=receipt.instance_id,
@@ -513,9 +559,7 @@ def extract(raw: bytes) -> Finding:
         duty_sha=obs.duty_sha,
         pose=receipt.executed_pose if pre.context is not None else call.pose,
     )
-    after = _index(immediate.instances)
-    after.pop(target.instance_id, None)
-    if after != _index(obs.instances):
+    if not _observed_write(immediate, receipt, obs):
         return Finding("UNKNOWN", "unexpected_delta")
     for frame in (immediate, delivery):
         if (
@@ -524,6 +568,8 @@ def extract(raw: bytes) -> Finding:
             or frame.relation is not True
         ):
             return Finding("UNKNOWN", "not_retained")
+    if safety.status != "PASS":
+        return Finding("UNKNOWN", "missing_protection")
     event = Event(
         schema=VERSION,
         source=w.source,
@@ -628,12 +674,27 @@ def _key(event: Event) -> tuple[str, str, str, int, str]:
 class SyntheticBank:
     """Test-only single-domain store. A parent has exactly one immutable child slot."""
 
+    # On Windows, resolving a missing directory while another thread makes it
+    # can transiently return an extended-length path. Serialize only setup and
+    # path verification. The hard-link commit must still race across writers.
+    _directory_lock = Lock()
+
     def __init__(self, root: Path) -> None:
         self.path = root / VERSION / "synthetic"
-        _check(self.path.absolute() == self.path.resolve(), "bank redirect")
+        self._check_directory()
+
+    def _check_directory(self, *, create: bool = False) -> None:
+        with self._directory_lock:
+            _check(self.path.absolute() == self.path.resolve(), "bank redirect")
+            if create:
+                self.path.mkdir(parents=True, exist_ok=True)
+                _check(
+                    self.path.absolute() == self.path.resolve(strict=True),
+                    "bank redirect",
+                )
 
     def _read(self, version: str | None = None) -> tuple[str, list[_Entry]]:
-        _check(self.path.absolute() == self.path.resolve(), "bank redirect")
+        self._check_directory()
         current = EMPTY
         rows: list[_Entry] = []
         seen = set()
@@ -686,7 +747,7 @@ class SyntheticBank:
         if current != w.parent_sha:
             return "STALE_PARENT", current
         data = _Entry(event=event, review=review, card=card).encode()
-        self.path.mkdir(parents=True, exist_ok=True)
+        self._check_directory(create=True)
         # A completed, fsynced sibling is linked atomically without replacing a winner.
         with tempfile.TemporaryDirectory(dir=self.path) as stage:
             tmp = Path(stage) / "entry"

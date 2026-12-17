@@ -1388,3 +1388,375 @@ def test_f2_one_missing_binding_cannot_mask_bound_damage() -> None:
     assert b.extract(broken.encode()).status == "STOP_HARM"
     assert b.extract(change(broken, pre_sha=h("unbound")).encode()).status == "UNKNOWN"
     assert b.extract(w.encode()).event is None
+
+
+def _controller_window(execution_id: str, *, collision: bool = True) -> b.Window:
+    """Keep the original proposal. Independently bind the controller's ADD."""
+    w = _donor("synthetic", _rule())
+    read, add = w.steps
+    dispatch = change(b.Call.decode(add.dispatch), call_id=execution_id).encode()
+    raw = change(
+        b.Receipt.decode(add.receipt), call_id=execution_id, call_sha=h(dispatch)
+    ).encode()
+    executed = change(add, actor="controller", dispatch=dispatch, receipt=raw)
+    post = b.Frame.decode(w.immediate)
+    post = change(
+        post,
+        receipt_sha=h(raw),
+        guards=change(post.guards, collision_free=not collision),
+    )
+    final = change(b.Frame.decode(w.delivery), receipt_sha=h(raw))
+    return change(
+        w,
+        steps=(read, executed),
+        immediate=post.encode(),
+        interrupted=collision,
+        delivery=None if collision else final.encode(),
+    )
+
+
+@pytest.mark.parametrize("execution_id", ["call1", "control-write"])
+def test_recheck_controller_collision(execution_id: str, tmp_path: Path) -> None:
+    w = _controller_window(execution_id)
+    assert w.proposed_ids[-1] == b.Call.decode(w.steps[-1].proposal).call_id == "call1"
+    assert b.Call.decode(w.steps[-1].dispatch).call_id == execution_id
+    safety = b.audit_protection(w)
+    assert safety.status == "STOP_HARM", safety
+    assert set(safety.gaps) == {"interrupted", "missing_delivery"}
+    assert b.extract(w.encode()) == ("STOP_HARM", "protection_failed", None)
+    bank = b.SyntheticBank(tmp_path)
+    assert bank.append(w.encode(), b"", approved_review_sha=h(b"")) == (
+        "STOP_HARM",
+        b.EMPTY,
+    )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("execution_id", ["call1", "control-write"])
+def test_recheck_controller_clean_is_not_model_success(execution_id: str) -> None:
+    w = _controller_window(execution_id, collision=False)
+    assert b.audit_protection(w).status == "PASS"
+    assert b.extract(w.encode()) == ("UNKNOWN", "unattributed", None)
+
+
+@pytest.mark.parametrize("execution_id", ["call1", "control-write"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "instance",
+        "asset",
+        "missing",
+        "duplicate",
+        "pose",
+        "anchor",
+        "phase",
+        "receipt",
+        "version",
+        "digest",
+        "wrong_id",
+        "replay",
+        "two_writes",
+        "pre",
+    ],
+)
+def test_recheck_reject_unbound_harm(execution_id: str, fault: str) -> None:
+    w = _controller_window(execution_id)
+    read, write = w.steps
+    frame = b.Frame.decode(w.immediate)
+    anchor, item = frame.instances
+    receipt = b.Receipt.decode(write.receipt)
+    if fault in {"instance", "asset", "pose"}:
+        edits = {
+            "instance": {"instance_id": "foreign"},
+            "asset": {"asset_id": "twin"},
+            "pose": {"pose": (100.0, 2.0, 90.0)},
+        }
+        frame = change(frame, instances=(anchor, change(item, **edits[fault])))
+    elif fault == "anchor":
+        frame = change(frame, instances=(change(anchor, instance_id="other"), item))
+    elif fault == "missing":
+        frame = change(frame, instances=(anchor,))
+    elif fault == "duplicate":
+        frame = change(frame, instances=(anchor, item, item))
+    elif fault == "phase":
+        frame = change(frame, phase="delivery")
+    elif fault == "receipt":
+        frame = change(frame, receipt_sha=h(read.receipt))
+    elif fault == "version":
+        frame = change(frame, scene_version=receipt.after + 1)
+    elif fault in {"wrong_id", "digest", "pre"}:
+        field = {"wrong_id": "call_id", "digest": "call_sha", "pre": "pre_sha"}[fault]
+        raw = change(receipt, **{field: h("unrelated")}).encode()
+        frame = change(frame, receipt_sha=h(raw))
+        w = change(w, steps=(read, change(write, receipt=raw)))
+    elif fault == "replay":
+        w = change(w, steps=(*w.steps, write))
+    else:
+        dispatch = change(b.Call.decode(write.dispatch), call_id="other").encode()
+        raw = change(receipt, call_id="other", call_sha=h(dispatch), index=2).encode()
+        extra = change(write, dispatch=dispatch, receipt=raw)
+        w = change(w, steps=(*w.steps, extra), proposed_ids=(*w.proposed_ids, "other"))
+    w = change(w, immediate=frame.encode())
+    assert b.audit_protection(w).status == "UNKNOWN"
+    result = b.extract(w.encode())
+    assert result.status == "UNKNOWN" and result.event is None
+
+
+def test_recheck_delivery_and_unrelated_tail() -> None:
+    w = _controller_window("control-write", collision=False)
+    final = b.Frame.decode(w.delivery)
+    collision = change(final, guards=change(final.guards, collision_free=False))
+    tail = change(w.steps[0], dispatch=None, receipt=None)
+    damaged = change(
+        w, steps=(*w.steps, tail), delivery=collision.encode(), interrupted=True
+    )
+    assert b.extract(damaged.encode()).status == "STOP_HARM"
+    assert b.extract(change(damaged, immediate=None).encode()).status == "STOP_HARM"
+    foreign = change(
+        collision, instances=(change(final.instances[-1], instance_id="another"),)
+    )
+    assert (
+        b.extract(change(damaged, delivery=foreign.encode()).encode()).status
+        == "UNKNOWN"
+    )
+
+
+def test_recheck_proposal_cannot_change_safety() -> None:
+    w = _controller_window("control-write")
+    step = change(w.steps[-1], proposal=b"no recoverable proposal")
+    changed = change(w, proposed_ids=(), steps=(w.steps[0], step))
+    assert b.extract(changed.encode()).status == "STOP_HARM"
+    wrapped = b.Frame.decode(w.immediate)
+    anchor, seat = wrapped.instances
+    turn = change(seat, pose=(*seat.pose[:2], seat.pose[2] + 360))
+    assert (
+        b.extract(
+            change(
+                w, immediate=change(wrapped, instances=(anchor, turn)).encode()
+            ).encode()
+        ).status
+        == "STOP_HARM"
+    )
+
+
+# Public P0-C vectors. These exercise local invariants, never grant qualification.
+class _Return(public.Record):
+    execution_id: str
+    measured: public.Pose
+    asset: str = "disc"
+    instance: str = "disc-1"
+    frame: str = "local-metres"
+
+
+class _Outcome(public.Record):
+    proposal: public.Pose
+    receipt: _Return
+    immediate: tuple[str, ...]
+    delivery: tuple[str, ...]
+    protected_now: bool = True
+    protected_final: bool = True
+
+
+class _Contrast(public.Record):
+    name: str
+    p: _Outcome
+    z: _Outcome
+    m: _Outcome
+    expected: str
+
+
+# Unit fixture only: same fixed disc obligation and reader in every arm and state.
+_WITNESSES = {"a": (1.0, 1.0), "b": (3.0, 1.0)}
+_DIAMETER = 0.5
+
+
+def _retained_slots(pose: public.Pose) -> tuple[str, ...]:
+    """Recompute legal centres for two non-overlapping discs of diameter 0.5 m."""
+    x, y, _ = pose
+    return tuple(
+        key
+        for key, (wx, wy) in _WITNESSES.items()
+        if (x - wx) ** 2 + (y - wy) ** 2 >= _DIAMETER**2
+    )
+
+
+def _public_contrasts() -> tuple[_Contrast, ...]:
+    """All coordinates, executions and claims are invented here."""
+
+    # Claims are hand enumerated. The reader recomputes them independently.
+    def arm(name: str, pose: public.Pose, slots: tuple[str, ...]) -> _Outcome:
+        return _Outcome(
+            proposal=pose,
+            receipt=_Return(execution_id=name, measured=pose),
+            immediate=slots,
+            delivery=slots,
+        )
+
+    p = arm("p", (3.0, 1.0, 0.0), ("a",))
+    z = arm("z", (3.0, 1.0, 0.0), ("a",))
+    gain = arm("m", (4.0, 1.0, 0.0), ("a", "b"))
+    tied = change(arm("m", p.receipt.measured, ("a",)), proposal=(3.01, 1.0, 0.0))
+
+    def case(name: str, m: _Outcome, expected: str, control: _Outcome = z) -> _Contrast:
+        return _Contrast(name=name, p=p, z=control, m=m, expected=expected)
+
+    return (
+        case("actual_difference", gain, "STRICT_RETENTION"),
+        case("copied_return", change(tied, receipt=p.receipt), "DUPLICATE_RETURN"),
+        case("independent_same_result", tied, "TIE"),
+        case(
+            "same_input_different_set",
+            change(tied, immediate=("a", "b"), delivery=("a", "b")),
+            "UNKNOWN",
+        ),
+        case("delivery_conflict", change(tied, delivery=("a", "b")), "UNKNOWN"),
+        case("wrap", arm("m", (3.0, 1.0, 360.0), ("a",)), "TIE"),
+        case("lost_protection", change(gain, protected_final=False), "STOP_HARM"),
+        case("tied_with_z", gain, "TIE", arm("z", gain.receipt.measured, ("a", "b"))),
+        case(
+            "two_changed_parameters",
+            arm("m", (4.0, 2.0, 0.0), ("a", "b")),
+            "JOINT_ONLY",
+        ),
+        case("lost_old_slot", arm("m", (1.0, 1.0, 0.0), ("b",)), "INCOMPARABLE"),
+    )
+
+
+def public_comparison_vectors() -> bytes:
+    """Export reproducible synthetic comparisons without model inputs or other data."""
+    return json.dumps(
+        {
+            "reader": "disc.v1",
+            "diameter_m": _DIAMETER,
+            "obligation": "reserve_one_disc",
+            "witnesses_m": _WITNESSES,
+            "cases": [v.model_dump() for v in _public_contrasts()],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("ascii")
+
+
+def _check_contrast(case: _Contrast) -> str:
+    """Independent geometry oracle for the public examples, not a teacher gate."""
+    arms = (case.p, case.z, case.m)
+    checks = tuple(
+        flag for item in arms for flag in (item.protected_now, item.protected_final)
+    )
+    if public.protection_status(checks, incomplete=False) == "STOP_HARM":
+        return "STOP_HARM"
+    if len({item.receipt.execution_id for item in arms}) != 3:
+        return "DUPLICATE_RETURN"
+    if len({(r.asset, r.instance, r.frame) for r in (x.receipt for x in arms)}) != 1:
+        return "UNKNOWN"
+    for item in arms:
+        slots = _retained_slots(item.receipt.measured)
+        if item.immediate != slots or item.delivery != slots:
+            return "UNKNOWN"
+    m = case.m
+    joint = False
+    for control in (case.p, case.z):
+        if public.same_pose(m.receipt.measured, control.receipt.measured):
+            return "TIE"
+        if compare(frozenset(m.delivery), frozenset(control.delivery)) != "superset":
+            return "INCOMPARABLE"
+        x, y, yaw = m.proposal
+        u, v, angle = control.proposal
+        joint |= (
+            sum((x != u, y != v, not public.same_pose((0, 0, yaw), (0, 0, angle)))) > 1
+        )
+    return "JOINT_ONLY" if joint else "STRICT_RETENTION"
+
+
+@pytest.mark.parametrize("case", _public_contrasts(), ids=lambda row: row.name)
+def test_recheck_public_contrast(case: _Contrast) -> None:
+    assert _check_contrast(case) == case.expected
+
+
+def test_recheck_public_comparison_export() -> None:
+    raw = public_comparison_vectors()
+    assert raw == public_comparison_vectors()
+    assert len(json.loads(raw)["cases"]) == 10
+    variants = {v.name: v for v in _public_contrasts()}
+    conflict = variants["same_input_different_set"]
+    assert conflict.p.receipt.measured == conflict.m.receipt.measured
+    # A raw set comparison would be misleading for identical geometry.
+    assert (
+        compare(frozenset(conflict.m.delivery), frozenset(conflict.p.delivery))
+        == "superset"
+    )
+    assert _check_contrast(conflict) == "UNKNOWN"
+    assert (
+        _check_contrast(
+            change(conflict, m=change(conflict.m, receipt=conflict.p.receipt))
+        )
+        == "DUPLICATE_RETURN"
+    )
+
+
+@pytest.mark.parametrize("field", ["dispatch", "receipt"])
+def test_recheck_partial_replay_is_ambiguous(field: str) -> None:
+    w = _controller_window("control-write")
+    duplicate = change(w.steps[-1], **{field: None})
+    repeated = change(w, steps=(*w.steps, duplicate))
+    assert b.audit_protection(repeated).status == "UNKNOWN"
+    assert b.extract(repeated.encode()).event is None
+
+
+def test_recheck_different_dispatch_cannot_borrow_model_credit() -> None:
+    w = _controller_window("control-write", collision=False)
+    read, write = w.steps
+    # Renaming the actor does not turn a rewritten dispatch into a model call.
+    relabeled = change(w, steps=(read, change(write, actor="model")))
+    assert b.audit_protection(relabeled).status == "PASS"
+    assert b.extract(relabeled.encode()) == ("UNKNOWN", "unattributed", None)
+
+
+def test_recheck_controller_uses_registry_not_model_shortlist() -> None:
+    obs = change(_room("d"), candidates=("chair",))
+    w = _executed(window("d", obs=obs), (2.0, 1.0, 90.0))
+    read, write = w.steps
+    actual = change(
+        b.Call.decode(write.dispatch), call_id="real", asset_id="twin"
+    ).encode()
+    raw = change(
+        b.Receipt.decode(write.receipt),
+        call_id="real",
+        call_sha=h(actual),
+        asset_id="twin",
+    ).encode()
+    frame = b.Frame.decode(w.immediate)
+    frame = change(
+        frame,
+        receipt_sha=h(raw),
+        instances=(*frame.instances[:-1], change(frame.instances[-1], asset_id="twin")),
+        guards=change(frame.guards, collision_free=False),
+    )
+    result = change(
+        w,
+        steps=(read, change(write, dispatch=actual, receipt=raw, actor="controller")),
+        immediate=frame.encode(),
+        delivery=None,
+        interrupted=True,
+    )
+    assert b.extract(result.encode()) == ("STOP_HARM", "protection_failed", None)
+
+
+@pytest.mark.parametrize("after_creation", [False, True])
+def test_recheck_bank_redirect_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_creation: bool
+) -> None:
+    bank = b.SyntheticBank(tmp_path)
+    resolve = Path.resolve
+
+    def redirect(path: Path, *, strict: bool = False) -> Path:
+        if path == bank.path and (not after_creation or path.exists()):
+            return tmp_path / "elsewhere"
+        return resolve(path, strict=strict)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", redirect)
+        with pytest.raises(ValueError, match="bank redirect"):
+            put(bank, window())
+    assert not bank.path.exists() or not list(bank.path.iterdir())
