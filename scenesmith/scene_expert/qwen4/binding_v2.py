@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import model_validator
 
@@ -145,3 +145,47 @@ def common_prefix(left: Tokens, right: Tokens) -> int:
     """Natural samples are comparable only up to the first divergence."""
     return next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
                 min(len(left), len(right)))
+
+
+# F2 control text is pre-registered, never a visible teacher card.
+CONTROL_SHA = {
+    "joint": "94758451a00e0bfc10c732ba98c915b9d4ce53e3775d602bcaa04d57104c0fda",
+    "access": "85f46a64f411c90751cf7f04a9abf4c66855c0fe337b3b7e7f61bea6710c644e",
+}
+
+
+def check_slots(
+    encode: Callable[[str], Tokens], before: str, after: str, control: bytes, card: bytes,
+) -> tuple[Tokens, Tokens, Tokens]:
+    """Check complete empty, Z and M renders using one encoder before any arm."""
+    kind = parse_visible(card_bytes(card))
+    require(type(control) is bytes and sha(control) == CONTROL_SHA[kind], "control pin")
+    left, right = encode(before), encode(after)
+    slots = []
+    for name, raw in (("empty", b""), ("Z", control), ("M", card)):
+        text = raw.decode("utf-8")
+        ids = encode(text)
+        full = encode(before + text + after)
+        require(bool(ids) == bool(raw) and full == left + ids + right, f"{name} boundary")
+        require(isinstance(full, tuple) and len(full) <= 32768
+                and all(type(v) is int and 0 <= v < 248320 for v in full), "slot tokens")
+        slots.append(ids)
+    require(len(slots[1]) == len(slots[2]) and slots[1] != slots[2], "unmatched control")
+    return slots[0], slots[1], slots[2]
+
+
+def frozen_slots(
+    tokenizer: bytes, before: str, after: str, control: bytes, card: bytes,
+) -> tuple[Tokens, Tokens, Tokens]:
+    """Use the pinned tokenizer for the full three-arm text boundary audit."""
+    require(sha(tokenizer) == TOKENIZER, "tokenizer drift")
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_buffer(tokenizer)
+
+    def encode(value: str) -> Tokens:
+        ids = tok.encode(value, add_special_tokens=False).ids
+        require(tok.decode(ids, skip_special_tokens=False) == value, "token replay")
+        return tuple(ids)
+
+    return check_slots(encode, before, after, control, card)

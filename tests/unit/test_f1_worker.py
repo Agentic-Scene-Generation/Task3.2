@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,8 @@ import numpy as np
 import pytest
 
 from scenesmith.scene_expert.qwen4 import add_gate as g
+from scenesmith.scene_expert.qwen4 import decision_spans as ds
+from scenesmith.scene_expert.qwen4 import bf16_runtime as rt
 from scenesmith.scene_expert.qwen4 import binding_v2 as b, native_score_v2 as n
 from scenesmith.scene_expert.qwen4.contract import digest, sha
 from scenesmith.scene_expert.qwen4.score_adapter import TOKENIZER
@@ -347,3 +350,331 @@ def test_w2_closed() -> None:
         timeout=30, capture_output=True, text=True,
     )
     assert result.returncode == 2 and "REFERENCE_ONLY" in result.stderr
+
+
+# BF16-F2. Byte pieces are explicit synthetic vectors, not a tokenizer implementation.
+_PIECES = {
+    248068: b"<think>", 42: b"K", 248069: b"</think>", 198: b"\n",
+    248058: b"<tool_call>", 248059: b"</tool_call>", 27: b"<", 1628: b"function",
+    89587: b"=add", 736: b"_f", 23802: b"urniture", 2270: b"_to", 36061: b"_scene",
+    22076: b"_tool", 29: b">", 15704: b"parameter", 28: b"=", 9560: b"asset",
+    816: b"_id", 24582: b"=x", 28408: b"=y", 654: b"aw", 510: b"</",
+    267: b"ch", 1687: b"air", 62: b"_", 12: b"-", 13: b".",
+    **{15 + i: str(i).encode() for i in range(10)},
+}
+_PUBLIC = frozenset({"chair_01"})
+_CONTROL = (
+    b'{"condition":"archive_file_summary","relation":"catalog_entry",'
+    b'"procedure":"describe_record_type","boundary":"record_type_only","reobserve":true}',
+    b'{"condition":"archive_file_type_summary","relation":"metadata",'
+    b'"procedure":"describe_record_type","boundary":"record_type_only","reobserve":true}',
+)
+
+
+def _segments(ids: tuple[int, ...], **kwargs: object) -> tuple[ds.Segment, ...]:
+    pieces = tuple(_PIECES[i] for i in ids)
+    return ds.segment_reply(b"".join(pieces), pieces, **{
+        "assets": _PUBLIC, "observed": True, **kwargs,
+    })
+
+
+def test_f2_same_replies() -> None:
+    cases = [
+        (REPLY, b"", 3, 5), (XY + CLOSE, b"", 2, 4),
+        (REPLY + (198,) + REPLY[4:], b"", 0, 0), (REPLY + (198,), b"\n", 0, 5),
+    ]
+    for ids, terminal, old, new in cases:
+        segments = _segments(ids, terminal=terminal)
+        assert len({p.field for p in g.positions(ids, snapshot())}) == old
+        assert sum(p.reason is None for p in segments) == new
+        if new == 0:
+            assert len(segments) == 10 and {s.call for s in segments} == {0, 1}
+            assert all(s.reason == "AMBIGUOUS_BATCH" for s in segments)
+    parts = _segments(REPLY)
+    assert [s.kind for s in parts] == ["write", "asset", "x", "y", "yaw"]
+    assert [len(s.indices) for s in parts] == [6, 5, 4, 1, 2]
+    assert ds.loss_mask(parts, frozenset({"x"})) == (38, 39, 40, 41)
+    assert ds.loss_mask(parts, frozenset()) == ()
+    assert all(p.kind != "yaw" for p in _segments(XY + CLOSE))
+    assert not ds.loss_mask(_segments(REPLY, observed=False), ds.KINDS)
+    assert not ds.loss_mask(_segments(REPLY, assets=frozenset({"chair_02"})), ds.KINDS)
+
+
+def test_f2_action_edges() -> None:
+    observe = b"<tool_call>\n<function=observe_scene>\n</function>\n</tool_call>"
+    chars = tuple(bytes([x]) for x in observe)
+    parts = ds.segment_reply(observe, chars, assets=frozenset(), observed=False)
+    assert parts[0].kind == "observe" and parts[0].reason is None
+    assert ds.loss_mask(parts, frozenset({"write"})) == ()
+    pieces = tuple(_PIECES[i] for i in REPLY)
+    raw = b"".join(pieces)
+    fused = pieces[:37] + (pieces[37] + pieces[38],) + pieces[39:]
+    crossed = ds.segment_reply(raw, fused, assets=_PUBLIC, observed=True)
+    assert crossed[2].crossing == (37,) and crossed[2].reason == "CROSSING_TOKEN"
+    assert not ds.loss_mask(crossed, frozenset({"x"}))
+    multi = BOUND + X + (12, 16, 17, 13, 20) + END + Y + (18, 15) + END
+    turn = _segments(multi + YAW + (18, 21, 15) + END + CLOSE)
+    assert turn[-1].reason == "DEFAULT_EQUIVALENT"
+    assert tuple(len(p.indices) for p in turn[2:]) == (5, 2, 0)
+    assert not ds.loss_mask(_segments(REPLY, observed=False), frozenset({"write"}))
+    with pytest.raises(ValueError):
+        ds.segment_reply(raw, pieces[:-1], assets=_PUBLIC, observed=True)
+    for bad in (raw + b" ", raw + b"\n", raw.replace(b"-1.2", b"NaN"),
+                raw.replace(b"=y>", b"=x>"), raw[:-1], b"<think>" + raw):
+        with pytest.raises(ValueError):
+            ds.segment_reply(bad, (bad,), assets=_PUBLIC, observed=True)
+    end = b"<|im_end|>"
+    assert ds.segment_reply(raw + end, pieces + (end,), assets=_PUBLIC, observed=True,
+                            terminal=end) == _segments(REPLY)
+
+
+@pytest.mark.parametrize(("control", "card"), list(zip(_CONTROL, (JOINT, ACCESS))))
+def test_f2_control_boundary(control: bytes, card: bytes) -> None:
+    # Synthetic tokenizer merges adjacent newlines and treats words as atoms.
+    import re
+
+    vocab: dict[str, int] = {}
+
+    def encode(text: str) -> tuple[int, ...]:
+        return tuple(vocab.setdefault(x, len(vocab))
+                     for x in re.findall(r"\n\n|\w+|[^\w]", text))
+
+    for after in ("images", "<|vision_start|>"):
+        empty, z, m = b.check_slots(encode, "P\n", after, control, card)
+        assert empty == () and len(z) == len(m)
+    with pytest.raises(ValueError, match="empty boundary"):
+        b.check_slots(encode, "P\n", "\nimages", control, card)
+    with pytest.raises(ValueError, match="control pin"):
+        b.check_slots(encode, "P", "images", control + b"\n", card)
+    with pytest.raises(ValueError, match="unmatched control"):
+        b.check_slots(lambda s: tuple(s.encode()), "P", "images", control, card)
+
+
+def _identity(**updates: object) -> rt.PairIdentity:
+    pieces = tuple(_PIECES[i] for i in REPLY)
+    history = ((sha(b"read"), sha(b"receipt"), sha(b"observed")),)
+    data = dict(
+        origin="synthetic", revision=rt.REVISION, index_sha=rt.INDEX_SHA,
+        role=rt.DESIGNER, family_sha=sha(b"family"), parent_house_sha=sha(b"parent"),
+        purpose="R-reference", turn=2, library_sha=sha(b"M1"), state_sha=sha(b"pre"),
+        budget_sha=sha(b"budget"), instance_sha=sha(b"instance"), policy_sha=sha(b"policy"),
+        adapter_sha=sha(b"U0"), sampling_sha=sha(b"natural"), processor_sha=sha(b"processor"),
+        history=history, raw=b"".join(pieces), pieces=pieces, assets=_PUBLIC,
+        reply_ids=REPLY, registry_sha=PIN, observed=True, terminal=b"", approved=frozenset({"x"}),
+    )
+    return rt.PairIdentity(**{**data, **updates})
+
+
+def _stream(kind: str, ctx: rt.PairIdentity) -> rt.ScoreStream:
+    """Use cumulative sums for teacher forcing and a streaming state for decoding."""
+    t = trace(kind).model_copy(update={"history_sha": digest(ctx.history)})
+    tokens = [0 if token is None else token for token in t.prompt] + list(t.reply)
+    forced = np.cumsum(tokens, dtype=np.int64)
+    indices = ctx.mask()
+    rows = []
+    state = 0
+    for offset, token in enumerate(tokens):
+        state += token
+        i = offset + 1 - len(t.prompt)
+        if i in indices:
+            step = np.zeros(n.V, dtype=np.float32)
+            full = np.zeros_like(step)
+            step[16] = (state % 101) / 10
+            full[16] = (int(forced[offset]) % 101) / 10
+            rows.append(rt.ScoreRow(i, offset, rt.prefix_pin(t, ctx, i), step, full))
+    return rt.ScoreStream(t, ctx, tuple(rows))
+
+
+def test_f2_same_prefix_alignment() -> None:
+    ctx = _identity(approved=ds.KINDS)
+    s, t = _stream("student", ctx), _stream("teacher", ctx)
+    pairs = list(rt.pair_scores(s, t, ctx.mask()))
+    assert len(pairs) == 18
+    for (i, p, q), sr, tr in zip(pairs, s.rows, t.rows, strict=True):
+        assert (sr.causal, tr.causal) == (i + 4, i + 6)
+        assert rt.forward_kl(p, p) == 0
+        assert np.isfinite(rt.forward_kl(p, q))
+    for field in ("family_sha", "instance_sha", "processor_sha", "budget_sha", "adapter_sha",
+                  "sampling_sha", "policy_sha", "state_sha", "library_sha", "parent_house_sha"):
+        changed = replace(t, identity=ctx.model_copy(update={field: PIN}))
+        with pytest.raises(ValueError, match="identity"):
+            rt.pair_scores(s, changed, ctx.mask())
+    assert not _identity(observed=False).mask()
+    assert not _identity(approved=frozenset()).mask()
+
+
+def test_f2_first_error_before_pair_delivery() -> None:
+    ctx = _identity()
+    s, t = _stream("student", ctx), _stream("teacher", ctx)
+    indices = ctx.mask()
+    for update in (dict(causal=t.rows[-1].causal + 1), dict(prefix_sha=PIN),
+                   dict(i=True), dict(forced=np.array([1], dtype=np.float32)),
+                   dict(incremental=t.rows[-1].forced),
+                   dict(forced=t.rows[-1].forced + np.float32(1.0))):
+        # Last row is wrong: no earlier row may be released.
+        bad = replace(t, rows=(*t.rows[:-1], replace(t.rows[-1], **update)))
+        with pytest.raises(ValueError):
+            rt.pair_scores(s, bad, indices)
+    for update in (dict(views=t.trace.views[::-1]), dict(history_sha=digest(())),
+                   dict(reply=REPLY[:-1]), dict(cache_sha=s.trace.cache_sha),
+                   dict(views=tuple(v.model_copy(update=dict(image_sha=w.image_sha))
+                                    for v, w in zip(t.trace.views, reversed(t.trace.views)))),
+                   dict(clipped=True), dict(role="furniture.planner")):
+        with pytest.raises(ValueError):
+            rt.pair_scores(s, replace(t, trace=t.trace.model_copy(update=update)), indices)
+    with pytest.raises(ValueError, match="duplicate"):
+        _identity(history=ctx.history * 2)
+    with pytest.raises(ValueError, match="identity"):
+        rt.pair_scores(s, _stream("teacher", _identity(history=())), indices)
+    with pytest.raises(ValueError, match="decision drift"):
+        rt.pair_scores(s, t, indices[:-1])
+    with pytest.raises(ValueError, match="missing row"):
+        rt.pair_scores(s, replace(t, rows=t.rows[:-1]), indices)
+
+
+def _weights(nonzero: bool) -> bytes:
+    chunks = []
+    for out_dim, in_dim in rt.TARGETS.values():
+        a = np.zeros((8, in_dim), dtype="<f4")
+        bmat = np.zeros((out_dim, 8), dtype="<f4")
+        a[0, 0] = 1
+        bmat[-1, 0] = float(nonzero)
+        chunks.extend([a.tobytes(), bmat.tobytes()])
+    return b"".join(chunks)
+
+
+def test_f2_exact_targets() -> None:
+    names = {f"model.language_model.layers.{layer}.self_attn.{key}_proj": (size, 2048)
+             for layer in (35, 39) for key, size in (("q", 8192), ("v", 512))}
+    assert rt.validate_targets(names) == len(_weights(True)) // 4 == 204800
+    for wrong in ("visual", "mlp.experts", "embed_tokens", "lm_head", "bias", "layers.36"):
+        bad = dict(names)
+        bad[wrong] = bad.pop(next(iter(bad)))
+        with pytest.raises(ValueError, match="target paths"):
+            rt.validate_targets(bad)
+    for update in (dict(rank=4), dict(alpha=8), dict(bias="all"), dict(dropout=0.1)):
+        with pytest.raises(ValueError, match="configuration"):
+            rt.validate_targets(names, **update)
+    with pytest.raises(ValueError, match="shape"):
+        rt.validate_targets({k: shape[::-1] for k, shape in names.items()})
+
+
+def test_f2_reload_and_cache_isolation(tmp_path: Path) -> None:
+    runtime = rt.SerialRuntime(PIN)
+    x = np.ones(2048, dtype=np.float32)
+    for nonzero in (False, True):
+        raw = _weights(nonzero)
+        pin = rt.adapter_pin(raw, PIN)
+        path = tmp_path / f"fixture-{nonzero}.bin"
+        path.write_bytes(raw)
+        for payload in (raw, path.read_bytes()):
+            head = rt.Adapter(payload, parent=PIN, pin=pin)
+            with runtime.turn(rt.DESIGNER, head, expected=pin) as (apply, cache):
+                assert not cache
+                cache["state"] = b"isolated"
+                for name, (size, _) in rt.TARGETS.items():
+                    base = np.zeros(size, dtype=np.float32)
+                    out = apply(name, x, base)
+                    assert out[-1] == (2.0 if nonzero else 0.0)
+                    assert np.count_nonzero(out) == int(nonzero)
+                with pytest.raises(ValueError, match="concurrent"):
+                    with runtime.turn(rt.DESIGNER, None, expected=None):
+                        pytest.fail("overlapping turn")
+            assert not cache
+            with pytest.raises(ValueError, match="expired"):
+                apply(name, x, base)
+            for role in ("furniture.planner", "furniture.critic", rt.DESIGNER):
+                with runtime.turn(role, None, expected=None) as (off, fresh):
+                    assert not fresh and fresh is not cache
+                    assert off(name, x, base) is base
+                if role != rt.DESIGNER:
+                    with pytest.raises(ValueError, match="scope"):
+                        with runtime.turn(role, head, expected=pin):
+                            pytest.fail("unauthorized adapter")
+        with pytest.raises(ValueError, match="binding"):
+            rt.Adapter(raw, parent=sha(b"other"), pin=pin)
+        with pytest.raises(ValueError, match="missing"):
+            with runtime.turn(rt.DESIGNER, None, expected=pin):
+                pytest.fail("lost parent")
+
+
+def test_f2_host_table() -> None:
+    shards = tuple(np.full((1 + i % 3, 8), i, dtype=np.uint16) for i in range(128))
+    ids = np.array([0, 1, 2, 15, 9, 254, 0], dtype=np.int64)
+    np.testing.assert_array_equal(rt.host_lookup(shards, ids), np.concatenate(shards)[ids])
+    for bad in (-1, 255):
+        with pytest.raises(ValueError, match="index"):
+            rt.host_lookup(shards, np.array([bad]))
+
+
+def test_f2_shared_faults_and_future_prefix() -> None:
+    ctx = _identity()
+    s, t = _stream("student", ctx), _stream("teacher", ctx)
+    first = s.rows[0]
+    # Future tokens are not part of an earlier causal prefix.
+    later = s.trace.model_copy(update=dict(reply=REPLY[:-1] + (42,)))
+    assert rt.prefix_pin(later, ctx, first.i) == first.prefix_sha
+    with pytest.raises(ValueError, match="public asset"):
+        bad_s = replace(s, trace=s.trace.model_copy(update=dict(observation=snapshot(assets=()))))
+        bad_t = replace(t, trace=t.trace.model_copy(update=dict(observation=snapshot(assets=()))))
+        rt.pair_scores(bad_s, bad_t, ctx.mask())
+    with pytest.raises(ValueError, match="missing observation"):
+        missing = _identity(history=())
+        rt.pair_scores(_stream("student", missing), _stream("teacher", missing), missing.mask())
+    with pytest.raises(ValueError, match="prefix drift"):
+        changed = ctx.model_copy(update=dict(instance_sha=PIN))
+        rt.pair_scores(replace(s, identity=changed), replace(t, identity=changed), ctx.mask())
+    with pytest.raises(ValueError, match="token byte drift"):
+        _identity(reply_ids=(REPLY[1], *REPLY[1:]))
+
+
+def test_f2_restart_and_revocation(tmp_path: Path) -> None:
+    raw = _weights(True)
+    pin = rt.adapter_pin(raw, PIN)
+    (tmp_path / "probe.bin").write_bytes(raw)
+    with pytest.raises(ValueError, match="binding"):
+        rt.Adapter(raw[:-1] + b"x", parent=PIN, pin=pin)
+    child = """
+from tests.unit.test_f1_worker import rt, PIN, np, Path, sys
+data = Path(sys.argv[1]).read_bytes()
+adapter = rt.Adapter(data, parent=PIN, pin=sys.argv[2])
+runtime = rt.SerialRuntime(PIN)
+with runtime.turn(rt.DESIGNER, adapter, expected=sys.argv[2]) as (apply, cache):
+    for name, (out_dim, in_dim) in rt.TARGETS.items():
+        out = apply(name, np.ones(in_dim, np.float32), np.zeros(out_dim, np.float32))
+        if out[-1] != 2.0 or np.count_nonzero(out) != 1:
+            raise SystemExit(1)
+"""
+    subprocess.run([sys.executable, "-B", "-c", child, str(tmp_path / "probe.bin"), pin],
+                   timeout=30, check=True)
+    runtime = rt.SerialRuntime(PIN)
+    with pytest.raises(RuntimeError, match="aborted"):
+        with runtime.turn(rt.DESIGNER, None, expected=None) as (_, cache):
+            cache["private"] = b"fixture"
+            raise RuntimeError("aborted")
+    with runtime.turn("furniture.critic", None, expected=None) as (_, fresh):
+        assert not cache and not fresh and fresh is not cache
+
+
+def test_f2_optimized_rejection() -> None:
+    child = """
+from tests.unit.test_f1_worker import rt, replace, _identity, _stream, ds
+if __debug__:
+    raise SystemExit(1)
+ctx = _identity()
+s, t = _stream("student", ctx), _stream("teacher", ctx)
+moved = replace(t.rows[0], causal=t.rows[0].causal-1)
+for fn, reason in [
+    (lambda: rt.pair_scores(s, replace(t, rows=(moved, *t.rows[1:])),ctx.mask()),"causal offset"),
+    (lambda: rt.validate_targets({}), "target paths"),
+    (lambda: ds.segment_reply(b"x", (b"y",), assets=frozenset(), observed=True),"token byte replay"),
+]:
+    try:
+        fn()
+    except ValueError as err:
+        if reason not in str(err):
+            raise
+    else:
+        raise SystemExit(2)
+"""
+    subprocess.run([sys.executable, "-O", "-B", "-c", child], check=True, timeout=30)
