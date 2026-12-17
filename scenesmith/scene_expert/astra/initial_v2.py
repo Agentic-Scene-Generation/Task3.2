@@ -11,30 +11,36 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from scenesmith.scene_expert.memory.experience_v2 import (
     VERSION,
     CardEnvelope,
     Count,
     Event,
+    ExtendedRecord,
     Identifier,
     Kind,
+    Pose,
     Pre,
+    PublicContext,
     Record,
     Sha,
     Source,
     WitnessPlan,
     compare,
     digest,
+    protection_status,
+    same_pose,
+    select_history,
+    verify_views,
     visible,
 )
 
 ADD = "add_furniture_to_scene_tool"
 EMPTY = digest(b"scenersi.f1.v2/synthetic/initial/empty")
-Pose = tuple[float, float, float]
 
 
 class Asset(Record):
@@ -55,7 +61,7 @@ class Instance(Record):
     pose: Pose
 
 
-class Observation(Record):
+class Observation(ExtendedRecord):
     """Only facts observable before sampling, including a frozen geometric menu."""
 
     schema_id: Literal["scenersi.f1.v2"] = Field(alias="schema")
@@ -82,6 +88,21 @@ class Observation(Record):
     object_obligation_sha: Sha | None
     route_obligation_sha: Sha | None
     plan: WitnessPlan
+    extension_fields = ("context",)
+    context: PublicContext | None = None
+
+    @model_validator(mode="after")
+    def _views(self) -> Self:
+        if self.images[0] == self.images[1]:
+            raise ValueError("duplicate image")
+        if self.context is not None:
+            verify_views(
+                self.images,
+                self.context.views,
+                scene_version=self.observed_version,
+                state_sha=_list_hash(self.instances),
+            )
+        return self
 
 
 class Call(Record):
@@ -95,7 +116,7 @@ class Call(Record):
     pose: Pose | None
 
 
-class Receipt(Record):
+class Receipt(ExtendedRecord):
     """A tool return committed to its exact arguments, order and input version."""
 
     call_id: Identifier
@@ -107,6 +128,9 @@ class Receipt(Record):
     success: bool
     instance_id: Identifier | None
     asset_id: Identifier | None
+    extension_fields = ("observation_sha", "executed_pose")
+    observation_sha: Sha | None = None
+    executed_pose: Pose | None = None
 
 
 class Step(Record):
@@ -242,11 +266,14 @@ def lock_first(observations: tuple[bytes, ...]) -> Pre | None:
             obligation_sha=obligation,
             witnesses_sha=digest(obs.plan.encode()),
             kind=obs.kind,
+            context=obs.context,
         )
     return None
 
 
-def _prevention(w: Window, obs: Observation, action: Call, call_sha: str) -> Sha | None:
+def _prevention(
+    w: Window, obs: Observation, action: Call, call_sha: str, measured: Pose
+) -> Sha | None:
     if w.alternative is None or not obs.plan.members:
         return None
     alt = Alternative.decode(w.alternative)
@@ -255,11 +282,7 @@ def _prevention(w: Window, obs: Observation, action: Call, call_sha: str) -> Sha
     asset = next(a for a in obs.assets if a.asset_id == action.asset_id)
     # The menu is frozen per asset. A full rotation is the same heading.
     other = next(
-        (
-            p
-            for p in asset.legal_poses
-            if p[:2] != action.pose[:2] or p[2] % 360 != action.pose[2] % 360
-        ),
+        (p for p in asset.legal_poses if not same_pose(p, action.pose)),
         None,
     )
     if (
@@ -269,7 +292,9 @@ def _prevention(w: Window, obs: Observation, action: Call, call_sha: str) -> Sha
         or not w.immediate
         or alt.immediate_sha != digest(w.immediate)
         or alt.legal_now is not True
-        or alt.alternate_pose != other
+        or other is None
+        or not same_pose(alt.alternate_pose, other)
+        or same_pose(alt.alternate_pose, measured)
         or alt.actual is None
         or alt.alternate is None
     ):
@@ -282,11 +307,127 @@ def _prevention(w: Window, obs: Observation, action: Call, call_sha: str) -> Sha
     return digest(w.alternative)
 
 
+class Safety(NamedTuple):
+    """Independent of positive attribution. Preserve gaps even when harm wins."""
+
+    status: str
+    gaps: tuple[str, ...]
+    blind_write: bool
+
+
+def _bound_write(w: Window, obs: Observation) -> tuple[bytes, Receipt] | None:
+    """Bind the executed ADD using its own bytes, without requiring later calls."""
+    for index, step in enumerate(w.steps):
+        if not step.dispatch or not step.receipt:
+            continue
+        try:
+            call = Call.decode(step.dispatch)
+            receipt = Receipt.decode(step.receipt)
+        except ValueError:
+            continue
+        if (
+            call.name == ADD
+            and index < len(w.proposed_ids)
+            and w.proposed_ids[index] == call.call_id == receipt.call_id
+            and receipt.index == index
+            and receipt.call_sha == digest(step.dispatch)
+            and receipt.pre_sha == w.pre_sha
+            and receipt.success
+            and receipt.before == obs.scene_version
+            and receipt.after == receipt.before + 1
+            and receipt.instance_id
+            and receipt.instance_id not in _index(obs.instances)
+            and receipt.asset_id == call.asset_id
+            and call.asset_id in obs.candidates
+            and call.pose is not None
+            and receipt.observation_sha in (None, digest(w.observations[-1]))
+        ):
+            return step.receipt, receipt
+    return None
+
+
+def _frame_bound(frame: Frame, phase: str, receipt_sha: str, version: int) -> bool:
+    return (
+        frame.phase == phase
+        and frame.receipt_sha == receipt_sha
+        and frame.scene_version >= version
+        and (phase != "immediate" or frame.scene_version == version)
+    )
+
+
+def audit_protection(w: Window) -> Safety:
+    """Check bound outcomes before applying completeness and model-credit gates."""
+    return _audit(w, lock_first(w.observations))
+
+
+def _audit(w: Window, pre: Pre | None) -> Safety:
+    gaps = []
+    if w.interrupted:
+        gaps.append("interrupted")
+    if len(w.steps) != len(w.proposed_ids) or any(
+        s.receipt is None or s.dispatch is None for s in w.steps
+    ):
+        gaps.append("incomplete_batch")
+    if not w.observations:
+        return Safety("UNKNOWN", (*gaps, "missing_observation"), False)
+    obs = Observation.decode(w.observations[-1])
+    bound = _bound_write(w, obs)
+    if bound is None:
+        return Safety("UNKNOWN", (*gaps, "unbound_write"), False)
+    raw, receipt = bound
+    stale = obs.observed_version != obs.scene_version
+    # A valid Pre already pins the observation. Stale observations have no
+    # eligible Pre and require a direct link from the actual tool return.
+    if stale and receipt.observation_sha != digest(w.observations[-1]):
+        return Safety("UNKNOWN", (*gaps, "unbound_observation"), False)
+    if not stale and (
+        pre is None
+        or pre.opportunity + 1 != len(w.observations)
+        or digest(pre.encode()) != w.pre_sha
+    ):
+        return Safety("UNKNOWN", (*gaps, "unbound_pre"), False)
+    checks: list[bool | None] = [not stale]
+    for phase, data in (("immediate", w.immediate), ("delivery", w.delivery)):
+        if data is None:
+            gaps.append("missing_" + phase)
+            continue
+        try:
+            frame = Frame.decode(data)
+        except ValueError:
+            gaps.append("invalid_" + phase)
+            continue
+        if not _frame_bound(frame, phase, digest(raw), receipt.after):
+            gaps.append("unbound_" + phase)
+            continue
+        values = frame.guards.model_dump().values()
+        if None in values:
+            gaps.append("incomplete_" + phase)
+        checks.extend(values)
+    return Safety(
+        protection_status(tuple(checks), incomplete=bool(gaps)), tuple(gaps), stale
+    )
+
+
+def _retained(item: Instance | None, target: Instance) -> bool:
+    return (
+        item is not None
+        and item.instance_id == target.instance_id
+        and item.asset_id == target.asset_id
+        and item.duty_sha == target.duty_sha
+        and same_pose(item.pose, target.pose)
+    )
+
+
 def extract(raw: bytes) -> Finding:
     """Rebuild the initial window from bytes. No repair, replay or inferred write."""
     w = Window.decode(raw)
     _check(w.source.domain in ("synthetic", "closed"), "unexpected provider domain")
     pre = lock_first(w.observations)
+    safety = _audit(w, pre)
+    if safety.status == "STOP_HARM":
+        return Finding(
+            "STOP_HARM", "blind_write" if safety.blind_write else "protection_failed"
+        )
     if pre is None:
         return Finding("UNKNOWN", "no_opportunity")
     if pre.opportunity + 1 != len(w.observations) or w.pre_sha != digest(pre.encode()):
@@ -318,6 +459,7 @@ def extract(raw: bytes) -> Finding:
             or receipt.call_id != call.call_id
             or receipt.call_sha != digest(step.dispatch)
             or receipt.pre_sha != w.pre_sha
+            or receipt.observation_sha not in (None, pre.observation_sha)
             or receipt.before != pre.scene_version + int(j > index)
             or not receipt.success
         ):
@@ -326,6 +468,7 @@ def extract(raw: bytes) -> Finding:
             receipt.after != receipt.before
             or receipt.instance_id is not None
             or receipt.asset_id is not None
+            or receipt.executed_pose is not None
             or call.asset_id is not None
             or call.pose is not None
         ):
@@ -341,43 +484,46 @@ def extract(raw: bytes) -> Finding:
         or receipt.instance_id in _index(obs.instances)
     ):
         return Finding("UNKNOWN", "asset_instance_binding")
+    if pre.context is None and (
+        receipt.executed_pose is not None or receipt.observation_sha is not None
+    ):
+        return Finding("UNKNOWN", "mixed_evidence")
+    if pre.context is not None and (
+        receipt.executed_pose is None
+        or receipt.observation_sha != pre.observation_sha
+        or pre.context.applicability is None
+    ):
+        return Finding("UNKNOWN", "missing_f2_binding")
     frames = []
     for phase, data in (("immediate", w.immediate), ("delivery", w.delivery)):
         if data is None:
             continue
         frame = Frame.decode(data)
-        if frame.phase != phase or frame.receipt_sha != digest(step.receipt):
+        if not _frame_bound(frame, phase, digest(step.receipt), receipt.after):
             return Finding("UNKNOWN", "frame_binding")
-        if frame.scene_version < receipt.after or (
-            phase == "immediate" and frame.scene_version != receipt.after
-        ):
-            return Finding("UNKNOWN", "frame_version")
-        if False in frame.guards.model_dump().values():
-            return Finding("STOP_HARM", "protection_failed")
         frames.append(frame)
     if len(frames) != 2:
         return Finding("UNKNOWN", "missing_frame")
+    if safety.status != "PASS":
+        return Finding("UNKNOWN", "missing_protection")
     immediate, delivery = frames
     target = Instance(
         instance_id=receipt.instance_id,
         asset_id=call.asset_id,
         duty_sha=obs.duty_sha,
-        pose=call.pose,
+        pose=receipt.executed_pose if pre.context is not None else call.pose,
     )
-    if _index(immediate.instances) != {
-        **_index(obs.instances),
-        target.instance_id: target,
-    }:
+    after = _index(immediate.instances)
+    after.pop(target.instance_id, None)
+    if after != _index(obs.instances):
         return Finding("UNKNOWN", "unexpected_delta")
     for frame in (immediate, delivery):
         if (
-            _index(frame.instances).get(target.instance_id) != target
+            not _retained(_index(frame.instances).get(target.instance_id), target)
             or frame.retained_without_override is not True
             or frame.relation is not True
         ):
             return Finding("UNKNOWN", "not_retained")
-        if None in frame.guards.model_dump().values():
-            return Finding("UNKNOWN", "missing_protection")
     event = Event(
         schema=VERSION,
         source=w.source,
@@ -395,7 +541,7 @@ def extract(raw: bytes) -> Finding:
         delivery_sha=digest(w.delivery),
         immediate_guards_sha=digest(immediate.guards.encode()),
         delivery_guards_sha=digest(delivery.guards.encode()),
-        prevention_sha=_prevention(w, obs, call, digest(step.proposal)),
+        prevention_sha=_prevention(w, obs, call, digest(step.proposal), target.pose),
     )
     return Finding("first_placement", "retained_add", event)
 
@@ -457,6 +603,7 @@ def _reviewed(
         parent_sha=parent,
         published_at_ns=at,
         approval_sha=pin,
+        applicability=event.pre.context.applicability if event.pre.context else None,
     )
 
 
@@ -594,25 +741,34 @@ def synthetic_arms(
     if pre is None:
         return ()
     cards = bank.load(version)
-    eligible = [
-        card
-        for card in cards
-        if card.source.domain == target.domain
-        and card.source.family_sha != target.family_sha
-        and card.source.component_sha != target.component_sha
-        and card.source.parent_house_sha != target.parent_house_sha
-        and card.source.shell_sha != target.shell_sha
-        and card.kind == pre.kind
-        and card.duty_sha == pre.duty_sha
-        and card.obligation_sha == pre.obligation_sha
-    ]
+    if pre.context is not None:
+        best = select_history(pre, target, cards)
+    else:
+        # F1 synthetic fixtures used class hashes in both local fields. Do not
+        # translate those into F2 categories or let either version borrow cards.
+        eligible = (
+            card
+            for card in cards
+            if card.applicability is None
+            and card.source.domain == target.domain
+            and card.source.family_sha != target.family_sha
+            and card.source.component_sha != target.component_sha
+            and card.source.parent_house_sha != target.parent_house_sha
+            and card.source.shell_sha != target.shell_sha
+            and card.kind == pre.kind
+            and card.duty_sha == pre.duty_sha
+            and card.obligation_sha == pre.obligation_sha
+        )
+        best = min(
+            eligible,
+            default=None,
+            key=lambda c: (c.prevention_sha is None, c.event_sha),
+        )
     program = (
         _PROGRAM if program_kind is None else _PROGRAM + b"\n" + visible(program_kind)
     )
     status, slot = "FALLBACK", b""
-    if eligible:
-        # All matches have equal specificity. Prefer witnessed prevention, then stable identity.
-        best = min(eligible, key=lambda c: (c.prevention_sha is None, c.event_sha))
+    if best is not None:
         if program_kind == best.kind:
             status = "REDUNDANT"
         else:

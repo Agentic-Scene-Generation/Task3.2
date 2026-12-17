@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Annotated, Literal, Self
+import math
+from typing import Annotated, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 VERSION = "scenersi.f1.v2"
 Sha = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -96,6 +104,150 @@ class Record(BaseModel):
         return value
 
 
+class ExtendedRecord(Record):
+    """Omit absent extensions without changing any F1 nulls on Pydantic v2."""
+
+    extension_fields: ClassVar[tuple[str, ...]]
+
+    @model_serializer(mode="wrap")
+    def _wire_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        values = handler(self)
+        for key in self.extension_fields:
+            if values.get(key) is None:
+                values.pop(key, None)
+        return values
+
+
+Pose = tuple[float, float, float]
+
+
+def same_pose(
+    left: Pose,
+    right: Pose,
+    *,
+    xy_tol_m: float = 0.0,
+    yaw_tol_deg: float = 0.0,
+) -> bool:
+    """Compare two measured poses in one coordinate system, never infer a yaw."""
+    if any(type(p) is not tuple or len(p) != 3 for p in (left, right)):
+        raise ValueError("expected two (x, y, yaw) tuples")
+    if (
+        any(
+            type(v) not in (int, float) or not math.isfinite(v)
+            for v in (*left, *right, xy_tol_m, yaw_tol_deg)
+        )
+        or xy_tol_m < 0
+        or not 0 <= yaw_tol_deg < 180
+    ):
+        raise ValueError("invalid pose or tolerance")
+    delta = right[2] - left[2]
+    if not math.isfinite(delta):
+        raise ValueError("yaw difference out of range")
+    return (
+        abs(left[0] - right[0]) <= xy_tol_m
+        and abs(left[1] - right[1]) <= xy_tol_m
+        and abs(math.remainder(delta, 360.0)) <= yaw_tol_deg
+    )
+
+
+def protection_status(
+    checks: tuple[bool | None, ...], *, incomplete: bool
+) -> Literal["STOP_HARM", "UNKNOWN", "PASS"]:
+    """Take bound guard readings only. Missing evidence cannot erase harm."""
+    if (
+        type(incomplete) is not bool
+        or type(checks) is not tuple
+        or any(c is not None and type(c) is not bool for c in checks)
+    ):
+        raise ValueError("invalid protection readings")
+    if False in checks:
+        return "STOP_HARM"
+    if incomplete or not checks or None in checks:
+        return "UNKNOWN"
+    return "PASS"
+
+
+class View(Record):
+    """A rendering receipt sealed independently of the ordered input bytes."""
+
+    view: Literal["top", "side"]
+    scene_version: Count
+    state_sha: Sha
+    image_sha: Sha
+
+
+def verify_views(
+    images: tuple[str, str],
+    views: tuple[View, View],
+    *,
+    scene_version: int,
+    state_sha: str,
+) -> None:
+    """Check actual ordered image digests against two independent view receipts."""
+    if (
+        type(images) is not tuple
+        or len(images) != 2
+        or any(type(x) is not str for x in images)
+        or images[0] == images[1]
+        or type(views) is not tuple
+        or len(views) != 2
+        or type(scene_version) is not int
+        or type(state_sha) is not str
+    ):
+        raise ValueError("expected distinct top and side images")
+    for digest_value, item, identity in zip(
+        images, views, ("top", "side"), strict=True
+    ):
+        view = View.model_validate(item)
+        if (
+            view.view != identity
+            or view.image_sha != digest_value
+            or view.scene_version != scene_version
+            or view.state_sha != state_sha
+        ):
+            raise ValueError("view identity, order or state mismatch")
+
+
+class Applicability(Record):
+    """Public category keys from one frozen taxonomy. Never local instance keys."""
+
+    duty_class_sha: Sha
+    relation: Literal["joint_fit", "access"]
+    constraint_class_sha: Sha
+    boundary_sha: Sha
+
+    @property
+    def kind(self) -> Kind:
+        """Return the only face compatible with this relation."""
+        return "joint" if self.relation == "joint_fit" else "access"
+
+
+def matches(left: Applicability | None, right: Applicability | None) -> bool:
+    """Require known compatible public conditions independent of instance IDs."""
+    if left is None or right is None:
+        return False
+    return Applicability.model_validate(left) == Applicability.model_validate(right)
+
+
+def compare_inputs(
+    matched: bytes | None, fixed: bytes | None
+) -> Literal["SAME_INPUT", "DIFFERENT_INPUT", "UNKNOWN"]:
+    """Audit complete original bytes independently of the historical hit decision."""
+    for item in (matched, fixed):
+        if item is not None and (type(item) is not bytes or not item):
+            raise ValueError("complete nonempty input bytes required")
+    if matched is None or fixed is None:
+        return "UNKNOWN"
+    return "SAME_INPUT" if matched == fixed else "DIFFERENT_INPUT"
+
+
+class PublicContext(Record):
+    """Optional on legacy F1 records. Mandatory for evidence-based F2 matching."""
+
+    views: tuple[View, View]
+    applicability: Applicability | None
+
+
 class WitnessPlan(Record):
     """The geometry provider supplies verified equivalence keys under one tolerance."""
 
@@ -144,7 +296,7 @@ class WitnessPlan(Record):
         )
 
 
-class Pre(Record):
+class Pre(ExtendedRecord):
     """Public pre-action commitments only. Image slots are top then side."""
 
     schema_id: Literal["scenersi.f1.v2"] = Field(alias="schema")
@@ -168,6 +320,24 @@ class Pre(Record):
     obligation_sha: Sha
     witnesses_sha: Sha
     kind: Kind
+    extension_fields = ("context",)
+    context: PublicContext | None = None
+
+    @model_validator(mode="after")
+    def _view_binding(self) -> Self:
+        if self.images[0] == self.images[1]:
+            raise ValueError("duplicate image")
+        if self.context is not None:
+            verify_views(
+                self.images,
+                self.context.views,
+                scene_version=self.scene_version,
+                state_sha=self.instances_sha,
+            )
+            rule = self.context.applicability
+            if rule is not None and rule.kind != self.kind:
+                raise ValueError("conflicting relation")
+        return self
 
 
 class Source(Record):
@@ -204,7 +374,7 @@ class Event(Record):
     prevention_sha: Sha | None
 
 
-class CardEnvelope(Record):
+class CardEnvelope(ExtendedRecord):
     """A reviewed positive. Prevention can only qualify the existing event."""
 
     schema_id: Literal["scenersi.f1.v2"] = Field(alias="schema")
@@ -221,9 +391,13 @@ class CardEnvelope(Record):
     parent_sha: Sha
     published_at_ns: Annotated[int, Field(gt=0)]
     approval_sha: Sha
+    extension_fields = ("applicability",)
+    applicability: Applicability | None = None
 
     @model_validator(mode="after")
     def _consistency(self) -> Self:
+        if self.applicability is not None and self.applicability.kind != self.kind:
+            raise ValueError("conflicting relation")
         if self.source.purpose not in ("D", "R2"):
             raise ValueError("read-only source")
         if self.visible_sha != digest(visible(self.kind)):
@@ -231,3 +405,35 @@ class CardEnvelope(Record):
         if len(set(self.blind_reads)) != 2:
             raise ValueError("two distinct readings required")
         return self
+
+
+def select_history(
+    pre: Pre, target: Source, cards: tuple[CardEnvelope, ...]
+) -> CardEnvelope | None:
+    """Select at most one independently vetted F2 card from a frozen prefix.
+
+    The caller supplies a verified bank and source allocation. This function
+    does not grant permission to use a source, execute an arm or train.
+    """
+    pre = Pre.model_validate(pre)
+    target = Source.model_validate(target)
+    if type(cards) is not tuple:
+        raise ValueError("frozen card tuple required")
+    if pre.context is None or pre.context.applicability is None:
+        return None
+    candidates = []
+    for item in cards:
+        card = CardEnvelope.model_validate(item)
+        origin = card.source
+        if (
+            origin.domain == target.domain
+            and origin.family_sha != target.family_sha
+            and origin.component_sha != target.component_sha
+            and origin.parent_house_sha != target.parent_house_sha
+            and origin.shell_sha != target.shell_sha
+            and matches(card.applicability, pre.context.applicability)
+        ):
+            candidates.append(card)
+    return min(
+        candidates, default=None, key=lambda c: (c.prevention_sha is None, c.event_sha)
+    )

@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from scenesmith.scene_expert.astra import initial_v2 as b
+from scenesmith.scene_expert.memory import experience_v2 as public
 from scenesmith.scene_expert.memory.experience_v2 import (
     VERSION,
     Record,
@@ -910,3 +911,480 @@ def test_route_card_roundtrip(tmp_path: Path) -> None:
     assert (
         b.synthetic_arms((obs.encode(),), target, bank, version)[3].status == "FALLBACK"
     )
+
+
+def test_f2_confirmed_collision_then_interruption() -> None:
+    """Change only batch completion after a bound, observed collision."""
+    w = window()
+    frame = b.Frame.decode(w.immediate)
+    harm = change(frame, guards=change(frame.guards, collision_free=False))
+    known = change(w, immediate=harm.encode(), delivery=None)
+    assert b.extract(known.encode()).status == "STOP_HARM"
+    assert (
+        b.extract(change(w, interrupted=True, delivery=None).encode()).status
+        == "UNKNOWN"
+    )
+    result = b.extract(change(known, interrupted=True).encode())
+    assert result.status == "STOP_HARM"
+    assert result.event is None
+
+
+def test_f2_duplicate_image_cannot_form_a_view_pair() -> None:
+    obs = observe()
+    duplicate = (obs.images[0], obs.images[0])
+    with pytest.raises(ValueError):
+        b.lock_first((change(obs, images=duplicate).encode(),))
+    with pytest.raises(ValueError):
+        change(b.lock_first((obs.encode(),)), images=duplicate)
+
+
+def test_f2_wrapped_yaw_preserves_one_instance() -> None:
+    obs = observe()
+    asset = change(obs.assets[0], legal_poses=((1.0, 2.0, 0.0),))
+    w = window(obs=change(obs, assets=(asset, obs.assets[1])))
+    frame = b.Frame.decode(w.delivery)
+    dest = change(frame.instances[-1], pose=(1.0, 2.0, 360.0))
+    after = change(frame, instances=(*frame.instances[:-1], dest))
+    assert (
+        b.extract(change(w, delivery=after.encode()).encode()).status
+        == "first_placement"
+    )
+
+
+def test_f2_stale_observation_with_actual_write() -> None:
+    w = window()
+    stale = change(observe(), observed_version=6)
+    # Substituting a stale observation without rebinding the execution proves nothing.
+    changed = change(w, observations=(stale.encode(),))
+    assert b.extract(changed.encode()).status == "UNKNOWN"
+    read, write = w.steps
+    receipt = change(b.Receipt.decode(write.receipt), observation_sha=h(stale.encode()))
+    bound = change(
+        changed,
+        steps=(read, change(write, receipt=receipt.encode())),
+        immediate=None,
+        delivery=None,
+    )
+    result = b.extract(bound.encode())
+    assert result.status == "STOP_HARM" and result.reason == "blind_write"
+    assert result.event is None
+    assert b.extract(change(bound, steps=(read,)).encode()).status == "UNKNOWN"
+
+
+def test_f2_unbound_collision_cannot_prove_harm() -> None:
+    w = window()
+    f = b.Frame.decode(w.immediate)
+    bad = change(
+        f, guards=change(f.guards, collision_free=False), receipt_sha=h("other")
+    )
+    invalid = change(w, interrupted=True, immediate=bad.encode(), delivery=None)
+    assert b.extract(invalid.encode()).status == "UNKNOWN"
+
+
+def test_f2_post_write_tail_never_hides_verified_damage() -> None:
+    w = window()
+    post = b.Frame.decode(w.immediate)
+    harm = change(post, guards=change(post.guards, collision_free=False))
+    pending = change(
+        w, immediate=harm.encode(), proposed_ids=(*w.proposed_ids, "pending")
+    )
+    assert b.extract(pending.encode()).status == "STOP_HARM"
+    assert b.extract(change(pending, interrupted=True).encode()).status == "STOP_HARM"
+
+
+def _rule() -> public.Applicability:
+    return public.Applicability(
+        duty_class_sha=h("reading seat"),
+        relation="joint_fit",
+        constraint_class_sha=h("footstool"),
+        boundary_sha=h("observed shared usable space"),
+    )
+
+
+def _context(obs: b.Observation) -> public.PublicContext:
+    state = h(b"[" + b",".join(x.encode() for x in obs.instances) + b"]")
+    return public.PublicContext(
+        views=tuple(
+            public.View(
+                view=label,
+                scene_version=obs.observed_version,
+                state_sha=state,
+                image_sha=value,
+            )
+            for label, value in zip(("top", "side"), obs.images, strict=True)
+        ),
+        applicability=_rule(),
+    )
+
+
+def _room(key: str) -> b.Observation:
+    obs = observe()
+    obligation = h(key + "/object")
+    local = change(
+        obs,
+        images=(h(key + "/top"), h(key + "/side")),
+        instances=(change(obs.instances[0], instance_id="desk" + key),),
+        duty_sha=h(key + "/seat"),
+        object_obligation_sha=obligation,
+        plan=change(obs.plan, obligation_sha=obligation),
+    )
+    return change(local, context=_context(local))
+
+
+def _executed(w: b.Window, pose: public.Pose) -> b.Window:
+    """Freeze the measured return and bind both states to that exact write."""
+    read, step = w.steps
+    receipt = change(
+        b.Receipt.decode(step.receipt),
+        executed_pose=pose,
+        observation_sha=h(w.observations[-1]),
+    ).encode()
+
+    def measured(raw: bytes) -> bytes:
+        f = b.Frame.decode(raw)
+        return change(
+            f,
+            receipt_sha=h(receipt),
+            instances=(*f.instances[:-1], change(f.instances[-1], pose=pose)),
+        ).encode()
+
+    return change(
+        w,
+        steps=(read, change(step, receipt=receipt)),
+        immediate=measured(w.immediate),
+        delivery=measured(w.delivery),
+    )
+
+
+def _donor(key: str, rule: public.Applicability) -> b.Window:
+    obs = _room(key)
+    obs = change(obs, context=change(obs.context, applicability=rule))
+    return _executed(window(key, obs=obs), (2.004, 1.001, 90.2))
+
+
+@pytest.mark.parametrize(
+    "field", ["duty_class_sha", "constraint_class_sha", "relation", "boundary_sha"]
+)
+def test_f2_match_needs_all_public_conditions(field: str) -> None:
+    rule = _rule()
+    different = change(
+        rule, **{field: "access" if field == "relation" else h("another class")}
+    )
+    assert public.matches(rule, rule)
+    assert not public.matches(rule, different)
+    assert not public.matches(different, rule)
+    assert not public.matches(None, rule)
+    assert not public.matches(None, None)
+    with pytest.raises(ValueError):
+        change(rule, instance_id="chair")
+    with pytest.raises(ValueError):
+        change(rule, outcome=True)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "view",
+        "scene_version",
+        "state_sha",
+        "image_sha",
+        "swap_images",
+        "swap_receipts",
+        "swap_both",
+        "duplicate",
+    ],
+)
+def test_f2_ordered_views_against_sealed_roles(field: str) -> None:
+    obs = _room("c")
+    pre = b.lock_first((obs.encode(),))
+    views = obs.context.views
+    images = obs.images
+    if field in ("swap_images", "swap_both"):
+        images = images[::-1]
+    if field in ("swap_receipts", "swap_both"):
+        views = views[::-1]
+    if field == "duplicate":
+        images = (images[0], images[0])
+        views = (views[0], change(views[1], image_sha=images[0]))
+    if field in ("view", "scene_version", "state_sha", "image_sha"):
+        values = {
+            "view": "side",
+            "scene_version": 8,
+            "state_sha": h("foreign state"),
+            "image_sha": h("other view"),
+        }
+        views = (change(views[0], **{field: values[field]}), views[1])
+    with pytest.raises(ValueError):
+        public.verify_views(
+            images, views, scene_version=pre.scene_version, state_sha=pre.instances_sha
+        )
+    for item in (obs, pre):
+        with pytest.raises(ValueError):
+            change(item, images=images, context=change(obs.context, views=views))
+
+
+def test_f2_evidence_separated_from_instance_ids(tmp_path: Path) -> None:
+    bank = b.SyntheticBank(tmp_path)
+    donor = _donor("d", _rule())
+    status, version = put(bank, donor)
+    assert status == "STORED"
+    other_bank = b.SyntheticBank(tmp_path / "irrelevant")
+    _, other_version = put(
+        other_bank, _donor("x", change(_rule(), duty_class_sha=h("waiting seat")))
+    )
+    recipient = _room("c")
+    prefix = (recipient.encode(),)
+    target = change(window("c").source, purpose="C")
+    empty, matched, unrelated = (
+        b.synthetic_arms(prefix, target, store, freeze)
+        for store, freeze in (
+            (bank, b.EMPTY),
+            (bank, version),
+            (other_bank, other_version),
+        )
+    )
+    assert empty[:3] == matched[:3] == unrelated[:3]
+    assert empty[3].pre == matched[3].pre == unrelated[3].pre
+    assert [x[3].status for x in (empty, matched, unrelated)] == [
+        "FALLBACK",
+        "MATCH",
+        "FALLBACK",
+    ]
+    assert empty[3].slot == unrelated[3].slot == empty[1].slot == b""
+    assert matched[3].slot == visible("joint")
+    (card,) = bank.load(version)
+    assert card.duty_sha != matched[3].pre.duty_sha
+    assert card.obligation_sha != matched[3].pre.obligation_sha
+    assert public.select_history(matched[3].pre, target, (card,)) == card
+    # Two independent synthetic serializers use the same frozen prefix.
+    m_input = b"\n".join((prefix[0], matched[3].program, matched[3].slot))
+    fixed_by_duty = {h("reading seat"): visible("joint")}
+    static = (
+        prefix[0]
+        + b"\n"
+        + empty[1].program
+        + b"\n"
+        + fixed_by_duty[recipient.context.applicability.duty_class_sha]
+    )
+    assert public.compare_inputs(m_input, static) == "SAME_INPUT"
+    assert public.compare_inputs(m_input, static + b"\n") == "DIFFERENT_INPUT"
+    assert public.compare_inputs(None, static) == "UNKNOWN"
+    with pytest.raises(ValueError):
+        public.compare_inputs(m_input, b"")
+    assert (
+        b.synthetic_arms(prefix, target, bank, version, program_kind="joint")[3].status
+        == "REDUNDANT"
+    )
+    assert b.synthetic_arms(prefix + (b"future",), target, bank, version) == matched
+    assert (
+        b.synthetic_arms((observe().encode(),), target, bank, version)[3].status
+        == "FALLBACK"
+    )
+
+
+@pytest.mark.parametrize(
+    "conflict", ["duty", "constraint", "relation", "boundary", "absent"]
+)
+def test_f2_fallback_despite_same_local_keys(conflict: str, tmp_path: Path) -> None:
+    rule = _rule()
+    bank = b.SyntheticBank(tmp_path)
+    donor = _donor("source", rule)
+    _, version = put(bank, donor)
+    target = change(window("another").source, purpose="C")
+    obs = b.Observation.decode(donor.observations[0])
+    other = {
+        "duty": change(rule, duty_class_sha=h("waiting seat")),
+        "constraint": change(rule, constraint_class_sha=h("drawer")),
+        "boundary": change(rule, boundary_sha=h("exterior")),
+        "relation": change(rule, relation="access"),
+        "absent": None,
+    }[conflict]
+    context = change(obs.context, applicability=other)
+    if conflict == "relation":
+        with pytest.raises(ValueError, match="conflicting relation"):
+            b.lock_first((change(obs, context=context).encode(),))
+        obs = change(
+            obs,
+            kind="access",
+            object_obligation_sha=None,
+            route_obligation_sha=obs.object_obligation_sha,
+        )
+    obs = change(obs, context=context)
+    arms = b.synthetic_arms((obs.encode(),), target, bank, version)
+    assert arms[3].status == "FALLBACK"
+    assert (arms[3].program, arms[3].slot) == (arms[1].program, arms[1].slot)
+
+
+@pytest.mark.parametrize("angle", [0.0, -0.0, 360.0, -360.0, 720.0, -1080.0])
+def test_f2_circle_equivalence_and_units(angle: float) -> None:
+    assert public.same_pose((1, 2, 0), (1, 2, angle))
+    assert not public.same_pose((1, 2, 0), (1, 3, angle))
+    assert not public.same_pose((1, 2, 0), (1, 2, angle + 1.0))
+    assert public.same_pose((1, 2, 359.99), (1, 2, 0.01), yaw_tol_deg=0.021)
+    assert not public.same_pose((1, 2, 359.99), (1, 2, 0.01), yaw_tol_deg=0.019)
+    assert not public.same_pose((1, 2, 0), (1.00005, 2, angle))
+    assert public.same_pose((1, 2, 0), (1.00005, 2, angle), xy_tol_m=0.000051)
+
+
+@pytest.mark.parametrize("bad", [None, True, "0", float("inf"), float("nan")])
+def test_f2_pose_cannot_impute_or_coerce(bad: object) -> None:
+    with pytest.raises(ValueError):
+        public.same_pose((1, 2, 0), (1, 2, bad))
+
+
+@pytest.mark.parametrize("phase", ["immediate", "delivery"])
+def test_f2_pose_must_follow_actual_return(phase: str) -> None:
+    obs = _room("d")
+    w = window(obs=obs)
+    assert b.extract(w.encode()).event is None
+    verified = _executed(w, (2.002, 1.003, 93.0))
+    assert b.extract(verified.encode()).event
+    frame = b.Frame.decode(getattr(verified, phase))
+    seat = frame.instances[-1]
+    for pose in (
+        obs.assets[0].legal_poses[0],
+        (3.002, 1.003, 93.0),
+        (2.002, 1.003, 94.0),
+    ):
+        incorrect = change(
+            frame, instances=(*frame.instances[:-1], change(seat, pose=pose))
+        )
+        assert (
+            b.extract(change(verified, **{phase: incorrect.encode()}).encode()).event
+            is None
+        )
+
+
+def test_f2_execution_and_alternative_cannot_coincide() -> None:
+    w = window(obs=_room("d"))
+    chosen = alternative(w).alternate_pose
+    measured = _executed(w, (*chosen[:2], chosen[2] + 360.0))
+    invalid = change(measured, alternative=alternative(measured).encode())
+    result = b.extract(invalid.encode())
+    assert result.event and result.event.prevention_sha is None
+
+
+@pytest.mark.parametrize("phase", ["immediate", "delivery"])
+def test_f2_early_stop_keeps_harm_and_missingness(phase: str, tmp_path: Path) -> None:
+    w = _donor("d", _rule())
+    good = b.Frame.decode(getattr(w, phase))
+    collision = change(
+        good, guards=change(good.guards, collision_free=False, access=None)
+    )
+    other = "immediate" if phase == "delivery" else "delivery"
+    broken = change(w, interrupted=True, **{phase: collision.encode(), other: None})
+    safety = b.audit_protection(broken)
+    assert set(safety.gaps) == {
+        "interrupted",
+        "incomplete_" + phase,
+        "missing_" + other,
+    }
+    assert safety.status == "STOP_HARM"
+    assert b.SyntheticBank(tmp_path).append(
+        broken.encode(), b"", approved_review_sha=h(b"")
+    ) == ("STOP_HARM", b.EMPTY)
+    assert not list(tmp_path.iterdir())
+    for bad in (
+        change(collision, scene_version=6),
+        change(collision, phase=other),
+        change(collision, receipt_sha=h("unrelated")),
+    ):
+        assert (
+            b.extract(change(broken, **{phase: bad.encode()}).encode()).status
+            == "UNKNOWN"
+        )
+    assert (
+        b.extract(change(broken, **{other: b"malformed"}).encode()).status
+        == "STOP_HARM"
+    )
+
+
+def test_f2_harm_is_independent_of_actor_and_missing_tail() -> None:
+    w = _donor("d", _rule())
+    post = b.Frame.decode(w.immediate)
+    harm = change(post, guards=change(post.guards, access=False))
+    read, write = w.steps
+    tail = change(read, receipt=None, dispatch=None)
+    interrupted = change(
+        w,
+        steps=(read, change(write, actor="controller"), tail),
+        proposed_ids=(*w.proposed_ids, "tail"),
+        immediate=harm.encode(),
+        interrupted=True,
+    )
+    assert b.extract(interrupted.encode()).status == "STOP_HARM"
+    assert (
+        b.extract(change(interrupted, immediate=w.immediate).encode()).status
+        == "UNKNOWN"
+    )
+
+
+def test_f2_no_credit_from_legacy_or_related_sources(tmp_path: Path) -> None:
+    bank = b.SyntheticBank(tmp_path)
+    _, legacy = put(bank, window())
+    target = change(window("c").source, purpose="C")
+    pre = b.lock_first((_room("c").encode(),))
+    assert public.select_history(pre, target, bank.load(legacy)) is None
+    donor = _donor("d", _rule())
+    _, version = put(bank, change(donor, parent_sha=legacy))
+    cards = bank.load(version)
+    assert public.select_history(pre, target, cards) == cards[1]
+    for field in (
+        "domain",
+        "family_sha",
+        "component_sha",
+        "parent_house_sha",
+        "shell_sha",
+    ):
+        value = "open" if field == "domain" else getattr(donor.source, field)
+        assert (
+            public.select_history(pre, change(target, **{field: value}), cards) is None
+        )
+
+
+def test_f2_protection_truth_table() -> None:
+    import itertools
+
+    for flags in itertools.product((True, False, None), repeat=3):
+        for interrupted in (True, False):
+            expected = (
+                "STOP_HARM"
+                if False in flags
+                else "UNKNOWN"
+                if interrupted or None in flags
+                else "PASS"
+            )
+            assert public.protection_status(flags, incomplete=interrupted) == expected
+    assert public.protection_status((), incomplete=False) == "UNKNOWN"
+    with pytest.raises(ValueError):
+        public.protection_status((0,), incomplete=False)
+
+
+def test_f2_no_silent_mixing_of_legacy_and_measured_evidence() -> None:
+    # Legacy observations have no independently verified views. A measured
+    # return cannot be ignored and replaced by the requested position.
+    before = window()
+    measured = _executed(before, (3.0, 1.0, 90.0))
+    copied = change(
+        measured,
+        immediate=change(
+            b.Frame.decode(before.immediate), receipt_sha=h(measured.steps[-1].receipt)
+        ).encode(),
+        delivery=change(
+            b.Frame.decode(before.delivery), receipt_sha=h(measured.steps[-1].receipt)
+        ).encode(),
+    )
+    assert b.extract(copied.encode()).event is None
+    assert b.extract(measured.encode()).event is None
+
+
+def test_f2_one_missing_binding_cannot_mask_bound_damage() -> None:
+    w = window(obs=_room("d"))
+    # There is no direct observation pin in this return, but it already
+    # commits to Pre, which commits to the raw observation. Never grant credit.
+    post = b.Frame.decode(w.immediate)
+    harm = change(post, guards=change(post.guards, collision_free=False))
+    broken = change(w, immediate=harm.encode(), interrupted=True, delivery=None)
+    assert b.extract(broken.encode()).status == "STOP_HARM"
+    assert b.extract(change(broken, pre_sha=h("unbound")).encode()).status == "UNKNOWN"
+    assert b.extract(w.encode()).event is None
