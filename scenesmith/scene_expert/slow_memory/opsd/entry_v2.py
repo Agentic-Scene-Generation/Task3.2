@@ -823,6 +823,8 @@ class ColdCapture:
         self.terminal = False
         self.history: list[Snapshot] = []
         self.writes: list[f.Write] = []
+        self.evidence: dict[str, str] = {}
+        self.seal: str | None = None
         self.frames: dict[str, tuple[Snapshot, tuple[str, ...], int]] = {}
         self.clock = 0
         self.decision = None
@@ -896,6 +898,31 @@ class ColdCapture:
     def _save(self, name: str, data: bytes) -> None:
         with (self.private / name).open("xb") as out:
             out.write(data)
+        self.evidence[name] = digest(data)
+
+    def native(self, path: Path) -> bytes:
+        """Pin original SDK files on first use, independently of our decoded copies."""
+        name = path.relative_to(self.private).as_posix()
+        check(path.resolve() == path and self.seal is None, "unbound evidence")
+        data = path.read_bytes()
+        pin = digest(data)
+        check(self.evidence.setdefault(name, pin) == pin, "evidence drift")
+        return data
+
+    def _seal(self) -> None:
+        """Read back the whole chain before allowing a completed window."""
+        check(self.seal is None and self.evidence, "missing or sealed evidence")
+        for name, pin in self.evidence.items():
+            path = self.private / name
+            check(
+                path.is_file()
+                and path.resolve() == path
+                and digest(path.read_bytes()) == pin,
+                "evidence drift",
+            )
+        raw = _wire(self.evidence)
+        self._save("evidence.sha256.json", raw)
+        self.seal = digest(raw)
 
     def sent(
         self,
@@ -1194,6 +1221,9 @@ class ColdCapture:
             rows[k] = f.Trace.model_validate(
                 {**rows[k].model_dump(), "delivery": out, "subsequent": writes}
             )
+        if not self.halted:
+            self.snapshot()
+            self._seal()
         now = time.time_ns()
         check(now < self.deadline or self.halted, "expired window")
         if not rows or self.halted:
@@ -1242,6 +1272,7 @@ def _d_review(
         },
         "audit.json": {
             "candidate": result.pin if result and result.event else None,
+            "private_evidence_sha256": capture.seal,
             "bank_writes": 0,
         },
         "trace.json": {

@@ -120,9 +120,9 @@ class Bridge:
             session
             and digest((self.root / "policy_run_receipt.json").read_bytes())
             == cap.launch
-            and (self.wire / f"{session.rid}.request.json").read_bytes() == raw
+            and cap.native(self.wire / f"{session.rid}.request.json") == raw
             and e._wire(
-                json.loads((self.app / f"{session.rid}.dispatch.json").read_bytes())
+                json.loads(cap.native(self.app / f"{session.rid}.dispatch.json"))
             )
             == e._wire(row),
             "unbound application request",
@@ -184,8 +184,8 @@ class Bridge:
             == (self.root / f"{len(cap.requests) - 1}.dispatch").read_bytes(),
             "changed dispatch",
         )
-        receipt = json.loads((self.app / f"{rid}.response.json").read_bytes())
-        raw = (self.wire / f"{rid}.response.json").read_bytes()
+        receipt = json.loads(cap.native(self.app / f"{rid}.response.json"))
+        raw = cap.native(self.wire / f"{rid}.response.json")
         check(
             receipt["request_id"] == rid
             and receipt["case_id"] == self.case

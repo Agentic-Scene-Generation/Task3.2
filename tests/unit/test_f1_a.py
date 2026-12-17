@@ -1482,6 +1482,18 @@ def sdk_visit(tmp_path, case="control"):
     deliveries = asyncio.run(d_native.exercise(cap, original, data, runtime))
     if case == "ghost":
         deliveries[0] = (edit(deliveries[0][0], instances=("new", "not_in_scene")), ())
+    if case.startswith("late_"):
+        # After callbacks, before credit. Only ever corrupt this test's temp files.
+        target = {
+            "late_reader": next(private.glob("0.instant.*.json")),
+            "late_reply": next((private / "repair_wire").rglob("*.response.json")),
+            "late_receipt": next(
+                (private / "application_dispatch").rglob("*.response.json")
+            ),
+            "late_scene": private / "scene.0.json",
+            "late_callback": private / "1.0.callback",
+        }[case]
+        target.write_bytes(b"{}")
     window = cap.finish(deliveries)
     assert cap.spent == 30 and len(sent) == 3 and len(window.observations) == 1
     assert all(
@@ -1519,6 +1531,11 @@ def test_f2_cold_session(tmp_path, monkeypatch):
         for i in range(3)
     )
     e._d_review(dest / "review", plan, cap, result)
+    inventory = (cap.private / "evidence.sha256.json").read_bytes()
+    audit = json.loads((dest / "review/audit.json").read_bytes())
+    assert digest(inventory) == audit["private_evidence_sha256"]
+    for filename, pin in json.loads(inventory).items():
+        assert digest((cap.private / filename).read_bytes()) == pin
     pack(dest / "review")
     prefix = (dest / "review").relative_to(tmp_path).as_posix()
     with tarfile.open(dest / "review" / "review.tar.gz") as bundle:
@@ -1567,6 +1584,11 @@ def test_f2_synthetic_positive_signature():
         ("move", "unlogged change"),
         ("delete", "unlogged change"),
         ("receipt", "changed dispatch"),
+        ("late_reader", "evidence drift"),
+        ("late_reply", "evidence drift"),
+        ("late_receipt", "evidence drift"),
+        ("late_scene", "evidence drift"),
+        ("late_callback", "evidence drift"),
         ("harm", "STOP_HARM"),
     ],
 )
