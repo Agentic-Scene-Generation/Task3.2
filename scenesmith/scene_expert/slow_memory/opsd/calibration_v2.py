@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
+import time
 from collections.abc import Callable, Iterable
-from typing import Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
 
 from ...memory import experience_v2 as api
+from ...memory import retention_geometry as geometry
 from ...qwen4 import bf16_runtime as bf
 from ...qwen4 import binding_v2, contract
 from . import fast_v2 as f
 from .schema import Assignment, Hash, Job, Nat, check, digest
 from .sources import Audit
+
+if TYPE_CHECKING:
+    from .internal_lora import Evidence
 
 Slots = frozenset[str] | None
 Reason = Literal["rescue", "local", "tie", "unmatched", "unknown", "loss", "no_gain"]
@@ -801,3 +808,647 @@ def history_check(
         payload or api.visible(obs.pre.kind),
     )
     return sent, api.compare_inputs(sent, fixed)
+
+
+# F2 is a read-only parallel analysis. Neither result type is a Trial or a grant.
+Noise = Literal["natural", "perfect", "off"]
+XYZ = tuple[float, float, float]
+
+
+def _xyz(p: f.Pose) -> XYZ:
+    return p.x, p.y, p.yaw or 0.0
+
+
+def _attempt(p: f.Pose, profile: Noise) -> XYZ:
+    """Replay only an upright, ground-origin ADD, before any fallback."""
+    from pydrake.all import RigidTransform, RollPitchYaw
+
+    from ....agent_utils.placement_noise import apply_placement_noise
+
+    xy, angle = {"natural": (0.03, 1.0), "perfect": (0.001, 0.1), "off": (0.0, 0.0)}[
+        profile
+    ]
+    base = RigidTransform(
+        rpy=RollPitchYaw(0.0, 0.0, math.radians(p.yaw or 0.0)), p=[p.x, p.y, 0.0]
+    )
+    attempted = apply_placement_noise(base, xy, angle)
+    x, y, _ = attempted.translation()
+    return (
+        float(x),
+        float(y),
+        math.degrees(RollPitchYaw(attempted.rotation()).yaw_angle()),
+    )
+
+
+def _candidate(
+    proposals: tuple[f.Pose, ...], realized: tuple[f.Measured, ...]
+) -> str | None:
+    """A diagnostic field name only, never a teaching target or offset."""
+    a, b = (_differences(u, proposals[-1]) for u in proposals[1:3])
+    if len(a) != 1 or a != b:
+        return None
+    field = next(iter(a))
+    if any(getattr(u, field) is None for u in proposals[1:]):
+        return None
+    return (
+        field
+        if all(a <= _differences(v, realized[-1]) for v in realized[1:3])
+        else None
+    )
+
+
+class ReplayRow(f.F1):
+    """Four sets in NPZM order. The diagonal uses the actual measurement."""
+
+    offset: XYZ
+    sets: tuple[tuple[Hash, ...], ...] = Field(min_length=4, max_length=4)
+
+    @property
+    def strict(self) -> bool:
+        return all(set(self.sets[-1]) > set(s) for s in self.sets[1:3])
+
+
+class TranslationAudit(f.F1):
+    """Numeric control only. No orientation-dependent clearance is inferred here."""
+
+    official: Qualification
+    status: Literal[
+        "STOP_HARM",
+        "UNKNOWN",
+        "NO_GAIN",
+        "JOINT_OR_IMPLICIT",
+        "UNSTABLE",
+        "STABLE_LOCAL",
+    ]
+    rows: tuple[ReplayRow, ...] = Field(max_length=5)
+    candidate: Literal["x", "y", "yaw"] | None
+    decision: Literal["NO_UPDATE"] = "NO_UPDATE"
+
+
+def translation_audit(
+    cal: Calibration, bank: f.Bank, encode: Encoder, profile: Noise
+) -> TranslationAudit:
+    """Repeat the PI's translated-cell control on *synthetic* evidence only."""
+    r = cal.registration
+    check(
+        r.source.domain == "synthetic" and r.fit is not None, "translation fixture only"
+    )
+    obs = r.observations[-1]
+    q = qualify(cal, bank, encode)
+    rows = []
+
+    def result(status: str, field: str | None = None) -> TranslationAudit:
+        return TranslationAudit(
+            official=q, status=status, rows=tuple(rows), candidate=field
+        )
+
+    if q.verdict.status == "STOP_HARM":
+        return result("STOP_HARM")
+    if (
+        q.issues
+        or q.protected is not True
+        or not all(q.native)
+        or q.immediate != "1111"
+        or q.delivery != "1111"
+    ):
+        return result("UNKNOWN")
+    proposals = []
+    measured = []
+    offsets = []
+    for arm in cal.arms:
+        t = arm.trace
+        p = t.action(obs)[0]
+        v = t.immediate.pose
+        if (
+            t.subsequent
+            or v.z
+            or v.roll
+            or v.pitch
+            or t.immediate.serializer != "native"
+            or _attempt(p, profile) != _xyz(v)
+        ):
+            return result("UNKNOWN")
+        proposals.append(p)
+        measured.append(v)
+        offsets.append(
+            (v.x - p.x, v.y - p.y, math.remainder(v.yaw - (p.yaw or 0.0), 360.0))
+        )
+    field = _candidate(tuple(proposals), tuple(measured))
+    for residual in dict.fromkeys(((0.0, 0.0, 0.0), *offsets)):
+        surviving = []
+        for arm, p, v, own in zip(cal.arms, proposals, measured, offsets, strict=True):
+            pose = (
+                v
+                if residual == own
+                else v.model_copy(
+                    update={
+                        k: z + d
+                        for k, z, d in zip(
+                            ("x", "y", "yaw"), _xyz(p), residual, strict=True
+                        )
+                    }
+                )
+            )
+            slots = r.fit.compute(
+                obs, arm.trace.immediate.model_copy(update={"pose": pose})
+            )
+            check(slots is not None, "missing geometric evidence")
+            surviving.append(tuple(sorted(slots)))
+        rows.append(ReplayRow(offset=residual, sets=tuple(surviving)))
+    if q.verdict.vs_p != "local" or q.verdict.vs_z != "local":
+        return result("NO_GAIN")
+    if not field:
+        return result("JOINT_OR_IMPLICIT")
+    if not all(row.strict for row in rows):
+        return result("UNSTABLE")
+    return result("STABLE_LOCAL", field)
+
+
+class GeometryRecord(f.F1):
+    """Signed with the C archive, separately from the preregistered layout."""
+
+    arm: ArmName
+    receipt: Hash
+    attempted: XYZ
+    motion: Literal[
+        "xy_yaw", "fallback_opening", "fallback_bounds", "unknown", "controller"
+    ]
+    immediate: f.Snapshot
+    delivery: f.Snapshot
+
+
+class SceneComparison(f.F1):
+    """A separate diagnostic with full per-option margins. Never grants a label."""
+
+    official: Qualification
+    diagnostic: geometry.Diagnostic | None
+    status: str
+    candidate: Literal["x", "y", "yaw"] | None = None
+    decision: Literal["NO_UPDATE"] = "NO_UPDATE"
+
+
+def _project(
+    snapshot: f.Snapshot, layout: geometry.Layout, subject: str | None
+) -> geometry.Group:
+    """Reject unregistered geometry, unsupported tilts, scale or unexplained changes."""
+    from control.d_provider import poses
+
+    table = poses(snapshot.encode())
+    fixed = {item.key: item for item in layout.fixed}
+    expected = set(fixed)
+    if subject is not None:
+        check(subject not in expected, "existing subject")
+        expected.add(subject)
+    check(snapshot.ids == tuple(sorted(expected)), "incomplete footprint inventory")
+    boxes = []
+    for item in snapshot.objects:
+        pose = table[item.identity]
+        target = item.identity == subject
+        part = layout.target if target else fixed[item.identity]
+        check(
+            item.asset == part.asset and item.scale == 1.0, "foreign geometry or scale"
+        )
+        box = geometry.Box(
+            key=item.identity,
+            asset=item.asset,
+            size=part.size,
+            pose=_xyz(pose),
+            z=pose.z,
+            roll=pose.roll,
+            pitch=pose.pitch,
+        )
+        check(target or box == part, "changed fixed object")
+        boxes.append(box)
+    return tuple(boxes)
+
+
+def _paired_frame(
+    layout: geometry.Layout, snap: f.Snapshot, out: f.Outcome, readers: tuple[str, str]
+) -> tuple[geometry.Snapshot, geometry.Guards]:
+    ident = out.instance_id
+    check(
+        ident
+        and (snap.version, snap.state, snap.ids)
+        == (out.version, out.state, out.instances)
+        and {a.reader for a in out.reads} == set(readers)
+        and f.unique(readers)
+        and out.serializer == "native"
+        and out.y == "1"
+        and all(a.retained is True for a in out.reads),
+        "unconfirmed phase",
+    )
+    frame = geometry.Snapshot(
+        layout_sha=layout.pin,
+        state_sha=out.state,
+        subject_id=ident,
+        instances=_project(snap, layout, ident),
+    )
+    placed = next(b for b in frame.instances if b.key == ident)
+    p = out.pose
+    check(
+        p.asset_id == placed.asset
+        and _xyz(p) == placed.pose
+        and (p.z, p.roll, p.pitch) == (placed.z, placed.roll, placed.pitch),
+        "pose mismatch",
+    )
+    guard = geometry.Guards(**out.reads[0].guards.model_dump(), target_retained=True)
+    return frame, guard
+
+
+def compare_geometry(
+    cal: Calibration,
+    bank: f.Bank,
+    encode: Encoder,
+    *,
+    layout: geometry.Layout,
+    pre: f.Snapshot,
+    records: tuple[GeometryRecord, ...],
+    readers: tuple[Hash, Hash],
+    profile: Noise,
+) -> SceneComparison:
+    """The unsigned public rehearsal accepts synthetic inputs only."""
+    check(
+        cal.registration.source.domain == bank.card.source.domain == "synthetic",
+        "signed C archive required",
+    )
+    return _compare_geometry(
+        cal,
+        bank,
+        encode,
+        layout=layout,
+        pre=pre,
+        records=records,
+        readers=readers,
+        profile=profile,
+    )
+
+
+def _compare_geometry(
+    cal: Calibration,
+    bank: f.Bank,
+    encode: Encoder,
+    *,
+    layout: geometry.Layout,
+    pre: f.Snapshot,
+    records: tuple[GeometryRecord, ...],
+    readers: tuple[Hash, Hash],
+    profile: Noise,
+) -> SceneComparison:
+    """Join the four receipts to public geometry. The official missing-fit veto stays intact."""
+    q = qualify(cal, bank, encode)
+
+    def stop(reason: str) -> SceneComparison:
+        return SceneComparison(official=q, status=reason, diagnostic=None)
+
+    if q.verdict.status == "STOP_HARM":
+        return stop("STOP_HARM")
+    reg = cal.registration
+    obs = reg.observations[-1]
+    check(
+        reg.fit is None
+        and obs.geometry == pre.pin
+        and obs.witnesses == layout.witnesses
+        and len(obs.witnesses.members) >= 2
+        and layout.pre_sha == obs.pre.observation_sha == pre.state
+        and pre.version == obs.current
+        and pre.ids == obs.instances
+        and tuple(x.arm for x in records) == ARMS,
+        "unbound pre-state or roster",
+    )
+    _project(pre, layout, None)
+    # The official comparator deliberately has no native reader. Recompute its
+    # missing evidence independently below; no override is passed to qualify().
+    if (
+        q.issues != ("witness_conflict",)
+        or q.immediate != "1111"
+        or q.delivery != "1111"
+        or not all(q.native)
+    ):
+        return stop("UNKNOWN")
+    runs = []
+    proposals = []
+    measured = []
+    for arm, record in zip(cal.arms, records, strict=True):
+        t = arm.trace
+        p, ident, _, _ = t.action(obs)
+        if t.subsequent and (
+            any(w.affected for w in t.subsequent)
+            or t.subsequent[0].before != record.immediate
+            or t.subsequent[-1].after != record.delivery
+        ):
+            return stop("UNSUPPORTED_WRITES")
+        check(
+            (t.subsequent or record.immediate == record.delivery)
+            and ident == t.delivery.instance_id
+            and p.asset_id == layout.target.asset
+            and digest(t.receipts) == record.receipt
+            and pre.changes(record.immediate) == (ident,),
+            "foreign event or receipt",
+        )
+        now, guard = _paired_frame(layout, record.immediate, t.immediate, readers)
+        final, last = _paired_frame(layout, record.delivery, t.delivery, readers)
+        for frame, out in ((now, t.immediate), (final, t.delivery)):
+            read = geometry.read_geometry(layout, frame)
+            if not read.safe:
+                return stop("STOP_HARM")
+            if read.slots != out.slots(obs):
+                return stop("WITNESS_CONFLICT")
+        if _attempt(p, profile) != record.attempted:
+            return stop("UNVERIFIED_MOTION")
+        proposals.append(p)
+        measured.append(t.immediate.pose)
+        runs.append(
+            geometry.Execution(
+                arm=arm.arm,
+                receipt_sha=record.receipt,
+                proposal=_xyz(p),
+                yaw_explicit=p.yaw is not None,
+                attempted=record.attempted,
+                motion=record.motion,
+                immediate=now,
+                delivery=final,
+                now=guard,
+                final=last,
+            )
+        )
+    diag = geometry.shadow(layout, tuple(runs))
+    field = _candidate(tuple(proposals), tuple(measured))
+    stable = diag.status == "STABLE_LOCAL"
+    check(not stable or field is not None, "ambiguous field")
+    return SceneComparison(
+        official=q,
+        diagnostic=diag,
+        status=diag.status,
+        candidate=field if stable else None,
+    )
+
+
+class CPlan(f.F1):
+    """Pre-action signed scope. Sole purpose is a read-only comparison, never sampling."""
+
+    order: Literal["SR-20261217-BF16-F2"]
+    purpose: Literal["C-readonly-Q8-to-BF16"]
+    roster: tuple[Assignment, Assignment]
+    audit: Hash
+    window: Hash
+    review: Hash
+    bank: Hash
+    registration: Hash
+    layout: Hash
+    readers: tuple[Hash, Hash]
+    receiver: bf.Receiver
+    jobs: tuple[Job, Job, Job, Job]
+    noise: Literal["natural", "perfect"]
+    signed_ns: Nat
+    expiry_ns: Nat
+
+
+class CArchive(f.F1):
+    """Independently sealed post-action inputs. No success flags or field labels."""
+
+    audit: Audit
+    window: f.Window
+    review: f.Review
+    calibration: Calibration
+    layout: geometry.Layout
+    pre: f.Snapshot
+    records: tuple[GeometryRecord, GeometryRecord, GeometryRecord, GeometryRecord]
+
+
+class CSeal(f.F1):
+    """Separate signatures prevent a calibration result from serving as registration."""
+
+    plan: Hash
+    evidence: Hash
+    seal_ns: Nat
+    before_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
+    after_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
+
+    def verify(self, key: bytes) -> None:
+        """Only the independently mounted PI key is trusted by review_c."""
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        pk = Ed25519PublicKey.from_public_bytes(key)
+        prefix = f"SR-20261217-BF16-F2/C-readonly-Q8-to-BF16/{self.plan}"
+        try:
+            pk.verify(bytes.fromhex(self.before_hex), prefix.encode())
+            pk.verify(
+                bytes.fromhex(self.after_hex),
+                f"{prefix}/{self.evidence}/{self.seal_ns}".encode(),
+            )
+        except InvalidSignature as ex:
+            raise ValueError("untrusted C evidence") from ex
+
+
+def review_c(tree: Path, encode: Encoder) -> SceneComparison:
+    """Read a signed C archive on the PI-mounted release only. Never run an arm."""
+    import os
+
+    from .entry_v2 import _pinned
+    from .sources import NAMESPACE
+
+    check(
+        tree == tree.resolve()
+        and tree == Path.cwd()
+        and str(tree) == os.environ.get("RELEASE_TREE"),
+        "foreign C root",
+    )
+    key = tree.parent / "pi_f2_ed25519.pub"
+    seal_path = tree / "control/C_SEAL.json"
+    seal = CSeal.decode(_pinned(seal_path, os.environ["PI_C_SEAL_SHA"]))
+    seal.verify(_pinned(key, os.environ["PI_C_KEY_SHA"]))
+    plan = CPlan.decode(_pinned(tree / "control/C_PLAN.json", seal.plan))
+    now = time.time_ns()
+    check(plan.signed_ns < seal.seal_ns <= now < plan.expiry_ns, "expired C evidence")
+    archive = CArchive.decode(_pinned(tree / "private/C_ARCHIVE.json", seal.evidence))
+    d, c = plan.roster
+    cal = archive.calibration
+    reg = cal.registration
+    w = archive.window
+    check(
+        w.source == f.component(d, "open")
+        and reg.source == f.component(c, "open")
+        and d.task.namespace == c.task.namespace == NAMESPACE
+        and (d.task.case, c.task.case) == ("108", "105")
+        and w.pin == plan.window
+        and archive.review.pin == plan.review
+        and archive.audit.pin == plan.audit
+        and reg.pin == plan.registration
+        and reg.fit is None
+        and archive.layout.pin == plan.layout
+        and f.unique(plan.readers)
+        and tuple(a.job for a in cal.arms) == plan.jobs
+        and archive.review.published < reg.issued <= plan.signed_ns < cal.arms[0].start
+        and cal.completed < seal.seal_ns,
+        "unapproved C scope",
+    )
+    bank = f.snapshot(w, archive.review, plan.review)
+    check(bank.pin == plan.bank == reg.bank, "foreign C card")
+    # The original graph certifies the donor only. BF16 identity is signed
+    # separately via Receiver. Never relabel BF16 data as Q8 ancestry.
+    prompts = f.intake(
+        tree,
+        archive.audit,
+        plan.audit,
+        plan.roster,
+        "C",
+        parent_u=w.parent_u,
+        bank=plan.bank,
+        card=bank.card.event_sha,
+    )
+    event = f.extract(w).event
+    donor = event.pre
+    check(reg.observations, "missing C observations")
+    target = reg.observations[-1].pre
+    rx = plan.receiver
+    archive.audit.pure(
+        {d.task.raw_row, d.task.component, donor.policy_sha, event.proposal_sha}
+    )
+    check(
+        donor.prompt_sha == digest(prompts[d.pin].encode())
+        and target.prompt_sha == digest(prompts[c.pin].encode())
+        and donor.template_sha == contract.TEMPLATE_SHA
+        and donor.policy_sha != rx.policy == target.policy_sha
+        and rx.tools == target.tools_sha == donor.tools_sha
+        and rx.template == target.template_sha
+        and target.context
+        and api.matches(bank.card.applicability, target.context.applicability)
+        and all(
+            a.trace and digest(a.trace.proposal) != event.proposal_sha for a in cal.arms
+        ),
+        "donor or receiver drift",
+    )
+    return _compare_geometry(
+        cal,
+        bank,
+        encode,
+        layout=archive.layout,
+        pre=archive.pre,
+        records=archive.records,
+        readers=plan.readers,
+        profile=plan.noise,
+    )
+
+
+def opportunity_report(
+    window: f.Window | None,
+    *,
+    bank: f.Bank | None = None,
+    calibration: Calibration | None = None,
+    encode: Encoder | None = None,
+    score: tuple[Trial, Evidence] | None = None,
+) -> dict:
+    """Single assigned opportunity. Never count missing stages or diagnostics as wins."""
+    stages = (
+        "opportunity",
+        "receipt",
+        "safe_pair",
+        "matched",
+        "advantage",
+        "field",
+        "score",
+        "update",
+        "retained",
+    )
+    values = []
+    if window is not None:
+        locked = f.first(window.observations)
+        extraction = f.extract(window)
+        values.append(("PASS" if locked else "NO_OPPORTUNITY", window.pin))
+        if locked:
+            t = window.traces[locked.pre.opportunity]
+            identified = (
+                t.origin == "designer"
+                and t.dispatch == t.proposal
+                and t.execution(locked, final=False)
+            )
+            values.append(("PASS" if identified else "UNATTRIBUTED", t.pin))
+            values.append(
+                ("PASS" if extraction.event else extraction.status, extraction.pin)
+            )
+        if calibration is not None:
+            check(
+                extraction.event
+                and bank
+                and encode
+                and bank.card.event_sha == digest(extraction.event.encode()),
+                "foreign funnel",
+            )
+            reg = calibration.registration
+            match = coverage(bank, reg.source, reg.observations)
+            values.append(("PASS" if match == "HIT" else match, reg.pin))
+            if match == "HIT":
+                q = qualify(calibration, bank, encode)
+                eligible = (
+                    q.verdict.status.startswith("QUALIFY_")
+                    and all(q.native)
+                    and q.protected is True
+                )
+                reason = q.verdict.status
+                if eligible:
+                    reason = "PASS"
+                elif q.issues and reason == "UNKNOWN":
+                    reason = "UNKNOWN/" + ",".join(q.issues)
+                elif reason.startswith("QUALIFY_"):
+                    reason = "NON_NATIVE"
+                values.append((reason, calibration.pin))
+                values.append(
+                    ("PASS" if q.parameters else "NO_IDENTIFIABLE_FIELD", q.pin)
+                )
+                if score is not None:
+                    plan, proof = score
+                    ticket = proof.ticket
+                    check(
+                        window.source.domain == "synthetic"
+                        and q.parameters
+                        and eligible
+                        and ticket.trial == plan.pin
+                        and plan.window == window
+                        and plan.bank == bank
+                        and plan.calibration == calibration
+                        and ticket.policy.pin == q.policy
+                        and approve_v2(
+                            plan, ticket.trial, encode, grant_pin=ticket.grant
+                        )
+                        == q,
+                        "no approved scoring evidence",
+                    )
+                    active = (
+                        bool(proof.weights)
+                        and proof.loss is not None
+                        and math.isfinite(proof.loss)
+                    )
+                    values.append(
+                        ("PASS" if active else "NO_VALID_SEGMENT", proof.score_pin)
+                    )
+    if score is not None:
+        check(len(values) == 7, "unbound score")
+    if calibration is not None:
+        check(window is not None, "missing D window")
+    rows = []
+    passed = None if window is None else 1
+    failure = None
+    for i, name in enumerate(stages):
+        if i < len(values) and passed == 1:
+            reason, pin = values[i]
+            n = int(reason == "PASS")
+            if not n:
+                failure = reason
+        else:
+            reason, pin, n = "NOT_RUN", None, None
+        rows.append(
+            {
+                "stage": name,
+                "numerator": n,
+                "denominator": passed,
+                "reason": reason,
+                "sha256": pin,
+            }
+        )
+        passed = n
+    return {
+        "domain": window.source.domain if window else None,
+        "first_failure": failure,
+        "rows": rows,
+    }

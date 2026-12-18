@@ -2913,3 +2913,420 @@ def test_f2_native_drake(tmp_path, case):
         if case == "noop":
             (row,) = window.traces[0].subsequent
             assert not row.affected and row.before.state == row.after.state
+
+
+def noisy_transform(x, y, angle, mode):
+    """Generate each actual placement with the repository's unmodified tool function."""
+    from math import radians
+
+    from pydrake.all import RigidTransform, RollPitchYaw
+
+    from scenesmith.agent_utils.placement_noise import apply_placement_noise
+
+    xy, yaw = {"off": (0.0, 0.0), "natural": (0.03, 1.0), "perfect": (0.001, 0.1)}[mode]
+    tf = RigidTransform(rpy=RollPitchYaw(0.0, 0.0, radians(angle)), p=[x, y, 0.0])
+    return apply_placement_noise(tf, xy, yaw)
+
+
+def noisy_xyz(x, y, angle, mode):
+    from math import degrees
+
+    from pydrake.all import RollPitchYaw
+
+    out = noisy_transform(x, y, angle, mode)
+    return (
+        *map(float, out.translation()[:2]),
+        degrees(RollPitchYaw(out.rotation()).yaw_angle()),
+    )
+
+
+def numeric_axis_matches(mode):
+    """64 diagnostics, not 64 independent rooms."""
+    count = 0
+    for i in range(64):
+        x = i * 0.02
+        a = noisy_xyz(x, 2.0, 0.0, mode)
+        b = noisy_xyz(x + 0.5, 2.0, 0.0, mode)
+        count += int(a[0] != b[0] and a[1] == b[1] and f.same_angle(a[2], b[2]))
+    return count
+
+
+def noisy_translation(mode, positions=(-1.0, 1.0, 0.0, 2.0), joint=False, *, plan=None):
+    """Regenerate both reader sets from measured positions, never from the winning arm."""
+    plan = plan or trial()
+    cal = plan.calibration
+    reg = cal.registration
+    obs = reg.observations[-1]
+    arms = []
+    for arm, x in zip(cal.arms, positions, strict=True):
+        t = trace(obs, x=x, call_id="call" + arm.arm)
+        y = 2.2 if joint and arm.arm == "M" else 2.0
+        if y != 2.0:
+            req = json.loads(t.proposal)
+            req[0]["function"]["arguments"]["y"] = y
+            t = edit(t, proposal=raw(req), dispatch=raw(req))
+        ax, ay, angle = noisy_xyz(x, y, 0.0, mode)
+        t = shifted_trace(t, x=ax, y=ay, yaw=angle)
+        slots = tuple(sorted(reg.fit.compute(obs, t.immediate)))
+        bound = edit(
+            t.immediate,
+            reads=tuple(edit(v, survivors=slots) for v in t.immediate.reads),
+        )
+        arms.append(edit(arm, trace=edit(t, immediate=bound, delivery=bound)))
+    return edit(cal, arms=tuple(arms)), plan.bank
+
+
+@pytest.mark.parametrize("mode,n", [("off", 64), ("perfect", 0), ("natural", 0)])
+def test_f2_translation_join(mode, n):
+    pytest.importorskip("pydrake")
+    assert numeric_axis_matches(mode) == n
+    cal, bank = noisy_translation(mode)
+    q = c.qualify(cal, bank, encode)
+    result = c.translation_audit(cal, bank, encode, mode)
+    assert result.official == q and q.verdict.status == "QUALIFY_LOCAL"
+    assert q.parameters == (("x",) if mode == "off" else ())
+    assert result.decision == "NO_UPDATE" and result.candidate == "x"
+    assert len(result.rows) == (1 if mode == "off" else 5)
+    assert all(row.strict for row in result.rows)
+    if mode != "off":
+        plan = edit(trial(), calibration=cal, qualification=q, bank=bank)
+        with pytest.raises(ValueError, match="no calibrated advantage"):
+            c.approve_v2(plan, plan.pin, encode)
+        assert c.translation_audit(cal, bank, encode, "off").status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "positions,joint,reason",
+    [
+        ((-1.0, 2.0, 0.0, 2.0), False, "NO_GAIN"),
+        ((-1.0, 1.0, 2.0, 2.0), False, "NO_GAIN"),
+        ((-1.0, 1.0, 0.0, 1.5), False, "NO_GAIN"),
+        ((-1.0, 1.0, 0.0, 1.51), False, "UNSTABLE"),
+        ((-1.0, 1.0, 0.0, 1.52), False, "UNSTABLE"),
+        ((-1.0, 1.0, 0.0, 2.5), False, "UNSTABLE"),
+        ((-1.0, 1.0, 0.0, 2.0), True, "JOINT_OR_IMPLICIT"),
+    ],
+)
+def test_f2_translation_reversal(positions, joint, reason):
+    pytest.importorskip("pydrake")
+    cal, bank = noisy_translation("natural", positions, joint)
+    result = c.translation_audit(cal, bank, encode, "natural")
+    assert result.status == reason and result.candidate is None
+    assert result.decision == "NO_UPDATE"
+
+
+def synthetic_geometry(trial_data=None):
+    """Build signed-format inputs from private synthetic ADDs and a two-part obligation."""
+    from control.d_provider import poses
+
+    g = c.geometry
+    trial_data = trial_data or trial()
+    old = trial_data.calibration
+    reg = old.registration
+    obs = reg.observations[-1]
+    pre = f.Snapshot(state=obs.pre.observation_sha, version=obs.current, objects=())
+
+    def box(key, x, y):
+        return g.Box(
+            key=key,
+            asset="lamp",
+            size=(0.4, 0.4),
+            pose=(x, y, 0.0),
+            z=0.0,
+            roll=0.0,
+            pitch=0.0,
+        )
+
+    def group(x):
+        return (box("lampA", x, 2.0), box("lampB", x, 3.0))
+
+    layout = g.Layout(
+        reader="upright-rect.v1",
+        frame_sha=h("floor-frame"),
+        pre_sha=pre.state,
+        obligation_sha=obs.pre.obligation_sha,
+        room=(6.0, 5.0),
+        fixed=(),
+        openings=(box("door", 0.3, 4.0),),
+        passages=(box("walk", 3.0, 0.5),),
+        target=g.Part(key="seatRole", asset="seat", size=(0.9, 0.7)),
+        required=tuple(item.part for item in group(1.0)),
+        candidates=(group(1.0), group(5.0)),
+    )
+    w = layout.witnesses
+    state = f.view_pin(
+        (), pre.state, obs.current, obs.registry.pin, obs.pre.images, pre.pin
+    )
+    ctx = edit(
+        obs.pre.context,
+        views=tuple(edit(v, state_sha=state) for v in obs.pre.context.views),
+    )
+    obs = edit(
+        obs,
+        geometry=pre.pin,
+        witnesses=w,
+        pre=edit(
+            obs.pre, context=ctx, instances_sha=state, witnesses_sha=digest(w.encode())
+        ),
+    )
+    reg = edit(reg, observations=(obs,), fit=None)
+    records = []
+    arms = []
+    for arm, x in zip(old.arms, (0.9, 1.0, 1.1, 3.0), strict=True):
+        t = trace(obs, x=x, call_id="call" + arm.arm)
+        attempt = noisy_xyz(x, 2.0, 0.0, "natural")
+        ax, ay, _ = attempt
+        tf = noisy_transform(x, 2.0, 0.0, "natural")
+        mat = tuple(map(float, tf.GetAsMatrix4().flat))
+        obj = f.Instance(identity="new", asset="seat", scale=1.0, matrix=mat)
+        state = f.Snapshot(version=pre.version + 1, state=obj.pin, objects=(obj,))
+        angle = poses(state.encode())["new"].yaw
+        t = shifted_trace(t, x=ax, y=ay, yaw=angle)
+        # Independent hard-coded expectations. Only M leaves both pairs available.
+        kept = tuple(
+            sorted(g._key(group(v)) for v in ((1.0, 5.0) if arm.arm == "M" else (5.0,)))
+        )
+        frame = edit(
+            t.immediate,
+            state=state.state,
+            reads=tuple(
+                edit(a, state=state.state, survivors=kept) for a in t.immediate.reads
+            ),
+        )
+        t = edit(t, immediate=frame, delivery=frame)
+        arms.append(edit(arm, pre=obs.pin, trace=t))
+        records.append(
+            c.GeometryRecord(
+                arm=arm.arm,
+                receipt=digest(t.receipts),
+                attempted=attempt,
+                motion="xy_yaw",
+                immediate=state,
+                delivery=state,
+            )
+        )
+    cal = edit(old, arms=tuple(arms), registration=reg)
+    return (
+        cal,
+        trial_data.bank,
+        {
+            "layout": layout,
+            "pre": pre,
+            "profile": "natural",
+            "readers": (h("one"), h("two")),
+            "records": tuple(records),
+        },
+    )
+
+
+def test_f2_geometry_public_contract():
+    pytest.importorskip("pydrake")
+    cal, bank, kwargs = synthetic_geometry()
+    result = c.compare_geometry(cal, bank, encode, **kwargs)
+    assert result.official == c.qualify(cal, bank, encode)
+    assert (
+        result.official.issues == ("witness_conflict",)
+        and result.official.verdict.status == "UNKNOWN"
+    )
+    assert (
+        result.status == "STABLE_LOCAL"
+        and result.candidate == "x"
+        and result.decision == "NO_UPDATE"
+    )
+    assert result.diagnostic.observed.strict and len(result.diagnostic.trials) == 5
+    assert not result.diagnostic.field_sets_equal and not result.official.parameters
+    with pytest.raises(ValueError, match="translation fixture"):
+        c.translation_audit(cal, bank, encode, "natural")
+
+
+def test_f2_geometry_binding_negatives():
+    pytest.importorskip("pydrake")
+    cal, bank, kwargs = synthetic_geometry()
+    n, p, z, m = kwargs["records"]
+
+    def compare(**changes):
+        return c.compare_geometry(cal, bank, encode, **{**kwargs, **changes})
+
+    for changes in [
+        {"layout": edit(kwargs["layout"], frame_sha=h("other"))},
+        {"readers": (h("one"), h("three"))},
+        {"pre": edit(kwargs["pre"], state=h("other"))},
+        {"records": (n, z, p, m)},
+        {"records": (n, p, z, edit(m, receipt=p.receipt))},
+        {"records": (n, p, z, edit(m, delivery=p.delivery))},
+    ]:
+        with pytest.raises(ValueError):
+            compare(**changes)
+    for change in (
+        {"motion": "controller"},
+        {"motion": "fallback_bounds"},
+        {"motion": "unknown"},
+        {"attempted": (1.0, 2.0, 0.0)},
+    ):
+        out = compare(records=(n, p, z, edit(m, **change)))
+        assert out.candidate is None and out.status in ("UNKNOWN", "UNVERIFIED_MOTION")
+    arm = cal.arms[-1]
+    t = arm.trace
+    instant = t.immediate
+
+    def modify(t):
+        return c.compare_geometry(
+            edit(cal, arms=(*cal.arms[:3], edit(arm, trace=t))), bank, encode, **kwargs
+        )
+
+    lied = edit(instant, reads=tuple(edit(r, survivors=()) for r in instant.reads))
+    assert modify(edit(t, immediate=lied, delivery=lied)).status == "WITNESS_CONFLICT"
+    hurt = edit(
+        instant,
+        reads=tuple(
+            edit(r, guards=edit(r.guards, collision=False)) for r in instant.reads
+        ),
+    )
+    assert modify(edit(t, delivery=hurt)).status == "STOP_HARM"
+    assert modify(edit(t, origin="controller")).status == "UNKNOWN"
+    assert modify(edit(t, receipts=cal.arms[1].trace.receipts)).candidate is None
+
+
+def test_f2_funnel():
+    assert all(row["numerator"] is None for row in c.opportunity_report(None)["rows"])
+    d = donor()
+    o = edit(d.observations[0], pending=False)
+    no = edit(d, observations=(o,), traces=(trace(o),))
+    assert c.opportunity_report(no)["first_failure"] == "NO_OPPORTUNITY"
+    t = edit(d.traces[0], origin="controller")
+    assert c.opportunity_report(edit(d, traces=(t,)))["first_failure"] == "UNATTRIBUTED"
+    plan = trial()
+    tally = c.opportunity_report(
+        plan.window, bank=plan.bank, calibration=plan.calibration, encode=encode
+    )
+    assert [row["numerator"] for row in tally["rows"]] == [1] * 6 + [None] * 3
+    assert tally["first_failure"] is None
+
+
+def test_f2_c_seals_refuse_synthetic_even_with_matching_test_signatures(
+    tmp_path, monkeypatch
+):
+    """Test-only key. The synthetic roster never reaches source/asset I/O."""
+    pytest.importorskip("pydrake")
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    trial_data, _, _, _ = cross_pair()
+    cal, bank, kw = synthetic_geometry(trial_data)
+    tree = (tmp_path / "release").resolve()
+    ctrl = tree / "control"
+    ctrl.mkdir(parents=True)
+    (tree / "private").mkdir()
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("RELEASE_TREE", str(tree))
+    audit = trial_data.transfer.lineage
+    plan = c.CPlan(
+        order="SR-20261217-BF16-F2",
+        purpose="C-readonly-Q8-to-BF16",
+        roster=trial_data.roster[:2],
+        audit=audit.pin,
+        window=trial_data.window.pin,
+        review=trial_data.review.pin,
+        bank=bank.pin,
+        registration=cal.registration.pin,
+        layout=kw["layout"].pin,
+        readers=kw["readers"],
+        receiver=trial_data.transfer.grant.receiver,
+        jobs=tuple(a.job for a in cal.arms),
+        noise="natural",
+        signed_ns=1,
+        expiry_ns=100,
+    )
+    archive = c.CArchive(
+        audit=audit,
+        window=trial_data.window,
+        review=trial_data.review,
+        calibration=cal,
+        layout=kw["layout"],
+        pre=kw["pre"],
+        records=kw["records"],
+    )
+    assert c.CArchive.decode(archive.encode()) == archive
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    (tree.parent / "pi_f2_ed25519.pub").write_bytes(public)
+    monkeypatch.setenv("PI_C_KEY_SHA", digest(public))
+    prefix = f"{plan.order}/{plan.purpose}/{plan.pin}"
+    seal = c.CSeal(
+        plan=plan.pin,
+        evidence=archive.pin,
+        seal_ns=50,
+        before_hex=key.sign(prefix.encode()).hex(),
+        after_hex=key.sign(f"{prefix}/{archive.pin}/50".encode()).hex(),
+    )
+    (ctrl / "C_PLAN.json").write_bytes(plan.encode())
+    (ctrl / "C_SEAL.json").write_bytes(seal.encode())
+    (tree / "private/C_ARCHIVE.json").write_bytes(archive.encode())
+    monkeypatch.setenv("PI_C_SEAL_SHA", seal.pin)
+    for forged in (
+        edit(seal, plan=h("fake")),
+        edit(seal, evidence=h("fake")),
+        edit(seal, seal_ns=49),
+    ):
+        with pytest.raises(ValueError, match="untrusted C"):
+            forged.verify(public)
+    with pytest.raises(ValueError, match="expired C"):
+        c.review_c(tree, encode)
+    monkeypatch.setattr(c.time, "time_ns", lambda: 51)
+    with pytest.raises(ValueError, match="unapproved C scope"):
+        c.review_c(tree, encode)
+    monkeypatch.setenv("PI_C_SEAL_SHA", h("drift"))
+    with pytest.raises(ValueError, match="release drift"):
+        c.review_c(tree, encode)
+
+
+def test_f2_funnel_requires_actual_calibration():
+    from scenesmith.scene_expert.slow_memory.opsd import internal_lora as l
+
+    p, t, pairs, sample = cross_pair()
+    proof = l.evaluate(p, t, t.pin, pairs, encode, samples=(sample,))
+    out = c.opportunity_report(
+        p.window,
+        bank=p.bank,
+        calibration=p.calibration,
+        encode=encode,
+        score=(p, proof),
+    )
+    assert [row["numerator"] for row in out["rows"]] == [1] * 7 + [None, None]
+    assert out["rows"][6]["sha256"] == proof.score_pin
+    with pytest.raises(ValueError, match="scoring evidence"):
+        c.opportunity_report(
+            p.window,
+            bank=p.bank,
+            calibration=edit(p.calibration, completed=p.calibration.completed + 1),
+            encode=encode,
+            score=(p, proof),
+        )
+
+
+def test_f2_native_claim_needs_separate_review():
+    p = trial()
+    reg = p.calibration.registration
+    # Tampering only with an origin tag must not opt into the native entry.
+    foreign = edit(reg, source=f.component(assignment("C"), "open"))
+    with pytest.raises(ValueError, match="signed C archive"):
+        c.compare_geometry(
+            edit(p.calibration, registration=foreign),
+            p.bank,
+            encode,
+            layout=None,
+            pre=None,
+            records=(),
+            readers=(h("one"), h("two")),
+            profile="natural",
+        )
+
+
+def test_f2_receipt_precedes_delivery_in_funnel():
+    d = donor()
+    partial = edit(d, traces=(edit(d.traces[0], delivery=None),))
+    rows = c.opportunity_report(partial)
+    assert rows["first_failure"] == "UNKNOWN"
+    assert [r["numerator"] for r in rows["rows"][:4]] == [1, 1, 0, None]
+    assert rows["rows"][3]["denominator"] == 0
+    assert rows["rows"][4]["denominator"] is None
