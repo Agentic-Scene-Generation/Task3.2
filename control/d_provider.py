@@ -205,6 +205,15 @@ def catalog(objects: list[Any], visible: tuple[str, ...]) -> Callable[[Any], str
     return resolve
 
 
+def asset_rows(assets: list[Any]) -> tuple[dict, ...]:
+    """Rebuild exactly the public list DTO from native assets, without calling a tool."""
+    from dataclasses import asdict
+
+    from scenesmith.agent_utils.response_datatypes import AssetInfo
+
+    return tuple(asdict(AssetInfo.from_scene_object(obj)) for obj in assets)
+
+
 class Provider:
     """Live dependencies stay inside the assigned room. Reader inputs never include proposals."""
 
@@ -244,6 +253,10 @@ class Provider:
         )
         self.readers = MappingProxyType(dict(readers))
         self.required_asset = site.duty.required_asset
+        self.inventory = asset_rows(assets)
+        check(
+            tuple(row["id"] for row in self.inventory) == site.visible, "catalog order"
+        )
         self.asset = catalog(assets, site.visible)
         self.start = e.Snapshot.read(scene, 0, self.asset)
         check(self.start.pin == site.duty.initial, "foreign initial scene")
@@ -313,7 +326,9 @@ class Provider:
                 },
             )
 
-    def observe(self, snap: f.Snapshot, live: dict, index: int) -> f.Observation:
+    def observe(
+        self, snap: f.Snapshot, live: dict, index: int, *, request: bytes, listed: bool
+    ) -> f.Observation:
         """Bind only current public evidence, never apply a pre-action plan to a changed room."""
         p, d = self.plan, self.site.duty
         check(
@@ -325,7 +340,7 @@ class Provider:
             protocol=f.VERSION,
             version=snap.version,
             status="success",
-            available_assets=self.site.visible,
+            available_assets=self.site.visible if listed else (),
         )
         images = tuple(v["sha256"] for v in live["views"])
         pin = f.view_pin(snap.ids, snap.state, snap.version, reg.pin, images, snap.pin)
@@ -352,7 +367,7 @@ class Provider:
             template_sha=contract.TEMPLATE_SHA,
             policy_sha=p.policy,
             observation_sha=snap.state,
-            history_sha=digest(e._wire(live)),
+            history_sha=digest(request),
             images=images,
             scene_version=snap.version,
             assets_sha=reg.pin,
@@ -374,7 +389,7 @@ class Provider:
             instances=snap.ids,
             current=snap.version,
             pending=initial,
-            required_observation=False,
+            required_observation=not listed,
             program_equivalent=False,
             witnesses=w,
             registry=reg,

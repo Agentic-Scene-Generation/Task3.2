@@ -1031,7 +1031,15 @@ def test_f2_cold_limits(tmp_path):
         e.claim_once(tmp_path, plan.job.run, h("different"))
 
 
-def sdk_visit(tmp_path, case="control", *, native=False):
+def sdk_visit(
+    tmp_path,
+    case="control",
+    *,
+    native=False,
+    sequence=None,
+    release=False,
+    asset_root=None,
+):
     """A three-turn real SDK rehearsal. All world and model inputs are synthetic."""
     import asyncio
     import time
@@ -1063,8 +1071,15 @@ def sdk_visit(tmp_path, case="control", *, native=False):
     original = "A seat near a table."
     instructions = "Use the public furniture tools."
     text = "Design the room. " + original
+    inventory = ({"id": "seat", "name": "fixture"},)
+    if not native:
+        text += "\n" + json.dumps(inventory)
     private = tmp_path / "outputs" / "scenersi" / plan.job.run / "private"
-    private.mkdir(parents=True)
+    if not release:
+        private.mkdir(parents=True)
+    else:
+        assert native and asset_root == tmp_path / "private"
+        asset_root.mkdir(parents=True)
     scene = SimpleNamespace(objects={}, content_hash=lambda: "fixture-room")
     pixels = tmp_path / "pixels"
     pixels.mkdir()
@@ -1075,6 +1090,10 @@ def sdk_visit(tmp_path, case="control", *, native=False):
 
     async def look(ctx, args):
         assert args == "{}"
+        if case == "new_view" and ctx.tool_call_id != "look":
+            Image.new("RGB", (1536, 1536), (3, 12, 22)).save(
+                pixels / (vision.VIEWS[0] + ".png")
+            )
         urls = vision.CAPTURE.get()(pixels)
         return [
             *(ToolOutputImage(image_url=url) for url in urls),
@@ -1244,7 +1263,7 @@ def sdk_visit(tmp_path, case="control", *, native=False):
         inputs=digest(data),
         rendered=intent.messages_sha256,
         tools=intent.tools_sha256,
-        budget=edit(BUDGET, calls=3, milliseconds=60000),
+        budget=edit(BUDGET, calls=6 if sequence is not None else 3, milliseconds=60000),
     )
     cap = e.ColdCapture(plan, private, time.time_ns() + 60 * 10**9, rehearsal=True)
     sent = []
@@ -1264,21 +1283,26 @@ def sdk_visit(tmp_path, case="control", *, native=False):
         if case == "interrupt" and idx == 1:
             raise httpx.ReadError("synthetic interruption")
         message = {"role": "assistant"}
-        if idx < 2:
-            name, args = (
-                ("observe_scene", {})
-                if not idx
-                else (f.ADD, {"x": 1, "y": 2, "asset_id": "seat"})
-            )
-            message.update(
-                tool_calls=[
+        steps = sequence if sequence is not None else ("look", "add")
+        if idx < len(steps):
+            ops = []
+            for j, op in enumerate(steps[idx].split("+")):
+                name, args, cid = {
+                    "look": ("observe_scene", {}, "look"),
+                    "list": ("list_available_assets", {}, "list"),
+                    "add": (f.ADD, {"x": 1, "y": 2, "asset_id": "seat"}, "call"),
+                    "fail": (f.ADD, {"x": 50, "y": 2, "asset_id": "seat"}, "fail"),
+                }[op]
+                if op in steps[:idx] or j:
+                    cid += f"_{idx}_{j}"
+                ops.append(
                     {
-                        "id": ("look", "call")[idx],
+                        "id": cid,
                         "type": "function",
                         "function": {"name": name, "arguments": json.dumps(args)},
                     }
-                ]
-            )
+                )
+            message.update(tool_calls=ops)
         else:
             message.update(content="Finished.")
         return httpx.Response(
@@ -1292,7 +1316,7 @@ def sdk_visit(tmp_path, case="control", *, native=False):
                     {
                         "index": 0,
                         "message": message,
-                        "finish_reason": "tool_calls" if idx < 2 else "stop",
+                        "finish_reason": "tool_calls" if idx < len(steps) else "stop",
                     }
                 ],
                 "usage": {
@@ -1337,7 +1361,8 @@ def sdk_visit(tmp_path, case="control", *, native=False):
             )
             yield config, {"starting_agent": agent, "input": text, "max_turns": 3}
 
-    def observe(snap, live, index):
+    def observe(snap, live, index, *, request, listed):
+        assert listed and request
         obs = observation("D")
         reg = edit(obs.registry, version=snap.version)
         images = tuple(row["sha256"] for row in live["views"])
@@ -1450,6 +1475,7 @@ def sdk_visit(tmp_path, case="control", *, native=False):
 
     runtime = SimpleNamespace(
         scene=scene,
+        inventory=inventory,
         endpoint=endpoint,
         admission={"records": {"success": [], "failure": []}},
         case=SimpleNamespace(
@@ -1483,7 +1509,7 @@ def sdk_visit(tmp_path, case="control", *, native=False):
         cap.plan = edit(plan, rendered=h("other"))
     if native:
         runtime, data = _native_site(
-            tmp_path,
+            asset_root or tmp_path,
             cap,
             data,
             original,
@@ -1492,7 +1518,10 @@ def sdk_visit(tmp_path, case="control", *, native=False):
             tools[0],
             httpx.MockTransport(transport),
             case,
+            initial=sequence is None or case == "initial",
         )
+    if release:
+        return _release_fixture(tmp_path, cap.plan, original, data, runtime, sent)
     deliveries = asyncio.run(d_native.exercise(cap, original, data, runtime))
     if case == "ghost":
         deliveries[0] = (edit(deliveries[0][0], instances=("new", "not_in_scene")), ())
@@ -1509,7 +1538,10 @@ def sdk_visit(tmp_path, case="control", *, native=False):
         }[case]
         target.write_bytes(b"{}")
     window = cap.finish(deliveries)
-    assert cap.spent == 30 and len(sent) == 3 and len(window.observations) == 1
+    if sequence is None:
+        assert cap.spent == 30 and len(sent) == 3 and len(window.observations) == 1
+    else:
+        assert len(sent) == 1 + len(sequence) and cap.spent == 10 * len(sent)
     assert all(
         raw == (private / f"{i}.request").read_bytes() for i, raw in enumerate(sent)
     )
@@ -2564,7 +2596,9 @@ def _native_tools():
     return RoomScene, RoomGeometry, FurnitureTools
 
 
-def _native_site(root, cap, data, original, instructions, text, look, transport, case):
+def _native_site(
+    root, cap, data, original, instructions, text, look, transport, case, *, initial
+):
     """Self-contained two-sofa obligation with two competing follow-on positions."""
     from dataclasses import replace
     from types import SimpleNamespace
@@ -2636,6 +2670,8 @@ def _native_site(root, cap, data, original, instructions, text, look, transport,
     place("table", 0.0, 0.6)
     place("shelf", 2.9, 0.0)
     vis = tuple(assets)
+    if initial:
+        text += "\n" + json.dumps(dp.asset_rows(list(assets.values())))
     options = {h("a"): (0.0, -2.0), h("b"): (0.12, 2.0)}
     scene_record = scene.to_state_dict()
     frozen = RoomScene(None, root)
@@ -2695,6 +2731,7 @@ def _native_site(root, cap, data, original, instructions, text, look, transport,
             },
         }
     )
+    site = edit(site, config=OmegaConf.to_container(cfg))
     furniture = FurnitureTools(scene, manager, cfg)
     if case == "wrong":
         add = furniture.tools[f.ADD]
@@ -2705,6 +2742,25 @@ def _native_site(root, cap, data, original, instructions, text, look, transport,
             return json.dumps(r)
 
         furniture.tools[f.ADD] = replace(add, on_invoke_tool=wrong)
+    if case in ("partial", "reordered", "edited", "false_list"):
+        listing = furniture.tools["list_available_assets"]
+
+        async def partial(ctx, args):
+            reply = json.loads(await listing.on_invoke_tool(ctx, args))
+            if case == "partial":
+                reply["assets"].pop()
+                reply["count"] -= 1
+            elif case == "reordered":
+                reply["assets"].reverse()
+            elif case == "edited":
+                reply["assets"][0]["description"] = "unrelated"
+            else:
+                reply["success"] = False
+            return json.dumps(reply)
+
+        furniture.tools["list_available_assets"] = replace(
+            listing, on_invoke_tool=partial
+        )
     tools = [look, *furniture.tools.values()]
     intent = di.freeze_sdk_turn(
         designer_session.initial_messages(
@@ -3330,3 +3386,341 @@ def test_f2_receipt_precedes_delivery_in_funnel():
     assert [r["numerator"] for r in rows["rows"][:4]] == [1, 1, 0, None]
     assert rows["rows"][3]["denominator"] == 0
     assert rows["rows"][4]["denominator"] is None
+
+
+def _release_fixture(tree, plan, original, data, runtime, sent):
+    """Offline Python release rehearsal. No real credentials, sockets or service constructors."""
+    import importlib.util
+    import sys
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    import control
+    from scenesmith.agent_utils.asset_registry import AssetRegistry
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    _, _, FurnitureTools = _native_tools()
+    assert plan.job == job("fake") and original == "A seat near a table."
+    ctrl = tree / "control"
+    readers = ctrl / "readers"
+    readers.mkdir(parents=True)
+    src = Path(__file__).resolve().parents[2] / "control"
+    for name in ("d_native.py", "d_provider.py", "entry.sh"):
+        (ctrl / name).write_bytes((src / name).read_bytes())
+    (ctrl / "source.sha256").write_bytes(b"synthetic release only\n")
+    pins = []
+    for i in range(2):
+        code = (
+            "from offline_test_readers import blind\n"
+            "def read(blob,phase):\n"
+            f"    return blind[{i}](blob,phase).model_dump(exclude={{'reader'}})\n"
+        ).encode()
+        pins.append(digest(code))
+        (readers / (pins[-1] + ".py")).write_bytes(code)
+    audit = sources.Audit(
+        version="opsd.source.v1",
+        assignments=(plan.assignment.pin,),
+        protected_components=(h("covered"),),
+        protected_shells=(h("shell"),),
+        component_review=h("only synthetic"),
+        public_roles_verified=True,
+        fresh_geometry=True,
+        prior_ineligible=(),
+        graph=(),
+    )
+    (tree / "private" / "audit.json").write_bytes(audit.wire())
+    (tree / "private" / "inputs.json").write_bytes(data)
+    now = time.time_ns()
+    plan = edit(
+        plan,
+        readers=tuple(pins),
+        audit=audit.pin,
+        source=digest((ctrl / "source.sha256").read_bytes()),
+        entry=digest((ctrl / "entry.sh").read_bytes()),
+        driver=digest((ctrl / "d_native.py").read_bytes()),
+        provider=digest((ctrl / "d_provider.py").read_bytes()),
+        start_ns=now,
+        expiry_ns=now + 60 * 10**9,
+    )
+    _, a, g = cold_fixtures()
+    a = edit(a, deadline_ns=plan.expiry_ns)
+    key = Ed25519PrivateKey.generate()
+    (tree.parent / "pi_f2_ed25519.pub").open("xb").write(
+        key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    )
+    g = edit(
+        g,
+        plan=plan.pin,
+        allocation=a.pin,
+        signature_hex=key.sign(
+            f"{g.order}/{g.purpose}/{plan.pin}/{a.pin}".encode()
+        ).hex(),
+    )
+
+    def intake(self, root, roster, roots):
+        assert root == tree and self == audit and roster == (plan.assignment,)
+        assert roots == {plan.parent_u, plan.assignment.task.shell}
+        return {plan.assignment.pin: original}
+
+    stages = []
+
+    class Actor:
+        def __init__(self, cfg, logger):
+            self.cfg = cfg
+            reg = AssetRegistry()
+            self.asset_manager = SimpleNamespace(
+                registry=reg,
+                get_asset_by_id=reg.get,
+                list_available_assets=reg.list_all,
+            )
+
+        def _configure_furniture_safety_for_scene(self, text):
+            assert text == original
+            stages.append("test_actor")
+
+        def _synchronize_task_required_counts(self):
+            assert self.scene is not runtime.scene
+
+        def _create_designer_tools(self):
+            tools = FurnitureTools(self.scene, self.asset_manager, self.cfg)
+            return [runtime.tools[0], *tools.tools.values()]
+
+        def cleanup(self):
+            stages.append("cleanup")
+
+    original_client = httpx.AsyncClient.__init__
+
+    def offline(self, *args, **kwargs):
+        assert isinstance(runtime._transport, httpx.MockTransport)
+        kwargs["transport"] = runtime._transport
+        original_client(self, *args, **kwargs)
+
+    original_component = f.component
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(tree)
+        for name, obj in (("PLAN", plan), ("APPROVAL", g), ("ALLOCATION", a)):
+            (ctrl / (name + ".json")).write_bytes(obj.encode())
+            mp.setenv("PI_" + name + "_SHA", obj.pin)
+        for k, v in {
+            "ACP_JOB_UID": plan.job.job,
+            "ACP_WORKER_UID": plan.job.worker,
+            "PI_SOURCE_SHA": plan.source,
+            "PI_ENTRY_SHA": plan.entry,
+            "RELEASE_TREE": str(tree),
+        }.items():
+            mp.setenv(k, v)
+        mp.setattr(
+            sys,
+            "argv",
+            [
+                "offline",
+                "f1_d",
+                plan.job.run,
+                "control/PLAN.json",
+                "control/APPROVAL.json",
+                "control/ALLOCATION.json",
+            ],
+        )
+        mp.setattr(httpx.AsyncClient, "__init__", offline)
+        mp.setattr(sources.Audit, "intake", intake)
+        mp.setattr(f, "component", lambda a, domain: original_component(a, "synthetic"))
+        mp.setitem(
+            sys.modules,
+            "offline_test_readers",
+            SimpleNamespace(blind=tuple(runtime.readers.values())),
+        )
+        mp.setitem(
+            sys.modules,
+            "scenesmith.furniture_agents.stateful_furniture_agent",
+            SimpleNamespace(StatefulFurnitureAgent=Actor),
+        )
+        mp.setitem(
+            sys.modules,
+            "scenesmith.utils.logging",
+            SimpleNamespace(ConsoleLogger=lambda path: None),
+        )
+        for name in ("d_native", "d_provider"):
+            spec = importlib.util.spec_from_file_location(
+                "control." + name, ctrl / (name + ".py")
+            )
+            module = importlib.util.module_from_spec(spec)
+            mp.setitem(sys.modules, spec.name, module)
+            mp.setattr(control, name, module, raising=False)
+            spec.loader.exec_module(module)
+        first = e.main()
+        assert first == 0, (first, stages)
+        assert len(sent) == 4 and stages == ["test_actor", "cleanup"]
+        assert e.main() == 2 and len(sent) == 4 and stages == ["test_actor", "cleanup"]
+    out = tree / "outputs" / "scenersi" / plan.job.run
+    win = f.Window.decode((out / "private" / "window.json").read_bytes())
+    audit_out = json.loads((out / "review" / "audit.json").read_bytes())
+    assert win.source.domain == "synthetic" and audit_out["bank_writes"] == 0
+    assert {r.reader for r in win.traces[-1].delivery.reads} == set(pins)
+    return {
+        "synthetic": True,
+        "first": first,
+        "duplicate": 2,
+        "requests": len(sent),
+        "stages": stages,
+        "readers": pins,
+        "tools": [t.name for t in runtime.tools],
+        "window": win.pin,
+        "official": f.extract(win).status,
+        "writes": audit_out["bank_writes"],
+    }
+
+
+def test_f2_release_fixture(tmp_path):
+    pytest.importorskip("pydrake")
+    tree = tmp_path / "offline"
+    result = sdk_visit(
+        tree,
+        "base",
+        native=True,
+        sequence=("list", "look", "add"),
+        release=True,
+        asset_root=tree / "private",
+    )
+    assert result["official"] == "first_placement"
+
+
+def interval_matrix(root):
+    """Exercise a single native asset tree. Only the mock SDK answer order varies."""
+    from agents.exceptions import MaxTurnsExceeded, UserError
+
+    success = "FIRST_WRITE_SUCCESS"
+    official = "first_placement"
+    unknown = "UNKNOWN"
+    basic = "look list add"
+    scenarios = [
+        ("view_first", "base", basic, official, success),
+        ("list_first", "base", "list look add", official, success),
+        ("repeat_view", "base", "list look look add", unknown, success),
+        ("repeat_list", "base", "list look list add", unknown, success),
+        ("view_again", "base", "look list look add", unknown, success),
+        ("embedded", "initial", "look add", official, success),
+        *(
+            (k, k, basic, unknown, unknown)
+            for k in ("wrong", "missing", "back", "rebuild")
+        ),
+        ("harm", "harm", basic, None, "STOP_HARM"),
+        ("no_list", "base", "look add", None, "BLIND_WRITE"),
+        *(
+            (k, k, basic, None, "BLIND_WRITE")
+            for k in ("partial", "reordered", "edited", "false_list")
+        ),
+        ("first_failed", "new_view", "list look fail look add", unknown, unknown),
+        ("mixed", "base", "list look add+list", unknown, unknown),
+        ("different_view", "new_view", "list look look add", unknown, "CHANGED"),
+        ("finish", "base", "list look", unknown, "ENDED"),
+        ("exhaust", "base", "list look look look look look", None, "BUDGET"),
+    ]
+    rows = {}
+    before = None
+    for name, case, seq, formal, diag in scenarios:
+        tmp = root / name
+        private = tmp / "outputs" / "scenersi" / job("fake").run / "private"
+        row = {"steps": seq}
+        try:
+            cap, w, r = sdk_visit(
+                tmp, case, native=True, sequence=tuple(seq.split()), asset_root=root
+            )
+        except (ValueError, UserError, MaxTurnsExceeded) as err:
+            assert formal is None, (name, err)
+            interrupted = json.loads(
+                (private / "interval.interruption.json").read_bytes()
+            )
+            row.update(
+                official=None, parallel=interrupted["status"], error=type(err).__name__
+            )
+            assert not (private / "window.json").exists()
+            if diag == "BLIND_WRITE":
+                assert (
+                    interrupted["version"] == 0
+                    and interrupted["attempt"]["reason"] == diag
+                )
+        else:
+            assert formal is not None and w.source.domain == "synthetic"
+            assert cap.interval.eligible_for_training is False
+            row.update(
+                official=r.status,
+                parallel=cap.interval.status,
+                ready=cap.interval.first_ready,
+                attempted=cap.interval.attempted,
+            )
+            if diag == success:
+                t = w.traces[-1]
+                signature = (
+                    w.observations[-1].geometry,
+                    t.immediate.state,
+                    t.delivery.state,
+                    digest(t.receipts),
+                    t.immediate.instance_id,
+                )
+                before = before or signature
+                assert before == signature and signature[-1] == "sofa_1"
+                row["identity"] = signature
+            if name == "first_failed":
+                assert cap.interval.attempted == 2 and cap.trace_turns == [2, 4]
+                first, last = w.traces
+                assert (
+                    json.loads(json.loads(first.receipts)[0]["output"])["success"]
+                    is False
+                )
+                assert (
+                    not first.immediate and last.immediate.y == last.delivery.y == "1"
+                )
+                row["later_success_ignored"] = True
+            if name == "repeat_view":
+                t, last = w.traces
+                altered = []
+                for bad, idx in (
+                    (edit(t, origin="controller"), 3),
+                    (edit(t, receipts=last.receipts), 3),
+                    (t, 2),
+                ):
+                    out = f.first_attempt(
+                        edit(w, traces=(bad, last)),
+                        tuple(cap.trace_turns),
+                        tuple(cap.evidence[f"{k}.instant"] for k in cap.trace_turns),
+                        idx,
+                    )
+                    altered.append(out.status)
+                assert altered == [unknown] * 3
+                row["tamper_origin_receipts_first"] = altered
+        assert (row["official"], row["parallel"]) == (formal, diag), (name, row)
+        spans = []
+        for i, begin in enumerate(sorted(private.glob("*.begin"))):
+            start = json.loads(begin.read_bytes())
+            assert start["turn"] == i and start["request"] == digest(
+                (private / f"{i}.request").read_bytes()
+            )
+            assert start["spent_before"] == 10 * i
+            end = private / f"{i}.end"
+            close = json.loads(end.read_bytes()) if end.exists() else None
+            if close:
+                assert close["time_ns"] >= start["time_ns"] and close["spent"] == 10 * (
+                    i + 1
+                )
+                assert close["response"] == digest(
+                    (private / f"{i}.reply").read_bytes()
+                )
+                assert close["callbacks"] == [
+                    json.loads(x.read_bytes())["id"]
+                    for x in sorted(private.glob(f"{i}.*.callback"))
+                ]
+            spans.append({"begin": start, "end": close})
+        assert spans
+        row["timeline"] = spans
+        rows[name] = row
+    return rows
+
+
+def test_f2_native_interval(tmp_path):
+    pytest.importorskip("pydrake")
+    assert len(interval_matrix(tmp_path)) == 21

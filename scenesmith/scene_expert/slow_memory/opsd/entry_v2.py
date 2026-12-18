@@ -806,6 +806,13 @@ class ColdCapture:
         self.writes: list[f.Write] = []
         self.evidence: dict[str, str] = {}
         self.seal: str | None = None
+        self.inventory: bytes | None = None
+        self.catalog_calls: dict[str, str | None] = {}
+        self.disclosure: dict | None = None
+        self.attempt: dict | None = None
+        self.interval: f.Interval | None = None
+        self.incomplete: str | None = None
+        self.trace_turns: list[int] = []
         self.frames: dict[str, tuple[Snapshot, tuple[str, ...], int]] = {}
         self.failed_callback = False
         self.on_change = None
@@ -897,6 +904,130 @@ class ColdCapture:
         check(self.evidence.setdefault(name, pin) == pin, "evidence drift")
         return data
 
+    def _full_inventory(self, text: str) -> bool:
+        try:
+            data = f._read_json(text.encode())
+        except (ValueError, TypeError):
+            return False
+        if isinstance(data, dict):
+            if (
+                data.get("success") is not True
+                or type(data.get("count")) is not int
+                or not isinstance(data.get("assets"), list)
+                or data["count"] != len(data["assets"])
+            ):
+                return False
+            data = data["assets"]
+        return bool(data) and _wire(data) == self.inventory
+
+    def visible_catalog(self, raw: bytes) -> dict | None:
+        """Only a complete catalog in the actual outgoing messages can unlock ADD."""
+        proof = None
+        before_reply = True
+        linked = set()
+        for message in f._read_json(raw)["messages"]:
+            role = message["role"]
+            if role == "assistant":
+                before_reply = False
+                for call in message.get("tool_calls") or ():
+                    if call["function"]["name"] == "list_available_assets":
+                        linked.add(call["id"])
+            content = message.get("content")
+            if (
+                before_reply
+                and role in ("system", "developer", "user")
+                and isinstance(content, str)
+            ):
+                for line in content.splitlines():
+                    if line.lstrip().startswith(("[", "{")) and self._full_inventory(
+                        line
+                    ):
+                        proof = {"via": "initial", "sha256": digest(line.encode())}
+            if (
+                role == "tool"
+                and (cid := message["tool_call_id"]) in self.catalog_calls
+            ):
+                accepted = self.catalog_calls[cid]
+                if (
+                    cid not in linked
+                    or not accepted
+                    or not isinstance(content, str)
+                    or digest(content.encode()) != accepted
+                ):
+                    proof = None
+                else:
+                    proof = {"via": "tool", "call_id": cid, "sha256": accepted}
+        return proof
+
+    def record_attempt(self, reason: str, response: str) -> None:
+        """Pin the first attempted edit before executing it, including denied calls."""
+        if self.attempt is None:
+            self.attempt = {
+                "turn": len(self.requests) - 1,
+                "time_ns": time.time_ns(),
+                "reason": reason,
+                "response_sha256": response,
+                "callbacks_sha256": digest(_wire(self.calls)),
+            }
+            self._save("attempt.json", _wire(self.attempt))
+
+    def interrupt(self) -> None:
+        """Preserve an unfinished dispatch without manufacturing a successful window."""
+        status = "INCOMPLETE"
+        if self.halted:
+            status = "STOP_HARM"
+        elif self.attempt and self.attempt["reason"] == "BLIND_WRITE":
+            status = "BLIND_WRITE"
+        elif (
+            len(self.requests) >= self.plan.budget.calls
+            or self.spent >= self.plan.budget.tokens
+            or time.time_ns() >= self.deadline
+        ):
+            status = "BUDGET"
+        # Some SDK rejections occur before any callback. Account only for a
+        # response actually bound to the current request, never a prior turn.
+        outstanding = None
+        session = self.active
+        if session is not None and session.rid in self.requests:
+            from ...group_accounting import MUTATIONS
+
+            path = (
+                self.private
+                / "repair_wire"
+                / self.plan.assignment.task.case
+                / (session.rid + ".response.json")
+            )
+            if path.is_file():
+                reply = path.read_bytes()
+                if digest(reply) == session.previous:
+                    try:
+                        body = f._read_json(reply)
+                        proposal = body["choices"][0]["message"].get("tool_calls") or ()
+                        if any(
+                            call["function"]["name"] in MUTATIONS for call in proposal
+                        ):
+                            self.record_attempt("REJECTED", session.previous)
+                        tokens = body["usage"]["completion_tokens"]
+                        if type(tokens) is int and tokens >= 0:
+                            outstanding = {
+                                "response": session.previous,
+                                "tokens": tokens,
+                            }
+                    except (IndexError, KeyError, TypeError, ValueError):
+                        outstanding = None
+        self.incomplete = status
+        row = {
+            "status": status,
+            "requests": len(self.requests),
+            "attempt": self.attempt,
+            "time_ns": time.time_ns(),
+            "last_response": outstanding,
+            "completion_tokens": self.spent,
+            "callbacks": self.calls,
+            "version": self.history[-1].version if self.history else None,
+        }
+        self._save("interval.interruption.json", _wire(row))
+
     def _seal(self) -> None:
         """Read back the whole chain before allowing a completed window."""
         check(self.seal is None and self.evidence, "missing or sealed evidence")
@@ -978,6 +1109,25 @@ class ColdCapture:
             session.scene is not None and self.scene is session.scene,
             "scene replacement",
         )
+        self._save(
+            f"{k}.begin",
+            _wire(
+                {
+                    "turn": k,
+                    "time_ns": time.time_ns(),
+                    "request": digest(request),
+                    "request_id": session.rid,
+                    "version": current.version,
+                    "snapshot": current.pin,
+                    "catalog": self.disclosure,
+                    "live": session.live,
+                    "pre": obs.pin if obs else None,
+                    "ready": bool(obs and obs.eligible),
+                    "budget": self.plan.budget.model_dump(),
+                    "spent_before": self.spent,
+                }
+            ),
+        )
         self.pending = obs
         self.bound = None
         if obs is None:
@@ -1038,17 +1188,20 @@ class ColdCapture:
             self._save(
                 f"{len(self.requests) - 1}.{len(self.calls)}.callback", _wire(row)
             )
-            if (
-                self.pending is None
-                or self.pending.required_observation
-                or self.pending.current != self.pending.pre.scene_version
-            ):
-                from ...group_accounting import MUTATIONS
-
-                check(tool.name not in MUTATIONS, "unobserved mutation")
-            self.calls.append(row)
             from ...group_accounting import MUTATIONS
 
+            self.calls.append(row)
+            if tool.name in MUTATIONS:
+                blind = (
+                    self.pending is None
+                    or self.pending.required_observation
+                    or self.pending.current != self.pending.pre.scene_version
+                    or self.disclosure is None
+                )
+                self.record_attempt(
+                    "BLIND_WRITE" if blind else "ATTEMPT", self.active.previous
+                )
+                check(not blind, "unobserved mutation")
             before = self.snapshot()
             try:
                 result = await tool.on_invoke_tool(ctx, arguments)
@@ -1147,6 +1300,35 @@ class ColdCapture:
             {"tool_call_id": cid, "output": session.results[cid]} for cid in ids
         ]
         obs = self.pending
+        for row in self.calls:
+            if row["function"]["name"] == "list_available_assets":
+                cid = row["id"]
+                output = session.results[cid]
+                check(cid not in self.catalog_calls, "duplicate catalog call")
+                self.catalog_calls[cid] = (
+                    digest(output.encode())
+                    if _wire(proposed) == _wire(self.calls)
+                    and f._read_json(row["function"]["arguments"].encode()) == {}
+                    and isinstance(output, str)
+                    and output.lstrip().startswith("{")
+                    and self._full_inventory(output)
+                    else None
+                )
+        self._save(
+            f"{k}.end",
+            _wire(
+                {
+                    "turn": k,
+                    "time_ns": time.time_ns(),
+                    "version": self.history[-1].version,
+                    "response": digest(reply),
+                    "callbacks": ids,
+                    "receipts": digest(_wire(receipts)),
+                    "completion_tokens": tokens,
+                    "spent": self.spent,
+                }
+            ),
+        )
         if obs is None:
             self._save(f"{k}.receipts", _wire(receipts))
             check(
@@ -1185,6 +1367,7 @@ class ColdCapture:
                 and self.writes[-1].call_id == trace.execution(obs, final=False)[2],
                 "unexpected ADD effects",
             )
+        self.trace_turns.append(k)
         self.traces.append(trace)
         self.active = None
 
@@ -1227,12 +1410,18 @@ class ColdCapture:
                 ),
                 "broken journal",
             )
-            self._seal()
         now = time.time_ns()
         check(now < self.deadline or self.halted, "expired window")
         if not rows or self.halted:
+            self.incomplete = "STOP_HARM" if self.halted else "NO_OPPORTUNITY"
+            self._save(
+                "interval.json",
+                _wire({"status": self.incomplete, "attempt": self.attempt}),
+            )
+            if not self.halted:
+                self._seal()
             return None
-        return f.Window(
+        window = f.Window(
             source=f.component(
                 self.plan.assignment, "synthetic" if self.rehearsal else "open"
             ),
@@ -1241,6 +1430,15 @@ class ColdCapture:
             traces=tuple(rows),
             completed=now,
         )
+        self.interval = f.first_attempt(
+            window,
+            tuple(self.trace_turns),
+            tuple(self.evidence[f"{turn}.instant"] for turn in self.trace_turns),
+            self.attempt["turn"] if self.attempt else None,
+        )
+        self._save("interval.json", self.interval.encode())
+        self._seal()
+        return window
 
 
 def _pinned(path: Path, pin: str) -> bytes:
@@ -1282,6 +1480,9 @@ def _d_review(
         "trace.json": {
             "rejected": result.rejected if result else None,
             "observed_requests": len(capture.requests),
+            "first_attempt_diagnostic": capture.interval.status
+            if capture.interval
+            else capture.incomplete,
         },
         "run.log": status + "\n",
     }

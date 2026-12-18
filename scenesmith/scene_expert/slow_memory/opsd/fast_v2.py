@@ -866,3 +866,133 @@ def snapshot(window: Window, review: Review, review_pin: str) -> Bank:
     """Bind the approved event to its transferable role class."""
     card = freeze(window, review, review_pin)
     return Bank(version=VERSION, card=card, review=review_pin)
+
+
+class Interval(F1):
+    """A parallel count only. This type cannot become a card, review or grant."""
+
+    window: Hash
+    status: Literal[
+        "NO_OPPORTUNITY",
+        "STOP_HARM",
+        "UNKNOWN",
+        "CHANGED",
+        "ENDED",
+        "FIRST_WRITE_SUCCESS",
+    ]
+    first_ready: Nat | None
+    attempted: Nat | None
+    eligible_for_training: Literal[False] = False
+
+
+def first_attempt(
+    window: Window,
+    turns: tuple[int, ...],
+    immediate_pins: tuple[str, ...],
+    attempted: int | None,
+) -> Interval:
+    """Reconcile the sealed prefix, without altering the locked first-decision result."""
+    obs, traces = window.observations, window.traces
+    start = first(obs)
+    check(
+        len(obs) == len(traces) == len(turns) == len(immediate_pins)
+        and tuple(sorted(set(turns))) == turns,
+        "unbound interval",
+    )
+    opening = turns[start.pre.opportunity] if start else None
+
+    def report(status: str) -> Interval:
+        return Interval(
+            window=window.pin, status=status, first_ready=opening, attempted=attempted
+        )
+
+    if any(t.harm(o) for o, t in zip(obs, traces, strict=True)):
+        return report("STOP_HARM")
+    if not start:
+        return report("NO_OPPORTUNITY")
+
+    # Only time/history and opportunity ordinal may differ between read-only turns.
+    def frozen(o: Observation) -> bytes:
+        pre = o.pre.model_copy(
+            update={"opportunity": 0, "history_sha": start.pre.history_sha}
+        )
+        return o.model_copy(update={"pre": pre}).encode()
+
+    seen = set()
+    for i, (turn, o, t, pin) in enumerate(
+        zip(turns, obs, traces, immediate_pins, strict=True)
+    ):
+        if (
+            t.observation != o.pin
+            or o.pre.opportunity != i
+            or t.model_copy(update={"delivery": None, "subsequent": None}).pin != pin
+            or t.origin != "designer"
+            or t.dispatch != t.proposal
+            or not t.receipts
+        ):
+            return report("UNKNOWN")
+        calls = _read_json(t.proposal)
+        receipts = _read_json(t.receipts)
+        if (
+            not isinstance(calls, list)
+            or not isinstance(receipts, list)
+            or len(calls) != len(receipts)
+            or not all(isinstance(v, dict) for v in calls + receipts)
+        ):
+            return report("UNKNOWN")
+        if turn >= opening and (
+            not o.eligible
+            or frozen(o) != frozen(start)
+            or (turn > opening and turns[i - 1] + 1 != turn)
+        ):
+            return report("CHANGED")
+        if not calls:
+            return report("ENDED" if attempted is None else "UNKNOWN")
+        if len(calls) != 1:
+            return report("UNKNOWN")
+        call = calls[0]
+        receipt = receipts[0]
+        cid = call.get("id")
+        if (
+            not isinstance(cid, str)
+            or not cid
+            or cid in seen
+            or not isinstance(call.get("function"), dict)
+            or receipt.get("tool_call_id") != cid
+            or not receipt.get("output")
+        ):
+            return report("UNKNOWN")
+        seen.add(cid)
+        name = call["function"].get("name")
+        if name in (
+            "list_available_assets",
+            "get_current_scene_state",
+            "observe_scene",
+        ):
+            if (
+                turn == attempted
+                or t.immediate
+                or t.delivery
+                or t.subsequent is not None
+            ):
+                return report("UNKNOWN")
+            if name != "observe_scene":
+                value = receipt["output"]
+                if isinstance(value, str):
+                    try:
+                        value = _read_json(value.encode())
+                    except ValueError:
+                        return report("UNKNOWN")
+                if not isinstance(value, dict) or value.get("success") is not True:
+                    return report("UNKNOWN")
+            continue
+        if turn != attempted or turn < opening or name != ADD:
+            return report("UNKNOWN")
+        # A failed first ADD consumes the interval. Never scan for a later winner.
+        if t.action(o) and all(
+            frame.y == "1" and all(r.retained is True for r in frame.reads)
+            for frame in (t.immediate, t.delivery)
+        ):
+            return report("FIRST_WRITE_SUCCESS")
+        return report("UNKNOWN")
+    return report("ENDED" if attempted is None else "UNKNOWN")

@@ -105,6 +105,7 @@ class Bridge:
         self.pending: set[str] = set()
         self.missing = False
         capture.on_change = self.protect
+        capture.inventory = e._wire(runtime.inventory)
 
     def boundary(self, phase: str, identity: dict) -> None:
         """An incomplete native decision is never a candidate."""
@@ -129,11 +130,16 @@ class Bridge:
             == e._wire(row),
             "unbound application request",
         )
+        cap.disclosure = cap.visible_catalog(raw)
         obs = None
         if session.live:
             snap = cap.snapshot()
             obs = self.runtime.observe(
-                snap, session.observations[session.live], len(cap.traces)
+                snap,
+                session.observations[session.live],
+                len(cap.traces),
+                request=raw,
+                listed=cap.disclosure is not None,
             )
             check(obs is not None, "missing observation")
         cap.sent(session, obs, raw, row)
@@ -311,6 +317,7 @@ async def exercise(
                     )
         return deliveries
     except BaseException as exc:
+        cap.interrupt()
         cap._save(
             "interruption.json",
             e._wire(
