@@ -1587,3 +1587,160 @@ def test_full_reply_guards(processor_root: Path) -> None:
     assert tuple(branches) == allowed
     logging.info("REFUSED %s history row_limit context +/-1 prefix width overrun partial "
                  "tool_counterfactual=%s", list(changed), branches)
+
+
+def _native_input() -> tuple:
+    import base64
+    import os
+    from scenesmith.scene_expert.qwen4 import native_history as nh
+
+    raw_tools = Path(os.environ["WORKER_NATIVE_TOOLS"]).read_bytes()
+    # Frozen after constructing the SDK's 13 actual closures.
+    assert sha(raw_tools) == "b07ab262bfe24882a6d254045f69106ee1e18d3ce70669f8e8c69596c9f979d6"
+    src = _source(b"")
+    rows = [dict(id=name, name=name, description="Synthetic " + name, type="furniture",
+                 dimensions=dict(width=1, depth=1, height=1), scale_factor=1.0)
+            for name in ("desk", "chair", "lamp")]
+    messages = [dict(role="system", content="Design using the public tools."),
+                dict(role="user", content="Arrange the room after inspecting it.")]
+    for i, (name, result) in enumerate(zip(nh.CALLS, (
+        json.dumps(dict(success=True, assets=rows, count=3, message="Three assets.")),
+        "Two synthetic views of the same room."), strict=True)):
+        cid = "worker-read-" + str(i)
+        call = dict(id=cid, type="function", function=dict(name=name, arguments="{ }"))
+        messages.extend([dict(role="assistant", tool_calls=[call]),
+                         dict(role="tool", tool_call_id=cid, content=result)])
+    parts = [dict(type="image_url", image_url=dict(detail="auto",
+             url="data:image/png;base64," + base64.b64encode(im).decode())) for im in src.images]
+    messages.append(dict(role="user", content=parts))
+    wire = json.dumps(dict(messages=messages, tools=json.loads(raw_tools))).encode()
+    capture = nh.NativeInput(wire, sha(raw_tools), tuple(map(sha, src.images)))
+    empty, history = capture.project(src.control, src.card)
+    return capture, empty, history
+
+
+def test_native_history_controls(processor_root: Path, tmp_path: Path) -> None:
+    import logging
+    from scenesmith.scene_expert.qwen4 import designer_reply as dr, native_history as nh
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    root = processor_root
+    capture, empty, history = _native_input()
+    vocab = b.FrozenVocabulary(root)
+    with pytest.raises(ValueError, match="history order") as old:
+        dr.verify_context(empty, history, dr.TERMINAL.decode())
+    logging.info("BASELINE %s", old.value)
+    for label in ("order", "images", "call_id", "missing_observe", "changed_tools"):
+        data = json.loads(capture.wire)
+        m = data["messages"]
+        if label == "order":
+            m[2:6] = m[4:6] + m[2:4]
+        elif label == "images":
+            m[-1]["content"].reverse()
+        elif label == "call_id":
+            m[5]["tool_call_id"] = m[3]["tool_call_id"]
+        elif label == "missing_observe":
+            del m[4:6]
+        else:
+            data["tools"].pop()
+        with pytest.raises(ValueError) as failure:
+            replace(capture, wire=json.dumps(data).encode()).project(empty.control, empty.card)
+        logging.info("REFUSED %s %s", label, failure.value)
+    spec = nh.NativeReply(0, capture=capture)
+    names = spec.context(empty, history, dr.TERMINAL.decode())
+    decoder = dr.Decoder(spec, vocab, names, 5000, 128)
+    with pytest.raises(ValueError, match="offset") as bad:
+        decoder.step(4998, digest([]), np.zeros(rt.V, dtype=np.float32))
+    logging.info("REFUSED wrong_row %s", bad.value)
+    vectors = {"SINGLE_ADD": _RAW + dr.TERMINAL, "INCOMPLETE": _RAW[:-9],
+               "MULTI_CALL": _RAW + b"\n<tool_call>" + _RAW.split(b"<tool_call>")[1] + dr.TERMINAL,
+               "EXECUTOR_REWRITE": _RAW + dr.TERMINAL,
+               "READ_ONLY": b"<tool_call>\n<function=observe_scene>\n</function>\n</tool_call>" + dr.TERMINAL}
+    for label, raw in vectors.items():
+        raw = raw.replace(b"chair_01", b"chair")
+        assert spec.classify(raw, vocab.encode(raw.decode()), vocab, names,
+                             raw + b" " if label == "EXECUTOR_REWRITE" else None) == label
+        logging.info("FIXED %s %s", label, sha(raw))
+    p, _, m = b.prepare_views(root, empty, empty.pin())
+    # Independent no-slot projection, using only the two image markers from the native carrier.
+    projected = json.loads(empty.messages)
+    projected[-1]["content"] = projected[-1]["content"][1:]
+    template = (root/"tokenizer-compat/chat_template.jinja").read_bytes().removesuffix(b"\n")
+    reference, _ = render_jinja_template(conversations=[projected], tools=json.loads(empty.tools),
+        chat_template=template.decode(), add_generation_prompt=True, reasoning_effort="high",
+        preserve_thinking=True)
+    assert p.wire == reference[0].encode()
+    assert m.wire == p.wire[:p.byte_offset] + empty.card + p.wire[p.byte_offset:]
+    labels = spec.origins(vocab, p, empty)
+    assert len(labels) == len(p.prompt) and labels.count("image") == 4608
+    artifacts = {"sdk.json": capture.wire, "template-input.json": empty.messages,
+                 "student.txt": p.wire, "teacher.txt": m.wire}
+    for name, data in artifacts.items():
+        (tmp_path/name).write_bytes(data)
+    mapping = dict(source=empty.pin(), wire=sha(capture.wire), tools=capture.schema_sha,
+                   messages=[digest(v) for v in json.loads(capture.wire)["messages"]],
+                   history=history, images=capture.images, pixels=p.layout.pixels_sha,
+                   prompt=p.prompt, teacher_tokens=m.prompt, spans=[x.model_dump() for x in p.views],
+                   student_receipts=nh.receipt_ranges(vocab,p,empty),
+                   teacher_receipts=nh.receipt_ranges(vocab,m,empty), card=sha(empty.card))
+    (tmp_path/"mapping.json").write_text(json.dumps(mapping))
+    logging.info("MAPPING source=%s prefix=%d teacher=%d", empty.pin(), len(p.prompt), len(m.prompt))
+
+
+@pytest.mark.parametrize("seed,limit", [(i, 192) for i in range(16)] + [(16, 10)])
+def test_native_history_draw(processor_root: Path, tmp_path: Path, seed: int, limit: int) -> None:
+    import logging
+    import os
+    import sqlite3
+    from scenesmith.scene_expert.qwen4 import native_history as nh, tensor_reader as tr
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Recorder
+
+    root = processor_root
+    model = tr.TinyAttention()
+    runtime = tr.fingerprint(model)
+    plan, grant, _, _ = _full_case(runtime, seed)
+    capture, empty, history = _native_input()
+    spec = nh.NativeReply(seed, capture=capture)
+    receiver = grant.receiver.model_copy(update={"tools": sha(empty.tools)})
+    grant = grant.model_copy(update={"receiver": receiver, "donor_tools": receiver.tools})
+    plan = plan.model_copy(update=dict(source=empty.pin(), input_pin=sha(capture.wire),
+        job=digest(["synthetic-native-replica",seed,limit]), grant=grant.pin(), history=history,
+        sampling_sha=spec.pin(), max_tokens=limit))
+    path = tmp_path/"native.db"
+    args = path, root, plan, grant, empty, spec
+    with Recorder(*args) as book:
+        reader = tr.TensorReader(root, model, book, empty.card, spec)
+        result = None
+        try:
+            result = ro.collect(root, plan, plan.pin(), empty, grant, reader, book)
+            label = "SINGLE_ADD"
+        except ValueError as exc:
+            if not str(exc).startswith("native outcome "):
+                raise
+            label = str(exc).removeprefix("native outcome ")
+    with Recorder(*args) as restart:
+        assert not restart.claim(plan.key())
+    assert not model.head._forward_hooks and all(not c.count_nonzero() for c in reader.caches)
+    with sqlite3.connect(path) as db:
+        raw, pin, pid = db.execute("SELECT raw,pin,pid FROM evidence WHERE kind='native_attempt'").fetchone()
+    reply, trace, origins, outcome = json.loads(raw)
+    assert pid == book.pid != os.getpid() and pin == digest([reply, trace, origins, outcome])
+    assert outcome == label
+    n = len(origins)
+    assert [row[0] for row in trace] == list(range(n-1,n-1+len(trace)))
+    assert reader.vocab.decode(tuple(row[1] for row in trace)) == reply.encode()
+    paired = []
+    if result:
+        s, t = result.pairs
+        assert s.trace.wire[:s.trace.byte_offset] + empty.card + s.trace.wire[s.trace.byte_offset:] == t.trace.wire
+        for i, sr, teacher in zip(s.identity.mask(), s.rows, t.rows, strict=True):
+            assert trace[i][3] > 1 and sr.causal == n+i-1 and teacher.causal == len(t.trace.prompt)+i-1
+            assert trace[i][4] == sha(sr.incremental.tobytes()) == sha(sr.forced.tobytes())
+            assert np.array_equal(teacher.incremental, teacher.forced)
+            paired.append([i,trace[i][1],sr.causal,teacher.causal,trace[i][4],sha(teacher.forced.tobytes())])
+    record = dict(seed=seed,limit=limit,kind=label,plan=plan.pin(),sample=sha(capture.wire),
+                  runtime=runtime,key=plan.key(),source=empty.pin(),pid=pid,inference=os.getpid(),
+                  reply=reply,reply_sha=sha(reply.encode()),paired=paired,trace=trace,
+                  prefix=n,teacher_prefix=len(t.trace.prompt) if result else None,restart_refused=True)
+    (tmp_path/"rows.json").write_text(json.dumps(record))
+    logging.info("NATIVE seed=%s limit=%s kind=%s rows=%s reply=%s",seed,limit,label,len(paired),reply)

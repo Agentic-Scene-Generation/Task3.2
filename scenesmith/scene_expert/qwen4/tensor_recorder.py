@@ -18,7 +18,8 @@ import numpy as np
 
 from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
-from .designer_reply import Decoder, FullReply, input_origins, verify_context
+from .designer_reply import Decoder, FullReply
+from .native_history import NativeReply
 
 
 @dataclass(frozen=True)
@@ -91,9 +92,9 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                         and prompt.images == empty.images and prompt.wire == view.wire
                         and prompt.request == digest([plan.pin(), "draw", ro._layout(view)]),
                         "invalid full request")
-                names = verify_context(empty, plan.history, plan.terminal)
+                names = slot.context(empty, plan.history, plan.terminal)
                 vocab = b.FrozenVocabulary(root)
-                origins = input_origins(vocab, view, empty.registry)
+                origins = slot.origins(vocab, view, empty)
                 decoder = Decoder(slot, vocab, names, len(view.prompt), plan.max_tokens)
                 pipe.send(True)
                 continue
@@ -102,6 +103,14 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                 require(decoder is not None and drawn is None, "generation state")
                 row, = _rows(blobs)
                 token, done = decoder.step(position, prefix_pin, row)
+                if isinstance(slot, NativeReply) and (done or len(decoder.ids) == decoder.limit):
+                    partial = vocab.decode(tuple(decoder.ids))
+                    label = slot.classify(partial, tuple(decoder.ids), vocab, names)
+                    event = [partial.decode(), decoder.trace, origins, label]
+                    with db:
+                        save(prompt.request + "-attempt", "native_attempt", digest(event),
+                             json.dumps(event, separators=(",", ":")))
+                    require(label == "SINGLE_ADD", "native outcome " + label)
                 if not done:
                     pipe.send((token, None))
                     continue

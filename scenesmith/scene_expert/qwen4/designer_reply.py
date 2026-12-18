@@ -27,6 +27,16 @@ class FullReply:
     seed: int
     max_selected: int = 16
 
+    def context(self, source: b.FrozenSource, history: tuple, terminal: str) -> tuple[str, ...]:
+        return verify_context(source, history, terminal)
+
+    def origins(self, vocab: b.FrozenVocabulary, view: b.Expansion,
+                source: b.FrozenSource) -> tuple[str, ...]:
+        return input_origins(vocab, view, source.registry)
+
+    def choices(self, vocab: b.FrozenVocabulary, names: tuple[str, ...]) -> Generator[Choice, int, str]:
+        return grammar(vocab, names)
+
     def pin(self) -> str:
         """Bind the grammar, seed and per-pass row budget before sampling."""
         require(type(self.seed) is int and type(self.max_selected) is int
@@ -76,28 +86,29 @@ def input_origins(vocab: b.FrozenVocabulary, view: b.Expansion, registry: bytes)
 Choice = tuple[str, tuple[int, ...]]
 
 
+def choose(vocab: b.FrozenVocabulary, field: str, variants: Iterable[str]) -> Generator[Choice, int, str]:
+    paths = [(vocab.encode(value), value) for value in variants]
+    while paths and paths[0][0]:
+        require(all(ids for ids, _ in paths), "ambiguous boundary")
+        allowed = tuple(sorted({ids[0] for ids, _ in paths}))
+        token = yield field, allowed
+        paths = [(ids[1:], value) for ids, value in paths if ids[0] == token]
+    require(len(paths) == 1 and not paths[0][0], "invalid grammar choice")
+    return paths[0][1]
+
+
 def grammar(vocab: b.FrozenVocabulary, names: tuple[str, ...]) -> Generator[Choice, int, str]:
     """Advance a prefix tree one token at a time. A singleton is never a model choice."""
-    def choose(field: str, variants: Iterable[str]) -> Generator[Choice, int, str]:
-        paths = [(vocab.encode(value), value) for value in variants]
-        while paths and paths[0][0]:
-            require(all(ids for ids, _ in paths), "ambiguous boundary")
-            allowed = tuple(sorted({ids[0] for ids, _ in paths}))
-            token = yield field, allowed
-            paths = [(ids[1:], value) for ids, value in paths if ids[0] == token]
-        require(len(paths) == 1 and not paths[0][0], "invalid grammar choice")
-        return paths[0][1]
-
-    header = yield from choose("tool", ("</think>\n<tool_call>\n<function=" + t + ">\n"
+    header = yield from choose(vocab, "tool", ("</think>\n<tool_call>\n<function=" + t + ">\n"
                                         for t in TOOLS))
     if header.endswith("=" + ADD + ">\n"):
         for field, values in (("asset_id", names), ("x", range(-9, 10)),
                               ("y", range(-9, 10)), ("yaw", range(360))):
-            yield from choose("syntax", [f"<parameter={field}>\n"])
-            yield from choose("asset" if field == "asset_id" else field,
+            yield from choose(vocab, "syntax", [f"<parameter={field}>\n"])
+            yield from choose(vocab, "asset" if field == "asset_id" else field,
                               (str(v) + "\n" for v in values))
-            yield from choose("syntax", ["</parameter>\n"])
-    yield from choose("syntax", ["</function>\n</tool_call>" + TERMINAL.decode()])
+            yield from choose(vocab, "syntax", ["</parameter>\n"])
+    yield from choose(vocab, "syntax", ["</function>\n</tool_call>" + TERMINAL.decode()])
     return header
 
 
@@ -110,7 +121,7 @@ class Decoder:
         self.vocab = vocab
         self.length, self.limit = length, limit
         self.random = random.Random(spec.seed)
-        self.stream = grammar(vocab, names)
+        self.stream = spec.choices(vocab, names)
         self.pending = next(self.stream)
         self.ids: list[int] = []
         self.trace: list[tuple] = []
