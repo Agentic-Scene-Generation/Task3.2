@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from scenesmith.scene_expert.astra import initial_v2 as b
 from scenesmith.scene_expert.memory import experience_v2 as public
+from scenesmith.scene_expert.memory import retention_geometry as geo
 from scenesmith.scene_expert.memory.experience_v2 import (
     VERSION,
     Record,
@@ -1760,3 +1761,396 @@ def test_recheck_bank_redirect_fails_closed(
         with pytest.raises(ValueError, match="bank redirect"):
             put(bank, window())
     assert not bank.path.exists() or not list(bank.path.iterdir())
+
+
+# F2: public, invented competing groups. No scenario files or provider traffic.
+def _rect(key: str, size: geo.Size, pose: public.Pose) -> geo.Box:
+    return geo.Box(
+        key=key, asset="asset." + key, size=size, pose=pose, z=0, roll=0, pitch=0
+    )
+
+
+def public_layout() -> geo.Layout:
+    """Freeze one complete two-piece alternative on each side of an empty bay."""
+    groups = tuple(
+        (
+            _rect("seat", (0.75, 0.75), (x, 2.5, 0)),
+            _rect("table", (0.5, 0.5), (x, 3.5, 0)),
+        )
+        for x in (3.0, 6.75)
+    )
+    return geo.Layout(
+        reader="upright-rect.v1",
+        pre_sha=h("invented workshop pre"),
+        frame_sha=h("local workshop frame"),
+        obligation_sha=h("one seat and matching table in the same bay"),
+        room=(8.0, 6.0),
+        fixed=(_rect("rack", (1.0, 0.5), (4.0, 0.5, 0)),),
+        openings=(_rect("door", (1.25, 2.0), (0.625, 2.5, 0)),),
+        passages=(_rect("aisle", (8.0, 1.0), (4.0, 5.0, 0)),),
+        target=geo.Part(key="bench", asset="asset.bench", size=(2.0, 0.5)),
+        required=tuple(b.part for b in groups[0]),
+        candidates=groups,
+    )
+
+
+def _snapshot(layout: geo.Layout, pose: public.Pose) -> geo.Snapshot:
+    bench = _rect("bench", (2.0, 0.5), pose)
+    return geo.Snapshot(
+        layout_sha=layout.pin,
+        state_sha=h(layout.encode() + bench.encode()),
+        subject_id=bench.key,
+        instances=(*layout.fixed, bench),
+    )
+
+
+def _execution(
+    layout: geo.Layout,
+    arm: geo.Arm,
+    pose: public.Pose,
+    offset: public.Pose,
+    *,
+    motion: str = "xy_yaw",
+) -> geo.Execution:
+    x, y, yaw = pose
+    dx, dy, da = offset
+    tried = (x + dx, y + dy, yaw + da)
+    state = _snapshot(layout, pose if motion.startswith("fallback") else tried)
+    safe = geo.Guards(
+        collision=True,
+        support=True,
+        passage=True,
+        quantity=True,
+        constraints=True,
+        target_retained=True,
+    )
+    return geo.Execution(
+        arm=arm,
+        receipt_sha=h(arm.encode() + state.encode()),
+        proposal=pose,
+        yaw_explicit=True,
+        attempted=tried,
+        motion=motion,
+        immediate=state,
+        delivery=state,
+        now=safe,
+        final=safe,
+    )
+
+
+def public_perturbations(layout: geo.Layout) -> dict[str, tuple[geo.Execution, ...]]:
+    """Public NPZM vectors. All dimensional quantities are invented here."""
+
+    def quartet(
+        p: float = 3.0, z: float = 2.5, m: float = 4.75
+    ) -> tuple[geo.Execution, ...]:
+        return (
+            _execution(layout, "N", (2.875, 2.5, 0), (0.0625, 0, 0)),
+            _execution(layout, "P", (p, 2.5, 0), (0.015625, 0.03125, 0.5)),
+            _execution(layout, "Z", (z, 2.5, 0), (-0.015625, -0.03125, -0.5)),
+            _execution(layout, "M", (m, 2.5, 0), (0.0078125, -0.015625, 1.0)),
+        )
+
+    base = quartet()
+
+    def replace_m(
+        pose: public.Pose, noise: public.Pose, **kw: str
+    ) -> tuple[geo.Execution, ...]:
+        return (*base[:3], _execution(layout, "M", pose, noise, **kw))
+
+    turn = tuple(
+        _execution(layout, name, (4.25, 2.5, yaw), (0, 0, delta))
+        for name, yaw, delta in (
+            ("N", 0, -1),
+            ("P", 359, 2),
+            ("Z", 0, 1),
+            ("M", 90, -2),
+        )
+    )
+    return {
+        "stable": base,
+        "rotation": turn,
+        "wall_fallback": replace_m(
+            (7.734375, 1.25, 90), (0, 0, -2), motion="fallback_bounds"
+        ),
+        "opening_fallback": replace_m(
+            (2.28125, 2.5, 0), (-0.0625, 0, 0), motion="fallback_opening"
+        ),
+        "tie": quartet(m=3.5),
+        "tie_z": quartet(z=4.875),
+        "exchange": quartet(m=6.5),
+        "flip": quartet(p=4.34375, m=5.34375),
+        "finite_only": (
+            _execution(layout, "N", (2.875, 2.5, 0), (0.0234375, 0, 0)),
+            _execution(layout, "P", (3.0, 2.5, 0), (0, 0, 4)),
+            *quartet(m=5.34375)[2:],
+        ),
+        "joint": replace_m((4.75, 2.75, 0), (0, 0, 0)),
+        "unsafe_trial": quartet(p=2.25, z=2.375),
+    }
+
+
+def _members(layout: geo.Layout) -> tuple[str, str]:
+    # Recover west/east identifiers from one-candidate registrations.
+    return tuple(
+        change(layout, candidates=(group,)).witnesses.members[0]
+        for group in layout.candidates
+    )
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("stable", "STABLE_LOCAL"),
+        ("rotation", "STABLE_LOCAL"),
+        ("wall_fallback", "FALLBACK"),
+        ("opening_fallback", "FALLBACK"),
+        ("tie", "NO_GAIN"),
+        ("tie_z", "NO_GAIN"),
+        ("exchange", "NO_GAIN"),
+        ("flip", "UNSTABLE"),
+        ("finite_only", "STABLE_LOCAL"),
+        ("joint", "JOINT_OR_IMPLICIT"),
+        ("unsafe_trial", "UNSTABLE"),
+    ],
+)
+def test_geometry_shadow(case: str, expected: str) -> None:
+    layout = public_layout()
+    arms = public_perturbations(layout)[case]
+    result = geo.shadow(layout, arms)
+    assert (result.status, result.decision) == (expected, "NO_UPDATE")
+    assert result == geo.Diagnostic.decode(result.encode())
+    assert len(result.trials) <= 5
+    assert all(r.safe for r in result.observed.rows)
+    west, east = _members(layout)
+    if case == "finite_only":
+        # A joint perturbation unseen in E can remove the entire advantage
+        # even inside the coordinate-wise ranges. Keep this outside shadow().
+        offset = (0.0234375, 0, 4)
+        assert offset not in {r.residual for r in result.trials}
+        corner = tuple(_execution(layout, e.arm, e.proposal, offset) for e in arms)
+        probe = geo.shadow(layout, corner)
+        assert probe.status == "NO_GAIN"
+        assert probe.observed.rows[3].slots == {west}
+        assert probe.observed.rows[1].slots == {east}
+        assert probe.observed.comparisons[0].relation == "incomparable"
+    if case in ("stable", "rotation"):
+        assert all(t.strict for t in (*result.trials, result.observed))
+        assert result.observed.rows[-1].slots == {west, east}
+        assert all(
+            t.rows[1].slots == t.rows[2].slots == {east}
+            for t in (*result.trials, result.observed)
+        )
+        if case == "stable":
+            assert not result.field_sets_equal and len(result.trials) == 5
+        else:
+            assert result.field_sets_equal
+            assert [t.residual[2] for t in result.trials] == [0, -1, 2, 1, -2]
+    if case == "flip":
+        assert result.observed.strict and result.trials[0].strict
+        bad = next(t for t in result.trials if t.residual == (0.0625, 0.0, 0.0))
+        assert bad.rows[-1].slots == {west} and bad.rows[1].slots == {west, east}
+        assert bad.comparisons[0].relation == "subset"
+        assert bad.comparisons[0].lost == (east,)
+        assert bad.comparisons[1].relation == "incomparable"
+    if case == "exchange":
+        assert all(
+            (d.gained, d.lost) == ((west,), (east,))
+            for d in result.observed.comparisons
+        )
+    if case.endswith("fallback"):
+        assert not result.trials
+        kind = "bounds" if case == "wall_fallback" else "opening"
+        assert {m.kind for m in result.attempted_checks[-1] if m.metres < 0} == {kind}
+    if case == "unsafe_trial":
+        assert result.observed.strict
+        assert any(t.rows[1].slots is None for t in result.trials)
+        assert any(t.comparisons[0].relation == "unknown" for t in result.trials)
+
+
+def test_geometry_group_requires_second_part_and_known_post_state() -> None:
+    layout = public_layout()
+    snap = _snapshot(layout, (3.0, 3.5, 0))
+    reading = geo.read_geometry(layout, snap)
+    assert reading.slots == {_members(layout)[1]}
+    assert {m.subject for r in reading.options for m in r.checks if m.metres < 0} == {
+        "table"
+    }
+    extra = _rect("lamp", (0.25, 0.25), (6.75, 2.5, 0))
+    more = change(
+        snap, instances=(extra, *reversed(snap.instances)), state_sha=h("later")
+    )
+    with pytest.raises(ValueError, match="delta"):
+        geo.read_geometry(layout, more)
+    assert geo.read_geometry(layout, more, additions=(extra,)).slots == frozenset()
+    assert (
+        geo.read_geometry(
+            layout, change(snap, instances=tuple(reversed(snap.instances)))
+        )
+        == reading
+    )
+
+
+@pytest.mark.parametrize(
+    "pose,kind",
+    [
+        ((7.5, 1.25, 0), "bounds"),
+        ((2.0, 2.5, 0), "opening"),
+        ((4.0, 5.0, 0), "passage"),
+        ((4.0, 0.5, 0), "collision"),
+    ],
+)
+def test_geometry_invalid_pose_not_an_empty_control(
+    pose: public.Pose, kind: str
+) -> None:
+    layout = public_layout()
+    reading = geo.read_geometry(layout, _snapshot(layout, pose))
+    assert reading.slots is None
+    assert {m.kind for m in reading.checks if m.metres < 0} == {kind}
+
+
+def test_geometry_quarter_turn_contact_and_separating_axis() -> None:
+    layout = public_layout()
+    for yaw in (90, -90, 450):
+        assert geo.read_geometry(layout, _snapshot(layout, (7.75, 1.25, yaw))).safe
+    # Upper-right AABB corner overlaps the seat. The rotated bench does not.
+    read = geo.read_geometry(layout, _snapshot(layout, (4.0, 1.75, 45)))
+    assert read.slots == set(layout.witnesses.members)
+    assert (
+        _members(layout)[0]
+        not in geo.read_geometry(layout, _snapshot(layout, (4.0, 1.75, -45))).slots
+    )
+
+
+def test_geometry_frozen_inventory() -> None:
+    layout = public_layout()
+    assert geo.Layout.decode(layout.encode()) == layout
+    west, east = layout.candidates
+    wrap = (change(west[0], pose=(3.0, 2.5, 360.0)), west[1])
+    many = change(layout, candidates=(west, wrap, east))
+    assert (many.witnesses.generated, many.witnesses.unique) == (3, 2)
+    assert many.witnesses.members == layout.witnesses.members
+    with pytest.raises(ValueError, match="drift"):
+        geo.read_geometry(many, _snapshot(layout, (4.0, 2.5, 0)))
+    for bad in (
+        (),
+        (west[:1],),
+        ((west[0], east[0]),),
+        ((west[0], change(west[1], pose=west[0].pose)),),
+    ):
+        with pytest.raises(ValueError):
+            change(layout, candidates=bad)
+    with pytest.raises(ValueError, match="tilt"):
+        change(west[1], pitch=0.1)
+    with pytest.raises(ValueError, match="plane"):
+        change(west[0], z=0.1)
+
+
+def test_geometry_unbound_instance_rejected() -> None:
+    layout = public_layout()
+    snap = _snapshot(layout, (4.0, 2.5, 0))
+    fixed, placed = snap.instances
+    for wrong in (
+        (placed,),
+        (fixed, placed, placed),
+        (fixed, change(placed, asset="other")),
+        (fixed, change(placed, size=(0.25, 0.5))),
+        (change(fixed, pose=(5.0, 5.0, 0)), placed),
+    ):
+        with pytest.raises(ValueError):
+            geo.read_geometry(layout, change(snap, instances=wrong))
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "replay",
+        "controller",
+        "unknown",
+        "unobserved",
+        "missing",
+        "rebound",
+        "inconsistent_state",
+        "lie_about_fallback",
+        "lie_about_attempt",
+        "omitted",
+    ],
+)
+def test_geometry_unsafe_attribution_never_survives(defect: str) -> None:
+    layout = public_layout()
+    n, p, z, m = public_perturbations(layout)["stable"]
+    bad = {
+        "replay": change(m, receipt_sha=p.receipt_sha),
+        "controller": change(m, motion="controller"),
+        "unknown": change(m, motion="unknown"),
+        "unobserved": change(m, now=change(m.now, support=None)),
+        "missing": change(m, delivery=None, final=None),
+        "rebound": change(m, delivery=p.delivery),
+        "inconsistent_state": change(
+            m, immediate=change(m.immediate, state_sha=n.immediate.state_sha)
+        ),
+        "lie_about_fallback": change(m, motion="fallback_opening"),
+        "lie_about_attempt": change(m, attempted=m.proposal),
+        "omitted": change(m, yaw_explicit=False, proposal=(4.75, 2.5, 2)),
+    }[defect]
+    assert geo.shadow(layout, (n, p, z, bad)).status == "UNKNOWN"
+    harmed = change(n, now=change(n.now, quantity=False))
+    assert geo.shadow(layout, (harmed, p, z, bad)).status == "STOP_HARM"
+
+
+def test_geometry_runtime_subject_and_delivery_identity() -> None:
+    layout = public_layout()
+    n, p, z, m = public_perturbations(layout)["stable"]
+    fixed, placed = m.immediate.instances
+    new = change(
+        m.immediate,
+        state_sha=h("runtime"),
+        subject_id="new.id",
+        instances=(change(placed, key="new.id"), fixed),
+    )
+    before = geo.read_geometry(layout, m.immediate)
+    after = geo.read_geometry(layout, new)
+    assert (before.pose, before.slots) == (after.pose, after.slots)
+    # The geometry is unchanged, but the evidence must retain the actual ID.
+    assert {r.subject for r in after.checks} == {"new.id"}
+    assert all(any(row.against == "new.id" for row in o.checks) for o in after.options)
+    assert before.encode().replace(b'"bench"', b'"new.id"') == after.encode()
+    with pytest.raises(ValueError, match="wrong target"):
+        geo.read_geometry(layout, change(new, subject_id="unseen"))
+    swapped = geo.shadow(layout, (n, p, z, change(m, delivery=new)))
+    assert swapped.status == "UNKNOWN" and "M.instance_changed" in swapped.issues
+    renamed = geo.shadow(layout, (n, p, z, change(m, immediate=new, delivery=new)))
+    assert renamed.status == "UNKNOWN" and "unmatched_instance" in renamed.issues
+    moved = change(m, delivery=_snapshot(layout, (4.75, 5.0, 0)))
+    assert geo.shadow(layout, (n, p, z, moved)).status == "STOP_HARM"
+
+
+def test_geometry_implicit_yaw_unknown_origin_and_protected_harm() -> None:
+    layout = public_layout()
+    n, p, z, m = public_perturbations(layout)["rotation"]
+    assert (
+        geo.shadow(layout, (n, p, change(z, yaw_explicit=False), m)).status
+        == "JOINT_OR_IMPLICIT"
+    )
+    assert (
+        geo.shadow(
+            layout, (n, p, z, change(m, final=change(m.final, passage=False)))
+        ).status
+        == "STOP_HARM"
+    )
+    with pytest.raises(ValueError, match="NPZM"):
+        geo.shadow(layout, (p, n, z, m))
+
+
+def test_geometry_recomputed_no_noise_and_zero_slot_case() -> None:
+    layout = public_layout()
+    rows = public_perturbations(layout)["stable"]
+    zero = tuple(_execution(layout, e.arm, e.proposal, (0, 0, 0)) for e in rows)
+    result = geo.shadow(layout, zero)
+    assert len(result.trials) == 1 and result.field_sets_equal
+    assert result.status == "STABLE_LOCAL" and result.decision == "NO_UPDATE"
+    narrowed = change(layout, candidates=(layout.candidates[0],))
+    assert (
+        geo.read_geometry(narrowed, _snapshot(narrowed, (3.0, 2.5, 0))).slots
+        == frozenset()
+    )
