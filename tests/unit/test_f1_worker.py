@@ -14,6 +14,7 @@ import pytest
 from scenesmith.scene_expert.qwen4 import add_gate as g
 from scenesmith.scene_expert.qwen4 import decision_spans as ds
 from scenesmith.scene_expert.qwen4 import bf16_runtime as rt
+from scenesmith.scene_expert.qwen4 import bf16_readonly as ro
 from scenesmith.scene_expert.qwen4 import binding_v2 as b, native_score_v2 as n
 from scenesmith.scene_expert.qwen4.contract import digest, sha
 from scenesmith.scene_expert.qwen4.score_adapter import TOKENIZER
@@ -905,3 +906,229 @@ def test_frozen_pair(processor_root: Path) -> None:
         altered = teacher.trace.model_copy(update={"layout": layout.model_copy(update=change)})
         with pytest.raises(ValueError, match="grid, mask or reply"):
             score(student, replace(teacher, trace=altered))
+
+
+# Worker revision 02. The recorder and scorer below operate only on self-made inputs.
+def test_readonly_freeze() -> None:
+    row = np.zeros(n.V, dtype=np.float32)
+    frozen, = ro._freeze_rows((row,))
+    row[0] = 77
+    assert frozen[0] == 0
+    with pytest.raises(ValueError):
+        frozen.setflags(write=True)
+    for bad in (row[:20], row.astype(np.float16), row + np.float32(np.nan)):
+        with pytest.raises(ValueError, match="raw FP32"):
+            ro._freeze_rows((bad,))
+
+
+class _Ledger:
+    def __init__(self) -> None:
+        self.time = 101
+        self.keys = set()
+        self.records = {}
+
+    def now(self) -> int:
+        return self.time
+
+    def claim(self, key: str) -> bool:
+        if key in self.keys:
+            return False
+        self.keys.add(key)
+        return True
+
+    def receipt(self, request: str) -> str:
+        return self.records.get(request, "")
+
+
+class _Reader:
+    def __init__(self, root: Path, index: int, precision: str) -> None:
+        src = _source(_RAW, index)
+        messages = json.loads(src.messages)
+        messages[-1]["content"][-3]["text"] = (
+            _REG.decode() + "\nCheck the public obligations, geometry, support, collisions "
+            "and access; reobserve after a change.\n"
+        )
+        self.src = replace(src, messages=json.dumps(messages).encode())
+        self.empty = replace(self.src, reply=b"")
+        self.vocab = b.FrozenVocabulary(root)
+        ids = self.vocab.encode(_RAW.decode())
+        self.ctx = _identity(raw=_RAW, pieces=self.vocab.recover(ids, _RAW), reply_ids=ids,
+                             registry_sha=sha(_REG), assets=_NAMES, processor_sha=rt.PROCESSOR_PIN)
+        self.grant, self.read = _receipts(self.ctx, self.src, precision)
+        self.plan = ro.Reservation(
+            purpose="synthetic-R", job=sha(b"job"), input_pin=sha(b"input"),
+            source=self.empty.pin(), grant=self.grant.pin(), controller=sha(b"controller"),
+            start=100, expiry=110, max_tokens=128, prior_proposals=(sha(b"old"),),
+            current=1, terminal="", family_sha=self.ctx.family_sha,
+            parent_house_sha=self.ctx.parent_house_sha, turn=self.ctx.turn,
+            library_sha=self.ctx.library_sha, state_sha=self.ctx.state_sha,
+            budget_sha=self.ctx.budget_sha, instance_sha=self.ctx.instance_sha,
+            sampling_sha=self.ctx.sampling_sha, history=self.ctx.history,
+        )
+        self.before = b.prepare_views(root, self.empty, self.plan.source)
+        self.after = b.rebuild_views(root, self.src, self.src.pin())
+        self.root = root
+        self.reset()
+
+    def reset(self, fault: str = "") -> None:
+        self.fault = fault
+        self.calls = []
+        self.book = _Ledger()
+        self.previous = None
+
+    def run(self, **changes: object) -> ro.Result:
+        plan = self.plan.model_copy(update=changes)
+        return ro.collect(self.root, plan, plan.pin(), self.empty, self.grant, self, self.book)
+
+    def draw(self, prompt: ro.Prompt, sampling: str, limit: int) -> ro.Draw:
+        self.calls.append("draw")
+        assert prompt.wire == self.before[0].wire and prompt.images == self.src.images
+        assert not any(card in prompt.wire for card in (JOINT, ACCESS, *_CONTROL))
+        assert sampling == self.plan.sampling_sha and limit == 128
+        if self.fault == "interrupted":
+            raise TimeoutError
+        observed = self.before[0]
+        if self.fault == "wrong images":
+            observed = replace(observed, views=observed.views[::-1])
+        raw = _RAW if self.fault != "wrong reply" else _RAW.replace(b"chair", b"stool")
+        ids = self.ctx.reply_ids
+        if self.fault in ("batch", "over budget"):
+            if self.fault == "batch":
+                raw = raw.replace(b"<parameter=yaw>\n90\n</parameter>\n", b"")
+            raw += b"\n" + raw[raw.index(b"<tool_call>"):]
+            ids = self.vocab.encode(raw.decode())
+        draw = ro.Draw(prompt.request, 99 if self.fault == "old" else 101,
+                       sha(b"draw"), observed, ids, raw, prompt.receiver)
+        if self.fault != "no receipt":
+            self.book.records[prompt.request] = draw.pin()
+        sample = digest([self.plan.job, self.plan.input_pin, 101, sha(raw)])
+        if self.fault != "no read":
+            self.book.records[sample] = self.read.model_copy(update={"sample": sample}).pin()
+        return draw
+
+    def score(self, req: ro.ScoreRequest) -> ro.Reading:
+        self.calls.append((req.arm, req.mode))
+        teacher = req.arm == "teacher"
+        x = self.after[2 if teacher else 0]
+        assert req.prompt.wire == x.wire and req.ids == self.ctx.reply_ids
+        assert req.indices == self.ctx.mask() and req.prompt.images == self.src.images
+        tokens = tuple(248056 if z is None else z for z in x.prompt) + req.ids
+        pos = tuple(len(x.prompt) + i - 1 for i in req.indices)
+        if req.mode == "forced":
+            state = np.cumsum(tokens, dtype=np.int64)
+            values = [int(state[j]) for j in pos]
+        else:
+            total = 0
+            values = []
+            for j, token in enumerate(tokens):
+                total += token
+                if j in pos:
+                    values.append(total)
+        rows = tuple(np.zeros(n.V, dtype=np.float32) for _ in pos)
+        for z, value in zip(rows, values, strict=True):
+            z[16] = (value % 101) / 10
+        if self.fault == "common drift" or (teacher and self.fault == "slot"):
+            j = x.views[0].start if self.fault == "common drift" else x.token_offset
+            coords = list(x.coordinates)
+            coords[j] = tuple(v + 1 for v in coords[j])
+            x = replace(x, coordinates=tuple(coords))
+        key = req.prompt.request
+        read = ro.Reading(key, sha(key.encode()), x, req.ids, pos, rows,
+                          "synthetic-raw-fp32-causal", req.prompt.receiver, req.arm, req.mode)
+        if teacher and req.mode == "forced":
+            if self.fault == "late":
+                self.book.time = 110
+            elif self.fault == "last offset":
+                read = replace(read, positions=(*pos[:-1], pos[-1] + 1))
+            elif self.fault == "shared":
+                read = replace(read, logits=self.previous.logits)
+            elif self.fault == "cache":
+                read = replace(read, cache=sha(b"draw"))
+            elif self.fault == "filtered":
+                read = replace(read, origin="top-p")
+            elif self.fault == "same mode":
+                read = replace(read, mode="incremental")
+            elif self.fault == "wrong arm":
+                read = replace(read, arm="student")
+            elif self.fault == "wrong parent":
+                read = replace(read, receiver=read.receiver.model_copy(update={"adapter": PIN}))
+            elif self.fault == "different":
+                rows[-1][0] += 8
+        self.book.records[key] = read.pin()
+        if teacher and self.fault == "both forged":
+            rows[-1][0] += 8
+        self.previous = read
+        return read
+
+
+@pytest.mark.parametrize("index,precision", [(0, "Q8"), (1, "BF16")])
+def test_readonly_fresh(processor_root: Path, index: int, precision: str) -> None:
+    reader = _Reader(processor_root, index, precision)
+    out = reader.run()
+    assert len(set(out.receipts)) == 5
+    assert reader.calls == ["draw", ("student", "incremental"), ("student", "forced"),
+                            ("teacher", "incremental"), ("teacher", "forced")]
+    s, t = out.pairs
+    assert s.identity == t.identity == reader.ctx
+    assert [r.i for r in s.rows] == [37, 38, 39, 40]
+    assert [q.causal - p.causal for p, q in zip(s.rows, t.rows, strict=True)] == [29] * 4
+    assert all(not r.forced.flags.writeable for stream in out.pairs for r in stream.rows)
+    assert out.read.sample == digest([reader.plan.job, reader.plan.input_pin, 101, sha(_RAW)])
+
+
+def test_readonly_refusal(processor_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reader = _Reader(processor_root, 0, "Q8")
+    # Keep the real frozen processor oracle fixed across single-fault perturbations.
+    def prepared(root: Path, src: b.FrozenSource, pin: str) -> tuple:
+        assert root == processor_root and src == reader.empty and pin == src.pin()
+        return reader.before
+
+    def expanded(root: Path, src: b.FrozenSource, pin: str) -> tuple:
+        assert root == processor_root and src == reader.src and pin == src.pin()
+        return reader.after
+
+    with pytest.raises(ValueError, match="source drift"):
+        ro.collect(processor_root, reader.plan, reader.plan.pin(),
+                   replace(reader.empty, messages=reader.empty.messages + b" "),
+                   reader.grant, reader, reader.book)
+    with pytest.raises(ValueError, match="prefilled"):
+        b.prepare_views(processor_root, reader.src, reader.src.pin())
+    with pytest.raises(ValueError, match="history"):
+        reader.run(history=reader.plan.history * 2)
+    with pytest.raises(ValueError, match="expired"):
+        reader.run(expiry=101)
+    with pytest.raises(ValueError, match="reservation drift"):
+        ro.collect(processor_root, reader.plan, PIN, reader.empty,
+                   reader.grant, reader, reader.book)
+    assert not reader.calls
+    monkeypatch.setattr(b, "prepare_views", prepared)
+    monkeypatch.setattr(b, "rebuild_views", expanded)
+    reader.run()
+    with pytest.raises(ValueError, match="already claimed"):
+        reader.run(expiry=120)
+    assert reader.calls.count("draw") == 1
+    reader.reset("interrupted")
+    with pytest.raises(TimeoutError):
+        reader.run()
+    with pytest.raises(ValueError, match="already claimed"):
+        reader.run()
+    assert reader.calls == ["draw"]
+    reader.reset()
+    with pytest.raises(ValueError, match="old proposal"):
+        reader.run(prior_proposals=(sha(_RAW),))
+    assert reader.calls == ["draw"]
+    for fault, reason in (
+        ("old", "stale"), ("wrong images", "wrong draw"), ("no receipt", "unattested draw"),
+        ("wrong reply", "reply ID drift"), ("batch", "no eligible segment"),
+        ("over budget", "reply over budget"), ("same mode", "origin"), ("wrong arm", "origin"),
+        ("no read", "external pins"), ("common drift", "score input drift"),
+        ("slot", "score input drift"), ("last offset", "causal rows"), ("cache", "origin"),
+        ("wrong parent", "origin"), ("shared", "shared buffer"), ("filtered", "origin"),
+        ("different", "incremental drift"), ("both forged", "unattested score"),
+        ("late", "expired window"),
+    ):
+        reader.reset(fault)
+        delivered = []
+        with pytest.raises(ValueError, match=reason):
+            delivered.extend(reader.run().pairs)
+        assert not delivered and reader.calls.count("draw") == 1

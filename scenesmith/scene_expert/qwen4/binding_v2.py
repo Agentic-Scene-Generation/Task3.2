@@ -306,6 +306,21 @@ def rebuild_views(
     root: Path, source: FrozenSource, source_pin: str
 ) -> tuple[Expansion, Expansion, Expansion]:
     """Rebuild P/Z/M from the frozen template, original messages and two PNGs on CPU."""
+    require(bool(source.reply), "missing reply")
+    return _expand(root, source, source_pin)
+
+
+def prepare_views(
+    root: Path, source: FrozenSource, source_pin: str
+) -> tuple[Expansion, Expansion, Expansion]:
+    """Freeze P/Z/M before drawing a response. Never accept a prefilled completion."""
+    require(source.reply == b"", "prefilled response")
+    return _expand(root, source, source_pin)
+
+
+def _expand(
+    root: Path, source: FrozenSource, source_pin: str
+) -> tuple[Expansion, Expansion, Expansion]:
     require(source.pin() == source_pin and len(source.images) == 2, "source drift")
     from PIL import Image
     import tokenizers
@@ -322,7 +337,7 @@ def rebuild_views(
     template = raw_template.removesuffix(b"\n")
     require(sha(template) == EFFECTIVE_SHA, "effective template")
     reply = vocab.encode(source.reply.decode())
-    require(reply and 248056 not in reply, "reply modality")
+    require(248056 not in reply, "reply modality")
     config = json.loads(_pinned(root / "config.json", CONFIG_SHA))
     pre = json.loads(_pinned(root / "preprocessor_config.json", PROCESSOR_SHA))
     merge = config["vision_config"]["spatial_merge_size"]
