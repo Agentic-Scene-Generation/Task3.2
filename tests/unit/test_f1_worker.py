@@ -1352,3 +1352,238 @@ def _check_tensor_faults(
         with pytest.raises(ValueError, match=expected) as err:
             ro.collect(reader.root, checked, checked.pin(), empty, grant, replay, replay)
         logging.info("tensor reject=%s rows=0 cause=%s", fault, err.value)
+
+
+def _full_case(runtime: str, seed: int) -> tuple:
+    import time
+    from scenesmith.scene_expert.qwen4 import designer_reply as dr
+
+    src = _source(b"")
+    registry = _REG.replace(b"chair_01", b"chair").replace(b"stool_01", b"desk")
+    system, user = json.loads(src.messages)
+    call = {"id": "roster-1", "type": "function",
+            "function": {"name": "list_available_assets", "arguments": {}}}
+    messages = [system, {"role": "user", "content": "Inspect the inventory."},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": call["id"], "content": registry.decode()}, user]
+    history = ((digest(call), sha(registry), digest(list(map(sha, src.images)))),)
+    tools = []
+    for tool in dr.TOOLS:
+        fields = {"asset_id": {"type": "string"}, **{
+            k: {"type": "integer"} for k in ("x", "y", "yaw")}} if tool == dr.ADD else {}
+        tools.append({"type": "function", "function": {"name": tool, "parameters": {
+            "type": "object", "properties": fields, "required": list(fields)}}})
+    src = replace(src, messages=json.dumps(messages).encode(), tools=json.dumps(tools).encode(),
+                  registry=registry)
+    receiver = rt.Receiver(
+        precision="BF16", parent=rt.INDEX_SHA, adapter=sha(b"U0"),
+        policy=digest(["synthetic-tiny-attention", runtime]), runtime=runtime,
+        processor=rt.PROCESSOR_PIN, template=rt.EFFECTIVE_SHA, tools=sha(src.tools))
+    grant = rt.CardGrant(
+        purpose="synthetic-card-only", donor_precision="BF16", donor_event=sha(b"event"),
+        donor_lineage="pure-qwen", donor_tools=receiver.tools, donor_sample=sha(b"D"),
+        donor_policy=receiver.policy, card=sha(src.card), review=sha(b"review"),
+        calibration=sha(b"C-proof"), calibration_sample=sha(b"C"),
+        receiver=receiver, fields=("asset", "x", "y", "yaw"))
+    spec = dr.FullReply(seed)
+    start = int(time.time())
+    plan = ro.Reservation(
+        purpose="synthetic-R", job=sha(b"full-reply"), input_pin=digest([src.pin(), seed]),
+        source=src.pin(), grant=grant.pin(), controller=sha(b"controller"),
+        start=start, expiry=start + 900, max_tokens=128, prior_proposals=(sha(_RAW),),
+        current=1, terminal=dr.TERMINAL.decode(), family_sha=sha(b"family"),
+        parent_house_sha=sha(b"parent"), turn=2, library_sha=sha(b"M1"),
+        state_sha=sha(b"pre"), budget_sha=sha(b"budget"), instance_sha=sha(b"instance"),
+        sampling_sha=spec.pin(), history=history)
+    return plan, grant, src, spec
+
+
+def _replay_all(root: Path, vocab: b.FrozenVocabulary, model: object, src: b.FrozenSource,
+                draw: ro.Draw, trace: list, sites: tuple[int, ...]) -> None:
+    """Check every pre-token head in chunks. Perturb the target itself at each teachable site."""
+    import torch
+    from scenesmith.scene_expert.qwen4 import tensor_reader as tr
+
+    prompt = ro.Prompt(draw.receiver, draw.observed.wire, src.images, draw.request)
+    batch = tr.materialize(root, vocab, prompt, b"", draw.ids)
+    n = len(batch.view.prompt)
+    with torch.inference_mode():
+        for j in range(0, len(trace), 4):
+            group = trace[j:j+4]
+            rows = model(batch, tuple(x[0] for x in group), "forced", model.new_cache())
+            assert [sha(row.numpy().tobytes()) for row in rows] == [x[4] for x in group]
+            del rows
+        for i in sites:
+            changed = batch.ids.clone()
+            changed[n+i] += 1
+            check = [k for k in sites if k <= i] + [i+1]
+            positions = tuple(n+k-1 for k in check)
+            rows = model(replace(batch, ids=changed), positions, "forced", model.new_cache())
+            hashes = [sha(row.numpy().tobytes()) for row in rows]
+            assert hashes[:-1] == [trace[k][4] for k in check[:-1]]
+            assert hashes[-1] != trace[i+1][4]
+            del rows
+
+
+def test_full_reply(processor_root: Path, tmp_path: Path) -> None:
+    import logging
+    import os
+    import sqlite3
+    from collections import Counter
+    from itertools import groupby
+    from scenesmith.scene_expert.qwen4 import designer_reply as dr, tensor_reader as tr
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Recorder
+
+    class Capture(tr.TensorReader):
+        def draw(self, *args: object) -> ro.Draw:
+            self.drawn = super().draw(*args)
+            return self.drawn
+
+    root = processor_root
+    model = tr.TinyAttention()
+    before = tr.fingerprint(model)
+    vocab = b.FrozenVocabulary(root)
+    results = Counter()
+    for seed in range(6):
+        plan, grant, empty, spec = _full_case(before, seed)
+        names = frozenset(dr.verify_context(empty, plan.history, plan.terminal))
+        path = tmp_path / f"full-{seed}.db"
+        args = path, root, plan, grant, empty, spec
+        with Recorder(*args) as book:
+            assert book.pid != os.getpid()
+            reader = Capture(root, model, book, empty.card, spec)
+            try:
+                out = ro.collect(root, plan, plan.pin(), empty, grant, reader, book)
+            except ValueError as exc:
+                if str(exc) != "no eligible segment":
+                    raise
+                out = None
+        with Recorder(*args) as restarted:
+            assert not restarted.claim(plan.key())
+        with sqlite3.connect(path) as db:
+            encoded, pin, pid = db.execute(
+                "SELECT raw,pin,pid FROM evidence WHERE kind='origins'").fetchone()
+            stored = dict(db.execute("SELECT kind,raw FROM evidence"))
+        origins, trace = json.loads(encoded)
+        assert pid == book.pid and digest([origins, trace]) == pin
+        draw = reader.drawn
+        assert stored["sample"] == sha(draw.raw) and stored["draw"] == digest(trace)
+        with pytest.raises(ValueError, match="ID drift"):
+            vocab.recover(draw.ids, draw.raw + b" ")
+        n = len(draw.observed.prompt)
+        assert len(origins) == n and origins.count("image") == 4608
+        assert [row[0] for row in trace] == list(range(n - 1, n - 1 + len(draw.ids)))
+        assert tuple(row[1] for row in trace) == draw.ids
+        pieces = vocab.recover(draw.ids, draw.raw)
+        result = dr.audit_attempt(draw.raw, pieces, names)
+        results[result] += 1
+        assert any(row[2] == "tool" and row[3] > 1 for row in trace)
+        assert (result, bool(out)) in (("PARSED_WRITE", True), ("READ_ONLY", False))
+        assert not model.head._forward_hooks and tr.fingerprint(model) == before
+        assert len(reader.caches) == (5 if out else 1)
+        assert all(not x.count_nonzero() for x in reader.caches)
+        sites = ()
+        teacher = []
+        if out:
+            s, t = out.pairs
+            sites = s.identity.mask()
+            teacher = [(r.causal, sha(r.forced.tobytes())) for r in t.rows]
+            with pytest.raises(ValueError):
+                rt.PairIdentity.model_validate(s.identity.model_copy(update={"role": "planner"}))
+            with pytest.raises(ValueError, match="sample drift"):
+                rt.verify_transfer(grant, out.read, s.identity, replace(out.source, reply=b""),
+                                   grant_pin=plan.grant, read_pin=out.read.pin())
+            assert {trace[i][2] for i in sites} == set(grant.fields)
+            for i, p, q in zip(sites, s.rows, t.rows, strict=True):
+                assert trace[i][3] > 1 and trace[i][4] == sha(p.forced.tobytes())
+                assert p.causal == n + i - 1 and q.causal == p.causal + 29
+                assert all(np.array_equal(r.incremental, r.forced) for r in (p, q))
+        _replay_all(root, vocab, model, empty, draw, trace, sites)
+        choices = sum(row[3] > 1 for row in trace)
+        logging.info("FULL %s", json.dumps(dict(
+            seed=seed, source=empty.pin(), runtime=before, plan=plan.pin(), result=result,
+            reply=draw.raw.decode(), sha=sha(draw.raw), recorder=pid, inference=os.getpid(),
+            restart_refused=True, prompt=n, origins=[(k, len(list(g))) for k, g in groupby(origins)],
+            sampled=choices, singleton=len(trace) - choices, selected=sites, trace=trace,
+            teacher=teacher, replayed=len(trace), future_checks=len(sites),
+            pixels=draw.observed.layout.pixels_sha, history=plan.history,
+            cache_bytes=sum(x.numel() * x.element_size() for x in reader.caches),
+            score_bytes_per_pass=len(sites) * dr.ROW_BYTES)))
+        del out, reader
+    assert results["PARSED_WRITE"] and results["READ_ONLY"] and sum(results.values()) == 6
+    logging.info("OUTCOMES %s", results)
+
+
+def test_full_reply_denominators() -> None:
+    import logging
+    from scenesmith.scene_expert.qwen4 import designer_reply as dr
+
+    write = _RAW + dr.TERMINAL
+    variants = {
+        "PARSED_WRITE": write,
+        "UNPARSEABLE": write.replace(b"</function>", b"<bad>"),
+        "MISSING_FIELD": write.replace(b"<parameter=x>\n-1.2\n</parameter>\n", b""),
+        "MULTI_ACTION": _RAW + b"\n<tool_call>" + write.split(b"<tool_call>")[1],
+        "EXECUTOR_REWRITE": write,
+        "NO_ACTION": b"none" + dr.TERMINAL,
+        "REJECTED_FIELD": write.replace(b"chair_01", b"unknown"),
+    }
+    for expected, raw in variants.items():
+        executed = raw.replace(b"-1.2", b"2.4") if expected == "EXECUTOR_REWRITE" else None
+        assert dr.audit_attempt(raw, tuple(bytes([i]) for i in raw), _NAMES, executed) == expected
+    logging.info("CONTROLS n=%d labels=%s", len(variants), list(variants))
+
+
+def test_full_reply_guards(processor_root: Path) -> None:
+    import logging
+    from scenesmith.scene_expert.qwen4 import designer_reply as dr
+
+    plan, _, src, spec = _full_case(PIN, 0)
+    names = dr.verify_context(src, plan.history, plan.terminal)
+    changed = {
+        "prefill": replace(src, reply=_RAW),
+        "order": replace(src, images=src.images[::-1]),
+        "pixels": replace(src, images=src.images[:1] * 2),
+        "role": replace(src, messages=src.messages.replace(b'"assistant"', b'"system"')),
+        "result": replace(src, messages=src.messages.replace(b"desk", b"chair")),
+        "call": replace(src, messages=src.messages.replace(b"roster-1", b"roster-2", 1)),
+    }
+    for example in changed.values():
+        with pytest.raises(ValueError):
+            dr.verify_context(example, plan.history, plan.terminal)
+    with pytest.raises(ValueError, match="history"):
+        dr.verify_context(src, ((PIN, PIN, PIN),), plan.terminal)
+    vocab = b.FrozenVocabulary(processor_root)
+    with pytest.raises(ValueError, match="row budget"):
+        replace(spec, max_selected=17).pin()
+    with pytest.raises(ValueError, match="context budget"):
+        dr.Decoder(spec, vocab, names, 32768, 1)
+    decoder = dr.Decoder(spec, vocab, names, 101, 1)
+    row = np.zeros(rt.V, np.float32)
+    for pos, pin in ((99, digest([])), (101, digest([])), (100, PIN)):
+        with pytest.raises(ValueError, match="offset"):
+            decoder.step(pos, pin, row)
+    with pytest.raises(ValueError, match="vocabulary"):
+        decoder.step(100, digest([]), row[:-1])
+    assert not decoder.ids
+    _, done = decoder.step(100, digest([]), row)
+    assert not done
+    with pytest.raises(ValueError, match="budget"):
+        decoder.step(101, digest(decoder.ids), row)
+    with pytest.raises(ValueError, match="incomplete"):
+        decoder.raw()
+    # Hold the seed and prefix fixed. Only the raw head changes at the tool branch.
+    branches = []
+    for branch in range(3):
+        decoder = dr.Decoder(spec, vocab, names, 101, 128)
+        while len(decoder.pending[1]) == 1:
+            decoder.step(100 + len(decoder.ids), digest(decoder.ids), row)
+        field, allowed = decoder.pending
+        assert field == "tool" and len(allowed) == 3
+        logits = row.copy()
+        logits[allowed[branch]] = 1000
+        token, _ = decoder.step(100 + len(decoder.ids), digest(decoder.ids), logits)
+        branches.append(token)
+    assert tuple(branches) == allowed
+    logging.info("REFUSED %s history row_limit context +/-1 prefix width overrun partial "
+                 "tool_counterfactual=%s", list(changed), branches)

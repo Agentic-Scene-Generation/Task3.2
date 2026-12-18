@@ -238,6 +238,10 @@ class FrozenVocabulary:
         require(self._tok.decode(ids, skip_special_tokens=False) == text, "token replay")
         return tuple(ids)
 
+    def decode(self, ids: Tokens) -> bytes:
+        """Decode a sampled sequence including all control and termination tokens."""
+        return self._tok.decode(list(ids), skip_special_tokens=False).encode()
+
     def recover(self, ids: Tokens, original: bytes) -> tuple[bytes, ...]:
         """Recover actual pieces for a canonical reply; fail on ambiguous byte splits."""
         require(type(ids) is tuple and all(type(i) is int and 0 <= i < 248320 for i in ids)

@@ -15,6 +15,7 @@ from torch import Tensor, nn
 from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
 from .tensor_recorder import Recorder, Slot
+from .designer_reply import FullReply
 
 
 @dataclass(frozen=True)
@@ -110,13 +111,18 @@ class TinyAttention(nn.Module):
         """Read preceding hidden states by streaming or by parallel causal prefix sums."""
         x = self.embed(batch.ids)
         image = batch.ids == 248056
-        x[image] += batch.pixels.reshape(int(image.sum()), 12, -1).mean(-1)
+        if mode != "next":
+            x[image] += batch.pixels.reshape(int(image.sum()), 12, -1).mean(-1)
         x += (batch.positions.float() / 128).sin().repeat(1, 4)
         q, k, v = x.double().chunk(3, -1)
         q, k = q.relu() + 1, k.relu() + 1
         kv = k.unsqueeze(-1) * nn.functional.pad(v, (0, 1), value=1).unsqueeze(1)
         if mode == "forced":
             state = kv.cumsum(0)[list(positions)]
+        elif mode == "next":
+            require(len(kv) == 1 and positions == (0,) and not image.any(), "decode token")
+            cache.add_(kv[0])
+            state = cache.unsqueeze(0)
         else:
             require(mode == "incremental", "mode")
             n = len(batch.view.prompt)
@@ -144,15 +150,13 @@ class TensorReader:
     """Single-session synthetic reader. Inject an eval-only module with head and new_cache."""
 
     def __init__(self, root: Path, model: nn.Module, recorder: Recorder,
-                 card: bytes, slot: Slot) -> None:
+                 card: bytes, slot: Slot | FullReply) -> None:
         self.root, self.model, self.recorder = root, model, recorder
         self.card, self.slot = b.card_bytes(card), slot
         self.vocab = b.FrozenVocabulary(root)
         self.caches: list[Tensor] = []
 
-    @torch.inference_mode()
-    def _forward(self, prompt: ro.Prompt, inputs: Inputs, positions: tuple[int, ...],
-                 mode: str, tap: Callable[[str, tuple[bytes, ...]], None]) -> Tensor:
+    def _cache(self, prompt: ro.Prompt) -> tuple[Tensor, str]:
         model = self.model
         require(not any(layer.training for layer in model.modules())
                 and all(not p.requires_grad and p.device.type == "cpu" for p in model.parameters())
@@ -162,7 +166,13 @@ class TensorReader:
                 and all(cache.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
                         for x in self.caches), "shared or dirty cache")
         self.caches.append(cache)
-        cache_id = digest([self.recorder.pid, cache.untyped_storage().data_ptr()])
+        return cache, digest([self.recorder.pid, cache.untyped_storage().data_ptr()])
+
+    @torch.inference_mode()
+    def _forward(self, prompt: ro.Prompt, inputs: Inputs, positions: tuple[int, ...],
+                 mode: str, tap: Callable[[str, tuple[bytes, ...]], None]) -> Tensor:
+        model = self.model
+        cache, cache_id = self._cache(prompt)
         observed = []
 
         def hook(module: nn.Module, args: tuple, output: Tensor) -> None:
@@ -184,7 +194,10 @@ class TensorReader:
             cache.zero_()
 
     def draw(self, prompt: ro.Prompt, sampling: str, limit: int) -> ro.Draw:
-        """Draw one constrained digit from the actual unfiltered next-token logits."""
+        """Use only the registered sampling policy, never fall back to a scaffold."""
+        if isinstance(self.slot, FullReply):
+            require(sampling == self.slot.pin(), "full sampling policy")
+            return self._complete(prompt, limit)
         prefix = self.vocab.encode(self.slot.prefix.decode())
         require(sampling == self.slot.pin() and len(prefix) < limit, "sampling policy")
         inputs = materialize(self.root, self.vocab, prompt, b"", prefix, draw=True)
@@ -196,9 +209,47 @@ class TensorReader:
         self._forward(prompt, inputs, (inputs.ids.numel() - 1,), "incremental", tap)
         return result[0]
 
+    @torch.inference_mode()
+    def _complete(self, prompt: ro.Prompt, limit: int) -> ro.Draw:
+        batch = materialize(self.root, self.vocab, prompt, b"", (), draw=True)
+        n = len(batch.view.prompt)
+        require(0 < limit <= 32768 - n and len(batch.ids) == n, "full context")
+        cache, cache_id = self._cache(prompt)
+        ids: list[int] = []
+        captured = []
+
+        def hook(module: nn.Module, args: tuple, output: Tensor) -> None:
+            require(not captured and output.shape == (1, rt.V) and output.dtype == torch.float32
+                    and output.device.type == "cpu", "unexpected decoder head")
+            blob = output[0].numpy().tobytes()
+            response = self.recorder.token(n + len(ids) - 1, digest(ids), (blob,))
+            captured.append((sha(blob), response))
+
+        handle = self.model.head.register_forward_hook(hook, prepend=True)
+        try:
+            self.recorder.begin(prompt, batch.view, cache_id)
+            for i in range(limit):
+                output = self.model(batch, (0,) if i else (n-1,), "next" if i else "incremental", cache)
+                require(len(captured) == 1, "missing raw row")
+                pin, (token, draw) = captured.pop()
+                require(sha(output[0].numpy().tobytes()) == pin, "post-head drift")
+                ids.append(token)
+                if draw is not None:
+                    require(draw.ids == tuple(ids) and fingerprint(self.model) == prompt.receiver.runtime,
+                            "generation drift")
+                    return draw
+                # After the last image all positions are text, so advance all three axes.
+                batch = replace(batch, ids=torch.tensor([token]), positions=batch.positions[-1:] + 1)
+            raise ValueError("unfinished response at token limit")
+        finally:
+            handle.remove()
+            cache.zero_()
+
     def score(self, request: ro.ScoreRequest) -> ro.Reading:
         """Capture the same student sequence in two modes with disjoint caches."""
         p = request.prompt
+        if isinstance(self.slot, FullReply):
+            require(0 < len(request.indices) <= self.slot.max_selected, "selected row budget")
         card = self.card if request.arm == "teacher" else b""
         inputs = materialize(self.root, self.vocab, p, card, request.ids)
         positions = tuple(len(inputs.view.prompt) + i - 1 for i in request.indices)

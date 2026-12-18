@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import multiprocessing as mp
 import os
@@ -17,6 +18,7 @@ import numpy as np
 
 from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
+from .designer_reply import Decoder, FullReply, input_origins, verify_context
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,7 @@ def _rows(blobs: tuple[bytes, ...]) -> tuple[np.ndarray, ...]:
 
 
 def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
-           grant: rt.CardGrant, empty: b.FrozenSource, slot: Slot) -> None:
+           grant: rt.CardGrant, empty: b.FrozenSource, slot: Slot | FullReply) -> None:
     # No torch, model object or returned ScoreStream enters the recording process.
     db = sqlite3.connect(path, timeout=15)
     db.execute("PRAGMA synchronous=FULL")
@@ -50,6 +52,7 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
     key = plan.key()
     owner = False
     drawn = None
+    decoder = None
     caches: set[str] = set()
     step = 0
     modes = (("student", "incremental"), ("student", "forced"),
@@ -79,9 +82,48 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                 row = db.execute("SELECT pin FROM evidence WHERE id=? AND intent=?", (*args, key)).fetchone()
                 pipe.send(row[0] if row else "")
                 continue
+            if op == "begin":
+                prompt, view, cache = args
+                require(isinstance(slot, FullReply) and decoder is None and drawn is None
+                        and view.inserted == () and view.layout.reply_coordinates == ()
+                        and plan.sampling_sha == slot.pin() and plan.source == empty.pin()
+                        and plan.grant == grant.pin() and prompt.receiver == grant.receiver
+                        and prompt.images == empty.images and prompt.wire == view.wire
+                        and prompt.request == digest([plan.pin(), "draw", ro._layout(view)]),
+                        "invalid full request")
+                names = verify_context(empty, plan.history, plan.terminal)
+                vocab = b.FrozenVocabulary(root)
+                origins = input_origins(vocab, view, empty.registry)
+                decoder = Decoder(slot, vocab, names, len(view.prompt), plan.max_tokens)
+                pipe.send(True)
+                continue
+            if op == "token":
+                position, prefix_pin, blobs = args
+                require(decoder is not None and drawn is None, "generation state")
+                row, = _rows(blobs)
+                token, done = decoder.step(position, prefix_pin, row)
+                if not done:
+                    pipe.send((token, None))
+                    continue
+                raw = decoder.raw()
+                drawn = ro.Draw(prompt.request, now, cache, view, tuple(decoder.ids), raw, prompt.receiver)
+                caches.add(cache)
+                _, ctx, read = ro.bind_draw(plan, grant, empty, drawn, vocab)
+                trace = tuple(decoder.trace)
+                with db:
+                    save(prompt.request, "draw", drawn.pin(), digest(trace))
+                    save(read.sample, "sample", read.pin(), sha(raw))
+                    save(digest([prompt.request, "origins"]), "origins", digest([origins, trace]),
+                         json.dumps([origins, trace], separators=(",", ":")))
+                indices = ctx.mask()
+                require(len(indices) <= slot.max_selected, "selected row budget")
+                require(all(trace[i][3] > 1 and trace[i][2] in grant.fields for i in indices),
+                        "grammar-only supervision")
+                pipe.send((token, drawn))
+                continue
             if op == "draw":
                 prompt, view, cache, prefix, blobs = args
-                require(drawn is None and plan.sampling_sha == slot.pin()
+                require(isinstance(slot, Slot) and drawn is None and plan.sampling_sha == slot.pin()
                         and plan.source == empty.pin() and empty.reply == b""
                         and plan.grant == grant.pin() and prompt.receiver == grant.receiver
                         and prompt.images == empty.images and prompt.wire == view.wire
@@ -121,7 +163,10 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                     and meta.positions == tuple(len(meta.observed.prompt) + i - 1 for i in indices),
                     "tap mismatch")
             caches.add(meta.cache)
-            if arm == "student":
+            if arm == "student" and decoder is not None:
+                require(all(sha(blob) == decoder.trace[i][4]
+                            for i, blob in zip(indices, blobs, strict=True)), "generation logit drift")
+            elif arm == "student":
                 require(site in indices and sha(blobs[indices.index(site)]) == raw_pin,
                         "sampled logit drift")
             pin = replace(meta, logits=_rows(blobs)).pin()
@@ -142,7 +187,7 @@ class Recorder:
     """Spawn a short-lived independent recorder and atomically reserve a local intent."""
 
     def __init__(self, path: Path, root: Path, plan: ro.Reservation, grant: rt.CardGrant,
-                 empty: b.FrozenSource, slot: Slot) -> None:
+                 empty: b.FrozenSource, slot: Slot | FullReply) -> None:
         ctx = mp.get_context("spawn")
         self.pipe, other = ctx.Pipe()
         self.process = ctx.Process(target=_serve, args=(other, path, root, plan, grant, empty, slot))
@@ -182,6 +227,14 @@ class Recorder:
     def score(self, meta: ro.Reading, blobs: tuple[bytes, ...]) -> None:
         """Wait for durable raw evidence before returning from the output hook."""
         require(self._rpc("score", meta, blobs) is True, "missing score receipt")
+
+    def begin(self, prompt: ro.Prompt, view: b.Expansion, cache: str) -> None:
+        """Open one empty, pre-registered generation."""
+        require(self._rpc("begin", prompt, view, cache) is True, "generation start")
+
+    def token(self, position: int, prefix: str, blobs: tuple[bytes, ...]) -> tuple[int, ro.Draw | None]:
+        """Commit the current raw head before appending its selected token."""
+        return self._rpc("token", position, prefix, blobs)
 
     def __enter__(self) -> Recorder:
         return self
