@@ -104,7 +104,7 @@ def _assets(root: Path, site: dict) -> dict:
 
 def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
     """Restore a supplied native export, derive facts and freeze a complete universe."""
-    from scenesmith.agent_utils.room import RoomScene, SceneObject
+    from scenesmith.agent_utils.room import SceneObject
 
     source = f._read_json(draft)
     check(
@@ -122,8 +122,7 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
         "precomputed evidence",
     )
     pins = _assets(root, site)
-    room = RoomScene(room_geometry=None, scene_dir=root)
-    room.restore_from_state_dict(site["room"])
+    room = dp.restore_room(site["room"], root, site.get("room_matrices"))
     assets = [
         SceneObject.from_dict(site["assets"][k], scene_dir=root)
         for k in site["visible"]
@@ -141,7 +140,8 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
         o.identity: o.asset for o in initial.objects if o.asset not in ("wall", "floor")
     }
     check(
-        fixed[geom.partner] == duty["required_asset"]
+        geom.partner in fixed
+        and fixed[geom.partner] == duty["required_asset"]
         and geom.table in fixed
         and fixed[geom.table] != fixed[geom.partner]
         and list(fixed.values()).count(fixed[geom.partner]) == 1

@@ -1039,6 +1039,7 @@ def sdk_visit(
     sequence=None,
     release=False,
     asset_root=None,
+    prefix=None,
 ):
     """A three-turn real SDK rehearsal. All world and model inputs are synthetic."""
     import asyncio
@@ -1263,7 +1264,11 @@ def sdk_visit(
         inputs=digest(data),
         rendered=intent.messages_sha256,
         tools=intent.tools_sha256,
-        budget=edit(BUDGET, calls=6 if sequence is not None else 3, milliseconds=60000),
+        budget=edit(
+            BUDGET,
+            calls=12 if prefix else (6 if sequence is not None else 3),
+            milliseconds=60000,
+        ),
     )
     cap = e.ColdCapture(plan, private, time.time_ns() + 60 * 10**9, rehearsal=True)
     sent = []
@@ -1288,6 +1293,16 @@ def sdk_visit(
             ops = []
             for j, op in enumerate(steps[idx].split("+")):
                 name, args, cid = {
+                    "seat0": (
+                        f.ADD,
+                        {"asset_id": "seat", "x": -1.3, "y": 2.0, "yaw": 180.0},
+                        "first_seat",
+                    ),
+                    "table0": (
+                        f.ADD,
+                        {"asset_id": "table", "x": -0.15, "y": 2.0},
+                        "first_table",
+                    ),
                     "look": ("observe_scene", {}, "look"),
                     "list": ("list_available_assets", {}, "list"),
                     "add": (f.ADD, {"x": 1, "y": 2, "asset_id": "seat"}, "call"),
@@ -1519,8 +1534,11 @@ def sdk_visit(
             httpx.MockTransport(transport),
             case,
             initial=sequence is None or case == "initial",
-            paired=bool(release),
+            paired=bool(release or prefix),
+            empty=prefix is not None,
         )
+    if prefix is not None:
+        return prefix(cap, runtime, data, sent)
     if release:
         return _release_fixture(
             tmp_path,
@@ -2652,6 +2670,7 @@ def _native_site(
     *,
     initial,
     paired=False,
+    empty=False,
 ):
     """Self-contained two-sofa obligation with two competing follow-on positions."""
     from dataclasses import replace
@@ -2720,9 +2739,10 @@ def _native_site(
         scene.add_object(obj)
         return obj
 
-    place("seat", -1.3, 2.0, np.pi if paired else 0.0)
-    place("table", -0.15 if paired else 0.0, 2.0 if paired else 0.6)
-    place("shelf", 2.9, 0.0)
+    if not empty:
+        place("seat", -1.3, 2.0, np.pi if paired else 0.0)
+        place("table", -0.15 if paired else 0.0, 2.0 if paired else 0.6)
+        place("shelf", 2.9, 0.0)
     vis = tuple(assets)
     if initial:
         text += "\n" + json.dumps(dp.asset_rows(list(assets.values())))
@@ -2767,6 +2787,14 @@ def _native_site(
         config={},
         duty=duty,
     )
+    if empty:
+        draft = parent_example({"site": site.model_dump(mode="json")}, root)
+        prepared = draft["site"]
+        frozen.restore_from_state_dict(prepared["room"])
+        prepared["duty"]["initial"] = entry.Snapshot.read(
+            frozen, 0, lambda obj: None
+        ).pin
+        site = dp.Site.model_validate_json(entry._wire(prepared))
     scene, items = dp.restore(site, root)
     registry = AssetRegistry()
     for obj in items:
@@ -2786,7 +2814,7 @@ def _native_site(
             },
         }
     )
-    site = edit(site, config=OmegaConf.to_container(cfg))
+    site = edit(site, config={**site.config, **OmegaConf.to_container(cfg)})
     furniture = FurnitureTools(scene, manager, cfg)
     if case == "wrong":
         add = furniture.tools[f.ADD]
@@ -2821,7 +2849,8 @@ def _native_site(
         from control import d_prepare
 
         _roster_imports()
-        tools = d_prepare.native_tools(scene, items, site.config)
+        renderer = SimpleNamespace(render_scene=prefix_render(root)) if empty else None
+        tools = d_prepare.native_tools(scene, items, site.config, renderer=renderer)
     intent = di.freeze_sdk_turn(
         designer_session.initial_messages(
             instructions, [{"role": "user", "content": text}]
@@ -5003,3 +5032,461 @@ def test_first_placement_to_geometry_probe(tmp_path):
     cold, _, row = linked_geometry_probe(tmp_path / "synthetic")
     assert cold["duplicate"] == 2 and cold["requests"] == 4
     assert row.status == "TEST_CANDIDATE" and row.legacy_status == "UNKNOWN"
+
+
+def prefix_render(root):
+    """State-dependent synthetic orthographic views supplied only to the offline fixture."""
+    from PIL import Image, ImageDraw
+
+    from scenesmith.scene_expert.qwen4 import observation as vision
+
+    path = root / "prefix_test_cameras"
+    path.mkdir()
+
+    def render(scene, **kwargs):
+        for i, name in enumerate(vision.VIEWS):
+            img = Image.new("RGB", (1536, 1536), (48, 80 + 40 * i, 64))
+            draw = ImageDraw.Draw(img)
+            for obj in scene.objects.values():
+                x, y, z = obj.transform.translation()
+                u, v = 768 + int(140 * x), 768 - int(140 * (y if not i else z))
+                draw.rectangle((u - 20, v - 20, u + 20, v + 20), fill=(250, 195, 63))
+            img.save(path / (name + ".png"))
+        return path
+
+    return render
+
+
+def prefix_visit(
+    tree,
+    sequence=("list", "look", "seat0", "look", "table0", "look", "add"),
+    *,
+    hold=None,
+):
+    """Create an empty RoomScene. Only native SDK callbacks can place the first two objects."""
+    import asyncio
+
+    from agents import SQLiteSession
+
+    from control import d_prefix
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as entry
+
+    def capture(cap, runtime, data, sent):
+        draft = json.loads(data)
+        duty = draft["site"]["duty"]
+        for key in ("initial", "generator", "tolerance", "candidates"):
+            del duty[key]
+        draft["geometry"] = {
+            "partner": "seat",
+            "table": "table",
+            "local_front": [-1.0, 0.0],
+            "limits": {
+                "max_error_m": 0.12,
+                "facing_deg": 8.0,
+                "floor_error_m": 0.002,
+                "uncertainty_m": 1e-8,
+                "uncertainty_deg": 1e-7,
+            },
+            "passages": [[-4.0, -4.0, -3.0, -2.0]],
+            "options": [
+                [{"asset": "lamp", "x": x, "y": y, "yaw_deg": 0.0}]
+                for x, y in [(0.0, -2.0), (1.0, 2.0)]
+            ],
+        }
+        frozen = entry._wire(draft)
+        root = runtime.scene.scene_dir
+        parent = d_prefix.Parent(frozen, root, "seat", "table")
+        (cap.private / "prefix_draft.json").write_bytes(frozen)
+        sid = "synthetic-prefix-session"
+        checked = []
+
+        async def accept(journal, request):
+            seal = json.loads((journal.directory / "checkpoint.json").read_bytes())
+            assert len(sent) == seal["event"] and not journal.closed
+            assert not (journal.directory / "continuation.intent").exists()
+            if hold:
+                hold(journal, request)
+            saved, wire = d_prefix.restore(
+                journal.directory, journal.first, journal.scope, parent
+            )
+            assert d_prefix.restore(
+                journal.directory, journal.first, journal.scope, parent
+            ) == (saved, wire)
+            assert request.content == wire and saved == runtime.scene.to_state_dict()
+            checked.append(digest(wire))
+            return journal.first
+
+        with_session = SQLiteSession(sid, db_path=tree / "session.sqlite")
+        try:
+            j = asyncio.run(
+                d_prefix.rehearse(
+                    runtime, parent, cap, cap.plan.budget, 23, with_session, accept
+                )
+            )
+        finally:
+            with_session.close()
+        assert j.closed
+        if j.first:
+            marker = json.loads((j.directory / "checkpoint.json").read_bytes())
+            assert checked == [digest(sent[marker["event"]])]
+        return j, parent, sent
+
+    return sdk_visit(tree, "base", native=True, sequence=sequence, prefix=capture)
+
+
+@pytest.fixture(scope="module")
+def first_prefix_example(tmp_path_factory):
+    pytest.importorskip("pydrake")
+    return prefix_visit(tmp_path_factory.mktemp("cold_origin"))
+
+
+def test_prefix_recovery_first_opportunity(first_prefix_example):
+    j, _, sent = first_prefix_example
+    seal = json.loads((j.directory / "checkpoint.json").read_bytes())
+    assert seal["event"] == 6 and seal["writes"] == 2
+    assert [t["opportunity"]["status"] for t in seal["turns"]] == [
+        "NO_OPPORTUNITY",
+        "NO_OPPORTUNITY",
+        "NO_OPPORTUNITY",
+        "NO_OPPORTUNITY",
+        "NO_OPPORTUNITY",
+        "NEEDS_OBSERVATION",
+        "READY",
+    ]
+    assert seal["remaining"]["calls"] == 6 and seal["remaining"]["tokens"] == 196
+    assert len(seal["turns"][-1]["opportunity"]["options"]) == 2 and len(sent) == 8
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("wrong_receipt", "receipt/geometry mismatch"),
+        ("swap_views", "bad observation callback"),
+        ("missing_turn", "broken turn chain"),
+        ("missing_callback", "missing callback"),
+        ("new_session", "invalid stopping point"),
+        ("more_budget", "invalid stopping point"),
+        ("wrong_previous", "broken turn chain"),
+        ("derived_draft", "unreproducible opportunity"),
+        ("truncated_sqlite", "SDK history differs from original calls"),
+    ],
+)
+def test_prefix_restore_rejects_inconsistent_evidence(
+    first_prefix_example, tmp_path, fault, reason
+):
+    import os
+
+    from control import d_prefix
+
+    j, parent, _ = first_prefix_example
+    seal = json.loads((j.directory / "checkpoint.json").read_bytes())
+    os.link(j.directory / "scope.json", tmp_path / "scope.json")
+    blobs = d_prefix.Blobs(tmp_path / "blobs")
+    blobs.root.mkdir()
+    for source in j.blobs.root.iterdir():
+        os.link(source, blobs.root / source.name)
+    turns = seal["turns"]
+    if fault == "wrong_receipt":
+        event = turns[2]["callbacks"][0]
+        receipt = blobs.json(event["output"])
+        receipt["position"]["x"] += 1
+        event["output"] = blobs.put(raw(receipt))
+    elif fault == "swap_views":
+        turns[5]["callbacks"][0]["views"].reverse()
+    elif fault == "missing_turn":
+        del turns[3]
+    elif fault == "missing_callback":
+        turns[2]["callbacks"].clear()
+    elif fault == "new_session":
+        seal["session"] += ":fresh"
+    elif fault == "more_budget":
+        seal["remaining"]["calls"] += 1
+    elif fault == "wrong_previous":
+        request = blobs.json(turns[3]["dispatch"])
+        request["designer_binding"]["previous_response_sha256"] = turns[0]["reply"]
+        turns[3]["dispatch"] = blobs.put(raw(request))
+    elif fault == "truncated_sqlite":
+        seal["session_items"] = blobs.put(raw(blobs.json(seal["session_items"])[:-1]))
+    else:
+        turns[-1]["opportunity"]["draft"] = j.scope["draft"]
+    changed = raw(seal)
+    (tmp_path / "checkpoint.json").write_bytes(changed)
+    with pytest.raises(ValueError, match=reason):
+        d_prefix.restore(tmp_path, digest(changed), j.scope, parent)
+
+
+@pytest.mark.parametrize(
+    "actions,reason,writes,forwards",
+    [
+        (("list", "look"), "NO_OPPORTUNITY", 0, 3),
+        (("list", "look", "seat0", "look"), "NO_OPPORTUNITY", 1, 5),
+        (("list", "look", "table0", "look"), "NO_OPPORTUNITY", 1, 5),
+        (
+            ("list", "look", "seat0", "look", "add", "table0", "look"),
+            "ALREADY_PLACED",
+            2,
+            5,
+        ),
+    ],
+)
+def test_prefix_no_choice_keeps_denominator(
+    tmp_path, actions, reason, writes, forwards
+):
+    pytest.importorskip("pydrake")
+    journal, _, sent = prefix_visit(tmp_path, sequence=actions)
+    final = json.loads((journal.directory / "terminal.json").read_bytes())
+    assert (
+        final["status"] == "NO_OPPORTUNITY"
+        and final.get("reason", final["status"]) == reason
+    )
+    assert len(sent) == forwards and final["writes"] == writes
+    assert (
+        journal.first is None
+        and not (journal.directory / "continuation.intent").exists()
+    )
+
+
+@pytest.mark.parametrize(
+    "case,expected,count",
+    [
+        ("missing_asset", "MISSING_ASSET", None),
+        ("one_feasible", "NO_SPACE", 1),
+        ("two_of_three", "READY", 2),
+    ],
+)
+def test_prefix_registered_joint_space(first_prefix_example, case, expected, count):
+    from control import d_prefix
+
+    journal, origin, _ = first_prefix_example
+    source = json.loads(origin.draft)
+    placements = source["geometry"]["options"]
+    if case == "missing_asset":
+        source["site"]["visible"].remove("lamp")
+        del source["site"]["assets"]["lamp"]
+    else:
+        # An out-of-room option must remain in the registered universe even when infeasible.
+        outside = [{**placements[0][0], "x": 10.0}]
+        if case == "one_feasible":
+            placements[1] = outside
+        else:
+            placements.append(outside)
+    parent = d_prefix.Parent(raw(source), origin.root, "seat", "table")
+    seal = json.loads((journal.directory / "checkpoint.json").read_bytes())
+    frame = journal.blobs.json(seal["turns"][-1]["room"])
+    observed = parent.assess(frame, listed=True, viewed=True, missed=False)
+    assert observed["status"] == expected
+    if count is not None:
+        assert len(observed["options"]) == count and len(
+            observed["all_options"]
+        ) == len(placements)
+
+
+def test_prefix_live_continuation_rejects_replaced_or_spent_request(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from openai import APIConnectionError
+
+    from control import d_prefix
+    from scenesmith.scene_expert.qwen4 import designer_session as sdk
+
+    pytest.importorskip("pydrake")
+    seen = []
+
+    def interfere(journal, request):
+        deadline = journal.scope["deadline_ns"]
+        ticks = iter((deadline - 1, deadline))
+        with monkeypatch.context() as local:
+            local.setattr(
+                d_prefix, "time", SimpleNamespace(time_ns=lambda: next(ticks))
+            )
+            with pytest.raises(ValueError, match="expired during verification"):
+                journal.resume_rehearsal(request, journal.first)
+            assert not (journal.directory / "continuation.intent").exists()
+        with monkeypatch.context() as local:
+            local.setattr(
+                d_prefix,
+                "time",
+                SimpleNamespace(time_ns=lambda: journal.scope["deadline_ns"]),
+            )
+            with pytest.raises(ValueError, match="invalid continuation"):
+                journal.resume_rehearsal(request, journal.first)
+        with pytest.raises(ValueError, match="invalid continuation"):
+            journal.resume_rehearsal(object(), journal.first)
+        token = sdk.ACTIVE.set(None)
+        try:
+            with pytest.raises(ValueError, match="invalid continuation"):
+                journal.resume_rehearsal(request, journal.first)
+        finally:
+            sdk.ACTIVE.reset(token)
+        journal.resume_rehearsal(request, journal.first)
+        with pytest.raises(FileExistsError, match="already claimed"):
+            journal.resume_rehearsal(request, journal.first)
+        seen.append(journal)
+
+    with pytest.raises(APIConnectionError) as failed:
+        prefix_visit(tmp_path, hold=interfere)
+    assert isinstance(failed.value.__cause__, FileExistsError)
+    (journal,) = seen
+    assert not journal.closed and len(journal.turns) == 7
+    result = json.loads((journal.directory / "interrupted.json").read_bytes())
+    assert (
+        result["receipted_requests"] == 6
+        and result["pending_checkpoint"] == journal.first
+    )
+
+
+@pytest.mark.parametrize(
+    "case,ok",
+    [
+        ("control", True),
+        ("floor_only", False),
+        ("south_gone", False),
+        ("visual_gone", False),
+        ("collision_gone", False),
+        ("split", True),
+        ("open_boundary", True),
+        ("unregistered_open", False),
+        ("window", True),
+        ("no_sill", False),
+        ("no_lintel", False),
+        ("blocked_window", False),
+        ("mesh_segments", True),
+        ("mesh_hole", False),
+        ("unclosed_mesh", False),
+    ],
+)
+def test_prefix_boundary_material(tmp_path, case, ok):
+    from xml.etree import ElementTree as ET
+
+    import trimesh
+
+    from control import d_geometry
+
+    pytest.importorskip("pydrake")
+    geom = {"wall_height": 2.5, "wall_thickness": 0.05, "sdf_path": "layout.sdf"}
+    parent_example(
+        {
+            "site": {
+                "config": {},
+                "assets": {},
+                "room": {"objects": {}, "room_geometry": geom},
+            }
+        },
+        tmp_path,
+    )
+    path = tmp_path / "layout.sdf"
+    xml = ET.parse(path)
+    link = xml.find(".//link")
+
+    def block(name, position, size):
+        for role in ("visual", "collision"):
+            part = ET.SubElement(link, role, name=f"{role}_{name}")
+            ET.SubElement(part, "pose").text = " ".join(map(str, (*position, 0, 0, 0)))
+            ET.SubElement(
+                ET.SubElement(ET.SubElement(part, "geometry"), "box"), "size"
+            ).text = " ".join(map(str, size))
+
+    lanes = [(-4.0, -4.0, -3.0, -2.0)]
+    north_window = case in ("window", "no_sill", "no_lintel", "blocked_window")
+    if north_window:
+        geom["openings"].append(
+            {
+                **geom["openings"][0],
+                "opening_type": "window",
+                "opening_id": "north_window",
+                "center_world": [0.0, 4.0, 1.25],
+                "wall_direction": "north",
+                "wall_inward_normal": [0.0, -1.0],
+                "wall_start": [-4.0, 4.0],
+                "wall_end": [4.0, 4.0],
+                "position_along_wall": 4.0,
+                "width": 2.0,
+                "sill_height": 0.75,
+                "height": 1.0,
+            }
+        )
+    if case == "open_boundary":
+        geom["openings"].append(
+            {
+                **geom["openings"][0],
+                "opening_id": "north_open",
+                "wall_direction": "north",
+                "wall_inward_normal": [0.0, -1.0],
+                "wall_start": [-4.0, 4.0],
+                "wall_end": [4.0, 4.0],
+                "position_along_wall": 4.0,
+                "center_world": [0.0, 4.0, 1.25],
+                "height": 2.5,
+                "width": 8.0,
+            }
+        )
+        lanes = [(-4.0, -4.0, -3.0, 4.0)]
+    for el in list(link):
+        i = int(el.attrib["name"].split("_")[-1])
+        if (
+            (case == "floor_only" and i > 0)
+            or (i in (4, 5) and case in ("south_gone", el.tag + "_gone"))
+            or (
+                i == 1
+                and (
+                    north_window
+                    or case
+                    in (
+                        "open_boundary",
+                        "unregistered_open",
+                        "split",
+                        "mesh_segments",
+                        "mesh_hole",
+                        "unclosed_mesh",
+                    )
+                )
+            )
+        ):
+            link.remove(el)
+    if case == "split":
+        block("nw", (-2.0, 4.05, 1.25), (4.0, 0.1, 2.5))
+        block("ne", (2.0, 4.05, 1.25), (4.0, 0.1, 2.5))
+    if north_window:
+        block("left", (-2.5, 4.05, 1.25), (3.0, 0.1, 2.5))
+        block("right", (2.5, 4.05, 1.25), (3.0, 0.1, 2.5))
+        if case != "no_sill":
+            block("sill", (0.0, 4.05, 0.375), (2.0, 0.1, 0.75))
+        if case != "no_lintel":
+            block("lintel", (0.0, 4.05, 2.125), (2.0, 0.1, 0.75))
+        if case == "blocked_window":
+            block("infill", (0.0, 4.05, 1.25), (1.0, 0.1, 1.0))
+    if case in ("mesh_segments", "mesh_hole", "unclosed_mesh"):
+        pieces = []
+        spans = (
+            [(-4.0, 0.0), (0.0, 4.0)]
+            if case == "mesh_segments"
+            else [(-4.0, -1.0), (1.0, 4.0)]
+        )
+        for lo, hi in spans:
+            mesh = trimesh.creation.box(extents=(hi - lo, 0.1, 2.5))
+            mesh.apply_translation(((lo + hi) / 2, 4.05, 1.25))
+            if case == "unclosed_mesh":
+                mesh.update_faces(range(1, len(mesh.faces)))
+            pieces.append(mesh)
+        # The unregistered gap is inside the combined AABB.
+        for i, p in enumerate(
+            pieces if case == "mesh_segments" else [trimesh.util.concatenate(pieces)]
+        ):
+            name = f"north{i}.obj"
+            p.export(tmp_path / name)
+            for role in ("visual", "collision"):
+                node = ET.SubElement(link, role, name=f"{role}_mesh{i}")
+                ET.SubElement(
+                    ET.SubElement(ET.SubElement(node, "geometry"), "mesh"), "uri"
+                ).text = name
+    xml.write(path, encoding="UTF-8")
+    args = (tmp_path, geom, {}, (-4.0, -4.0, 4.0, 4.0), tuple(lanes), 1e-8)
+    if ok:
+        assert "south_entry" in d_geometry.entrances(*args)
+    else:
+        with pytest.raises(
+            ValueError, match="missing .* wall|blocked .* opening|unsupported open"
+        ):
+            d_geometry.entrances(*args)

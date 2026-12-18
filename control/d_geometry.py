@@ -37,7 +37,7 @@ def _file(root: Path, folder: Path, name: str, pins: dict) -> Path:
     return path
 
 
-def _mesh(root: Path, path: Path, pins: dict) -> np.ndarray:
+def _mesh(root: Path, path: Path, pins: dict, *, triangles: bool = False) -> np.ndarray:
     """Flatten all instances after node transforms, then convert Y-up GLTF to Z-up."""
     import trimesh
 
@@ -109,6 +109,11 @@ def _mesh(root: Path, path: Path, pins: dict) -> np.ndarray:
         pts = trimesh.transform_points(mesh.vertices, matrix)
         if suffix != ".obj":
             pts = pts[:, [0, 2, 1]] * [1, -1, 1]
+        if triangles:
+            faces = (
+                mesh.faces if np.linalg.det(matrix[:3, :3]) > 0 else mesh.faces[:, ::-1]
+            )
+            pts = pts[faces]
         points.append(pts)
     check(points and np.isfinite(np.vstack(points)).all(), "empty or invalid mesh")
     return np.vstack(points)
@@ -136,7 +141,7 @@ def _pose(element: ET.Element) -> np.ndarray:
     return transform
 
 
-def _parts(root: Path, path: Path, pins: dict) -> dict:
+def _parts(root: Path, path: Path, pins: dict, *, triangles: bool = False) -> dict:
     """Resolve every rigid visual and collision shape in the same link frame."""
     import trimesh
 
@@ -190,14 +195,16 @@ def _parts(root: Path, path: Path, pins: dict) -> dict:
                 meshfile = _file(root, path.parent, uri, pins)
                 scale = _numbers(primitive.findtext("scale", "1 1 1"), 3)
                 check((scale > 0).all(), "mesh scale")
-                vertices = _mesh(root, meshfile, pins) * scale
+                vertices = _mesh(root, meshfile, pins, triangles=triangles) * scale
             elif primitive.tag == "box":
                 size = _numbers(primitive.findtext("size"), 3)
                 check((size > 0).all(), "invalid SDF box")
-                vertices = trimesh.creation.box(extents=size).vertices
+                block = trimesh.creation.box(extents=size)
+                vertices = block.triangles if triangles else block.vertices
             else:
                 raise ValueError("unsupported SDF shape")
-            entries.append(trimesh.transform_points(vertices, transform))
+            points = trimesh.transform_points(vertices.reshape(-1, 3), transform)
+            entries.append(points.reshape(vertices.shape))
         check(bool(entries), "missing SDF " + role)
         result[role] = entries
     return result
@@ -302,7 +309,11 @@ def entrances(
     from shapely.geometry import box
     from shapely.ops import unary_union
 
-    shell = _parts(root, _file(root, root, room["sdf_path"], pins), pins)
+    from control import d_shell
+
+    shell = _parts(
+        root, _file(root, root, room["sdf_path"], pins), pins, triangles=True
+    )
     area = box(*rect)
     lanes = unary_union([box(*r) for r in passages])
     check(
@@ -312,91 +323,7 @@ def entrances(
         and not lanes.buffer(-eps).is_empty,
         "outside or disconnected passage",
     )
-    xmin, ymin, xmax, ymax = rect
-    walls = {
-        "south": (1, ymin, 1.0),
-        "north": (1, ymax, -1.0),
-        "west": (0, xmin, 1.0),
-        "east": (0, xmax, -1.0),
-    }
-    gates = {}
-    for door in room["openings"]:
-        if door["opening_type"] not in ("door", "open"):
-            continue
-        check(door["wall_direction"] in walls, "opening direction")
-        axis, value, sign = walls[door["wall_direction"]]
-        u = 1 - axis
-        start, end = np.array(door["wall_start"]), np.array(door["wall_end"])
-        center = np.asarray(door["center_world"], dtype=float)
-        width = door["width"]
-        check(
-            width > 2 * eps
-            and door["height"] > 0
-            and door["sill_height"] == 0
-            and center.shape == (3,)
-            and abs(center[2] - door["height"] / 2) <= eps
-            and door["height"] <= room["wall_height"] + eps
-            and rect[u] <= min(start[u], end[u])
-            and max(start[u], end[u]) <= rect[u + 2]
-            and abs(center[axis] - value) <= eps
-            and abs(start[axis] - value) <= eps
-            and abs(end[axis] - value) <= eps
-            and abs(abs(center[u] - start[u]) - door["position_along_wall"]) <= eps
-            and min(start[u], end[u]) <= center[u] - width / 2
-            and max(start[u], end[u]) >= center[u] + width / 2,
-            "unbound door",
-        )
-        normal = door.get("wall_inward_normal")
-        check(
-            not normal or (normal[axis] == sign and normal[u] == 0),
-            "foreign inward direction",
-        )
-        depth = room["wall_thickness"]
-        check(depth > eps, "invalid wall thickness")
-        p, q = center[:2].copy(), center[:2].copy()
-        p[u] -= width / 2 - eps
-        q[u] += width / 2 - eps
-        p[axis] -= sign * depth
-        q[axis] += sign * depth
-        gate = box(*p, *q)
-        check(lanes.covers(gate.intersection(area)), "passage misses entrance")
-        key = door["opening_id"]
-        check(key and key not in gates, "duplicate door")
-        gates[key] = (gate, door["height"])
-    check(bool(gates), "no opening evidence")
-    for pieces in shell.values():
-        floors = []
-        for piece in pieces:
-            lo, hi = _extent(piece)
-            if abs(hi[2]) <= eps and lo[2] < 0:
-                from itertools import product
-
-                check(
-                    len(piece) == 8
-                    and set(map(tuple, piece))
-                    == set(product(*zip(lo, hi, strict=True))),
-                    "unsupported floor",
-                )
-                floors.append(box(*lo[:2], *hi[:2]))
-                continue
-            obstacle = box(*lo[:2], *hi[:2])
-            for gate, height in gates.values():
-                check(
-                    hi[2] <= eps
-                    or lo[2] >= height - eps
-                    or not obstacle.intersects(gate),
-                    "door blocked by shell",
-                )
-            check(
-                hi[2] <= eps
-                or lo[2] >= room["wall_height"] - eps
-                or not area.buffer(-eps).intersects(obstacle),
-                "unsupported interior shell",
-            )
-        check(
-            floors and unary_union(floors).covers(area.buffer(-eps)), "unverified floor"
-        )
-    return sorted(gates)
+    return d_shell.prove(shell, room, rect, lanes, eps)
 
 
 def distinct(options: tuple, limits: object) -> None:
