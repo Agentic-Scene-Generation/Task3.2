@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 
 from scenesmith.scene_expert import natural_visit
 from scenesmith.scene_expert import routing_dispatch as routing
-from scenesmith.scene_expert.qwen4 import designer_session, visit
+from scenesmith.scene_expert.qwen4 import designer_session, service, visit
 from scenesmith.scene_expert.slow_memory import repair_index
 from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 from scenesmith.scene_expert.slow_memory.opsd import fast_v2 as f
@@ -271,12 +272,24 @@ class Bridge:
 
 
 async def exercise(
-    cap: e.ColdCapture, description: str, data: bytes, runtime: Any
+    cap: e.ColdCapture,
+    description: str,
+    data: bytes,
+    runtime: Any,
+    *,
+    receipt: dict | None = None,
 ) -> dict:
     """One cold visit in a dedicated process. No model, tool or network fallback."""
     bridge = Bridge(cap, runtime)
     try:
-        receipt = launch(cap, description, data, runtime)
+        if receipt is None:
+            check(cap.rehearsal, "missing owned launch")
+            receipt = launch(cap, description, data, runtime)
+        check(
+            receipt
+            == f._read_json(cap.native(cap.private / "policy_run_receipt.json")),
+            "launch changed",
+        )
         with _roots(cap.private):
             token = routing.REPAIR_OBSERVER.set(bridge)
             try:
@@ -333,6 +346,89 @@ async def exercise(
         raise
 
 
+def _ports_free(*ports: int) -> None:
+    for port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
+
+
+def _join(cap: e.ColdCapture, identity: dict, pin: str) -> None:
+    """Require a byte-exact bijection between the SDK trace and the owned slot."""
+    journal = cap.private / "q8_private"
+    seen = set()
+    expected = set()
+    for i in range(len(cap.requests)):
+        row = f._read_json(cap.native(cap.private / f"{i}.dispatch"))
+        rid = row["request_id"]
+        check(rid in cap.requests and rid not in seen, "foreign or repeated forwarding")
+        seen.add(rid)
+        names = [
+            journal / f"{rid}.{suffix}"
+            for suffix in ("request.bin", "response.bin", "receipt.json")
+        ]
+        expected.update(names)
+        req, reply, raw = map(cap.native, names)
+        proof = f._read_json(raw)
+        check(
+            proof["identity"] == identity
+            and proof["service_sha256"] == pin
+            and proof["ordinal"] == i
+            and all(proof[k] == v for k, v in row.items())
+            and proof["observation_sha256"] == row["request_sha256"] == digest(req)
+            and proof["response_sha256"] == digest(reply)
+            and proof["served_model"] == e.contract.ALIAS
+            and req == cap.native(cap.private / f"{i}.request")
+            and reply == cap.native(cap.private / f"{i}.reply"),
+            "gateway and application disagree",
+        )
+    check(
+        seen == cap.requests and seen and set(journal.iterdir()) == expected,
+        "unmatched gateway attempt",
+    )
+
+
+def _owned_visit(
+    cap: e.ColdCapture, description: str, data: bytes, runtime: Any
+) -> dict:
+    from urllib.parse import urlsplit
+
+    port = runtime.site.service_port
+    gateway_port = urlsplit(runtime.endpoint).port
+    check(
+        gateway_port and gateway_port != port and runtime._transport is None,
+        "foreign endpoint",
+    )
+    _ports_free(port, gateway_port)
+    receipt = launch(cap, description, data, runtime)
+    identity = receipt["identity"]
+    path = cap.private / "service.json"
+    with service.owned_service(cap.private, port, identity) as (client, verify):
+        raw = cap.native(path)
+        service.validate_receipt(f._read_json(raw), identity, port)
+        pin = digest(raw)
+
+        def bound() -> str:
+            check(verify() == pin and cap.native(path) == raw, "changed service")
+            return pin
+
+        bound()
+        with service.gateway(
+            cap.private,
+            cap.plan.assignment.task.case,
+            identity,
+            client,
+            bound,
+            port=gateway_port,
+        ) as endpoint:
+            check(endpoint == runtime.endpoint, "unfrozen gateway")
+            deliveries = asyncio.run(
+                exercise(cap, description, data, runtime, receipt=receipt)
+            )
+        bound()
+        _join(cap, identity, pin)
+    return deliveries
+
+
 def run(capture: e.ColdCapture, description: str, data: bytes) -> dict:
     """Production requires the PI-frozen native dependencies and independent readers."""
     check(not capture.rehearsal, "no rehearsal in live entry")
@@ -345,6 +441,18 @@ def run(capture: e.ColdCapture, description: str, data: bytes) -> dict:
     )
     runtime = d_provider.open_visit(capture.private, description, data)
     try:
-        return asyncio.run(exercise(capture, description, data, runtime))
+        return _owned_visit(capture, description, data, runtime)
+    except BaseException as exc:
+        capture._save(
+            "owned_failure.json",
+            e._wire(
+                {
+                    "error": type(exc).__name__,
+                    "requests": len(capture.requests),
+                    "halted": capture.halted,
+                }
+            ),
+        )
+        raise
     finally:
         runtime.close()

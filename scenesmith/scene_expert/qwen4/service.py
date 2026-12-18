@@ -216,7 +216,14 @@ def owned_service(
                 if time.monotonic() >= next_poll:
                     next_poll = time.monotonic() + 1
                     try:
-                        if client.get("/health", timeout=0.2).status_code == 200:
+                        if (
+                            any(
+                                s.status == "LISTEN"
+                                and (s.laddr.ip, s.laddr.port) == ("127.0.0.1", port)
+                                for s in proc.net_connections(kind="inet")
+                            )
+                            and client.get("/health", timeout=0.2).status_code == 200
+                        ):
                             break
                     except httpx.TransportError:
                         pass
@@ -282,7 +289,13 @@ def owned_service(
 
 @contextmanager
 def gateway(
-    output: Path, case: str, session: dict, client: httpx.Client, verify: Callable
+    output: Path,
+    case: str,
+    session: dict,
+    client: httpx.Client,
+    verify: Callable,
+    *,
+    port: int = 0,
 ) -> Iterator[str]:
     """Join the application's pre-dispatch SHA to byte-exact, header-free private evidence."""
     journal = output / "q8_private"
@@ -401,7 +414,11 @@ def gateway(
             self.end_headers()
             self.wfile.write(data)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+    require(
+        type(port) is int and (port == 0 or 1024 <= port <= 65535),
+        "invalid gateway port",
+    )
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:

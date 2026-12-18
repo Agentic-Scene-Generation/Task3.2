@@ -1519,9 +1519,18 @@ def sdk_visit(
             httpx.MockTransport(transport),
             case,
             initial=sequence is None or case == "initial",
+            paired=bool(release),
         )
     if release:
-        return _release_fixture(tmp_path, cap.plan, original, data, runtime, sent)
+        return _release_fixture(
+            tmp_path,
+            cap.plan,
+            original,
+            data,
+            runtime,
+            sent,
+            fault=None if release is True else release,
+        )
     deliveries = asyncio.run(d_native.exercise(cap, original, data, runtime))
     if case == "ghost":
         deliveries[0] = (edit(deliveries[0][0], instances=("new", "not_in_scene")), ())
@@ -2608,8 +2617,41 @@ def _native_tools():
     return RoomScene, RoomGeometry, FurnitureTools
 
 
+def _roster_imports():
+    """Only rendering, Blender, physics and reachability dependencies are stubbed."""
+    import sys
+    from types import SimpleNamespace
+
+    with pytest.MonkeyPatch.context() as mp:
+        for name, stubs in (
+            ("agent_utils.rendering_manager", {"RenderingManager": object}),
+            ("agent_utils.physics_tools", {"check_physics_violations": None}),
+            (
+                "agent_utils.reachability",
+                {"compute_reachability": None, "format_reachability_result": None},
+            ),
+            ("utils.openai", {"encode_image_to_base64": None}),
+        ):
+            mp.setitem(sys.modules, "scenesmith." + name, SimpleNamespace(**stubs))
+        from scenesmith.furniture_agents.tools.scene_tools import SceneTools
+        from scenesmith.furniture_agents.tools.vision_tools import VisionTools
+
+        assert VisionTools and SceneTools
+
+
 def _native_site(
-    root, cap, data, original, instructions, text, look, transport, case, *, initial
+    root,
+    cap,
+    data,
+    original,
+    instructions,
+    text,
+    look,
+    transport,
+    case,
+    *,
+    initial,
+    paired=False,
 ):
     """Self-contained two-sofa obligation with two competing follow-on positions."""
     from dataclasses import replace
@@ -2671,15 +2713,15 @@ def _native_site(
             bbox_max=np.array([x, y, 0.7]),
         )
 
-    def place(k, x, y):
+    def place(k, x, y, yaw=0.0):
         obj = copy_scene_object_with_new_pose(
-            scene, assets[k], x, y, 0.0, 0.0, 0.0, 0.0
+            scene, assets[k], x, y, 0.0, 0.0, 0.0, yaw
         )
         scene.add_object(obj)
         return obj
 
-    place("seat", -1.3, 2.0)
-    place("table", 0.0, 0.6)
+    place("seat", -1.3, 2.0, np.pi if paired else 0.0)
+    place("table", -0.15 if paired else 0.0, 2.0 if paired else 0.6)
     place("shelf", 2.9, 0.0)
     vis = tuple(assets)
     if initial:
@@ -2716,6 +2758,7 @@ def _native_site(
         origin=h(original),
         admission={"records": {"success": [], "failure": []}},
         endpoint="http://127.0.0.1:7999/v1",
+        service_port=7998,
         instructions=instructions,
         prompt=text,
         visible=vis,
@@ -2774,6 +2817,11 @@ def _native_site(
             listing, on_invoke_tool=partial
         )
     tools = [look, *furniture.tools.values()]
+    if paired:
+        from control import d_prepare
+
+        _roster_imports()
+        tools = d_prepare.native_tools(scene, items, site.config)
     intent = di.freeze_sdk_turn(
         designer_session.initial_messages(
             instructions, [{"role": "user", "content": text}]
@@ -2882,6 +2930,8 @@ def _native_site(
             {"admission": {"records": {"success": ["old"], "failure": []}}},
             {"visible": ["seat"]},
             {"endpoint": "http://example.com/v1"},
+            {"service_port": 7999},
+            {"service_port": 65536},
         ):
             changed = raw(
                 {**json.loads(data), "site": {**json.loads(data)["site"], **change}}
@@ -3471,7 +3521,167 @@ def test_f2_receipt_precedes_delivery_in_funnel():
     assert rows["rows"][4]["denominator"] is None
 
 
-def _release_fixture(tree, plan, original, data, runtime, sent):
+def _offline_slot(mp, runtime, sent, fault):
+    """Run the real owner and HTTP handler with synthetic process facts and in-memory I/O."""
+    import io
+    import sys
+    from types import SimpleNamespace as NS
+
+    import httpx
+
+    from scenesmith.scene_expert.qwen4 import contract as ct
+    from scenesmith.scene_expert.qwen4 import service as svc
+
+    port = runtime.site.service_port
+    spec = svc.bundle()
+    paths = [svc.ROOT / p["name"] for p in spec["parts"]]
+    files = {svc.ROOT / p["name"]: (1, 2, p["size"], 4, 5) for p in spec["parts"]}
+    observed = set(files)
+    if fault == "projection":
+        observed.remove(paths[-1])
+    if fault == "shard":
+        observed.remove(paths[1])
+    stamps = {**files, svc.SERVER: (1, 2, 3, 4, 5)}
+    started = []
+    ended = []
+
+    bound = []
+
+    class Probe:
+        def __init__(self, family, kind):
+            assert family == "inet" and kind == "stream"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, addr):
+            assert addr == ("127.0.0.1", (port, 7999)[len(bound)])
+            bound.append(addr)
+            if fault == "occupied" and addr[1] == 7999:
+                raise OSError("busy")
+
+    ports = NS(socket=Probe, AF_INET="inet", SOCK_STREAM="stream")
+
+    def spawn(argv, **kwargs):
+        assert (
+            len(bound) == 2 and not started and argv == svc.service_command(spec, port)
+        )
+        started.append(argv)
+        return NS(
+            pid=121,
+            poll=lambda: None,
+            terminate=lambda: ended.append(True),
+            wait=lambda **kw: 0,
+        )
+
+    calls = []
+
+    def creation():
+        calls.append(len(sent))
+        # Let the first response complete, then replace the PID's owner.
+        return 11.0 if fault == "pid" and calls.count(1) >= 2 else 10.0
+
+    proc = NS(
+        pid=121,
+        create_time=creation,
+        is_running=lambda: True,
+        exe=lambda: str(svc.SERVER),
+        cmdline=lambda: started[0],
+        net_connections=lambda **kw: [
+            NS(status="LISTEN", laddr=NS(ip="127.0.0.1", port=port))
+        ],
+    )
+    mp.setattr(svc, "check_files", lambda root, s: files)
+    mp.setattr(svc, "dependencies", lambda: {svc.SERVER: stamps[svc.SERVER]})
+    mp.setattr(svc, "environment", dict)
+    mp.setattr(svc, "subprocess", NS(Popen=spawn, STDOUT=-2))
+    mp.setitem(sys.modules, "psutil", NS(Process=lambda pid: proc))
+    mp.setattr(svc, "_observe", lambda pid, expected: observed)
+    mp.setattr(svc, "stamp", stamps.__getitem__)
+
+    # The template constant also pins the visit itself. Substitute only inside the simulated props check.
+    def props(models, settings, adapters):
+        with pytest.MonkeyPatch.context() as tmp:
+            tmp.setattr(ct, "EFFECTIVE_SHA", h("offline"))
+            tmp.setattr(ct, "TEMPLATE_SHA", h("offline\n"))
+            ct.check_service(models, settings, adapters)
+
+    mp.setattr(svc, "check_service", props)
+
+    def backend(req):
+        if req.method == "POST":
+            return runtime._transport.handle_request(req)
+        return httpx.Response(
+            200,
+            json={
+                "/health": {},
+                "/v1/models": {"data": [{"id": svc.ALIAS}]},
+                "/lora-adapters": ["unknown"] if fault == "adapter" else [],
+                "/props": {
+                    "chat_template": "offline",
+                    "total_slots": 1,
+                    "modalities": {"vision": True},
+                    "default_generation_settings": {"n_ctx": 32768},
+                },
+            }[req.url.path],
+        )
+
+    client = httpx.Client
+    mp.setattr(
+        svc,
+        "httpx",
+        NS(
+            Client=lambda **kw: client(transport=httpx.MockTransport(backend), **kw),
+            TransportError=httpx.TransportError,
+        ),
+    )
+    handlers = []
+
+    class InMemory:
+        def __init__(self, addr, handler):
+            assert addr == ("127.0.0.1", 7999)
+            self.server_port = addr[1]
+            handlers.append(handler)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    mp.setattr(svc, "ThreadingHTTPServer", InMemory)
+
+    def forward(request):
+        assert request.url.port == 7999 and len(handlers) == 1
+        handler = object.__new__(handlers[0])
+        handler.path = request.url.path
+        handler.headers = request.headers
+        handler.rfile = io.BytesIO(request.content)
+        handler.wfile = io.BytesIO()
+        code = []
+        handler.send_response = code.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler.do_POST()
+        return httpx.Response(
+            code[0],
+            content=handler.wfile.getvalue(),
+            headers={"Content-Type": "application/json"},
+        )
+
+    return ports, httpx.MockTransport(forward), started, ended
+
+
+def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
     """Offline Python release rehearsal. No real credentials, sockets or service constructors."""
     import importlib.util
     import sys
@@ -3487,24 +3697,48 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
     from scenesmith.agent_utils.asset_registry import AssetRegistry
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 
-    _, _, FurnitureTools = _native_tools()
+    _native_tools()
     assert plan.job == job("fake") and original == "A seat near a table."
     ctrl = tree / "control"
-    readers = ctrl / "readers"
-    readers.mkdir(parents=True)
+    ctrl.mkdir(parents=True)
     src = Path(__file__).resolve().parents[2] / "control"
     for name in ("d_native.py", "d_provider.py", "entry.sh"):
         (ctrl / name).write_bytes((src / name).read_bytes())
+    from control import d_prepare
+
+    draft = json.loads(data)
+    for k in ("initial", "generator", "candidates", "tolerance"):
+        del draft["site"]["duty"][k]
+    draft["geometry"] = {
+        "partner": "sofa_0",
+        "table": "table_0",
+        "local_front": [-1.0, 0.0],
+        "limits": {
+            "max_error_m": 0.12,
+            "facing_deg": 8.0,
+            "floor_error_m": 0.002,
+            "uncertainty_m": 1e-8,
+            "uncertainty_deg": 1e-7,
+        },
+        "passages": [[-4.0, -4.0, -3.0, -2.0]],
+        "options": [
+            [{"asset": "lamp", "x": x, "y": y, "yaw_deg": 0.0}]
+            for x, y in [(0.0, -2.0), (1.0, 2.0)]
+        ],
+    }
+    blob = e._wire(draft)
+    report = d_prepare.prepare(tree, blob, digest(blob))
+    with pytest.raises(ValueError, match="already prepared"):
+        d_prepare.prepare(tree, blob, digest(blob))
+    pins = report["readers"]
+    data = (tree / "private" / "inputs.json").read_bytes()
+    assert (
+        digest(data) == report["inputs"]
+        and report["tools"] == plan.tools
+        and report["rendered"] == plan.rendered
+    )
+    plan = edit(plan, inputs=digest(data))
     (ctrl / "source.sha256").write_bytes(b"synthetic release only\n")
-    pins = []
-    for i in range(2):
-        code = (
-            "from offline_test_readers import blind\n"
-            "def read(blob,phase):\n"
-            f"    return blind[{i}](blob,phase).model_dump(exclude={{'reader'}})\n"
-        ).encode()
-        pins.append(digest(code))
-        (readers / (pins[-1] + ".py")).write_bytes(code)
     audit = sources.Audit(
         version="opsd.source.v1",
         assignments=(plan.assignment.pin,),
@@ -3517,7 +3751,6 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
         graph=(),
     )
     (tree / "private" / "audit.json").write_bytes(audit.wire())
-    (tree / "private" / "inputs.json").write_bytes(data)
     now = time.time_ns()
     plan = edit(
         plan,
@@ -3570,8 +3803,15 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
             assert self.scene is not runtime.scene
 
         def _create_designer_tools(self):
-            tools = FurnitureTools(self.scene, self.asset_manager, self.cfg)
-            return [runtime.tools[0], *tools.tools.values()]
+            renderer = SimpleNamespace(
+                render_scene=lambda *args, **kwargs: tree / "pixels"
+            )
+            return d_prepare.native_tools(
+                self.scene,
+                self.asset_manager.list_available_assets(),
+                runtime.site.config,
+                renderer=renderer,
+            )
 
         def cleanup(self):
             stages.append("cleanup")
@@ -3580,7 +3820,7 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
 
     def offline(self, *args, **kwargs):
         assert isinstance(runtime._transport, httpx.MockTransport)
-        kwargs["transport"] = runtime._transport
+        kwargs["transport"] = via_gateway
         original_client(self, *args, **kwargs)
 
     original_component = f.component
@@ -3614,11 +3854,6 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
         mp.setattr(f, "component", lambda a, domain: original_component(a, "synthetic"))
         mp.setitem(
             sys.modules,
-            "offline_test_readers",
-            SimpleNamespace(blind=tuple(runtime.readers.values())),
-        )
-        mp.setitem(
-            sys.modules,
             "scenesmith.furniture_agents.stateful_furniture_agent",
             SimpleNamespace(StatefulFurnitureAgent=Actor),
         )
@@ -3635,7 +3870,37 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
             mp.setitem(sys.modules, spec.name, module)
             mp.setattr(control, name, module, raising=False)
             spec.loader.exec_module(module)
+        ports, via_gateway, started, ended = _offline_slot(mp, runtime, sent, fault)
+        mp.setattr(control.d_native, "socket", ports)
+        if fault:
+            from agents.exceptions import AgentsException
+            from openai import APIError
+
+            try:
+                first = e.main()
+            except (APIError, AgentsException):
+                first = 2
+            assert first == 2 and stages == ["test_actor", "cleanup"]
+            assert len(sent) == int(fault == "pid")
+            assert len(started) == len(ended) == int(fault != "occupied")
+            assert (
+                e.main() == 2
+                and len(sent) == int(fault == "pid")
+                and len(started) == int(fault != "occupied")
+            )
+            private = tree / "outputs" / "scenersi" / plan.job.run / "private"
+            assert (private / "owned_failure.json").is_file() and not (
+                private / "window.json"
+            ).exists()
+            return {
+                "fault": fault,
+                "first": first,
+                "duplicate": 2,
+                "requests": len(sent),
+                "launches": len(started),
+            }
         first = e.main()
+        assert len(started) == len(ended) == 1
         assert first == 0, (first, stages)
         assert len(sent) == 4 and stages == ["test_actor", "cleanup"]
         assert e.main() == 2 and len(sent) == 4 and stages == ["test_actor", "cleanup"]
@@ -3646,6 +3911,8 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
     assert {r.reader for r in win.traces[-1].delivery.reads} == set(pins)
     return {
         "synthetic": True,
+        "preflight": report,
+        "use": f.audit_use(win).status,
         "first": first,
         "duplicate": 2,
         "requests": len(sent),
@@ -3656,6 +3923,21 @@ def _release_fixture(tree, plan, original, data, runtime, sent):
         "official": f.extract(win).status,
         "writes": audit_out["bank_writes"],
     }
+
+
+@pytest.mark.parametrize("fault", ["occupied", "pid", "projection", "shard", "adapter"])
+def test_f2_release_rejects_foreign_process(tmp_path, fault):
+    pytest.importorskip("pydrake")
+    tree = tmp_path / "offline"
+    result = sdk_visit(
+        tree,
+        "base",
+        native=True,
+        sequence=("list", "look", "add"),
+        release=fault,
+        asset_root=tree / "private",
+    )
+    assert result["fault"] == fault
 
 
 def test_f2_release_fixture(tmp_path):
@@ -3962,3 +4244,247 @@ def test_f2_geometry_range_needs_independent_scope():
     ):
         refused = bounded(changed)
         assert refused.strict is None and any(reason in i for i in refused.issues)
+
+
+@pytest.mark.parametrize(
+    "expected", ["MISSING", "CONFLICT", "NO_SPACE", "FOREIGN", "DRIFT"]
+)
+def test_f2_use_rechecked_at_freeze_and_readback(expected):
+    seed = trial()
+    w = seed.window
+    t = w.traces[0]
+    key = "delivery" if expected in {"FOREIGN", "DRIFT"} else "immediate"
+    out = getattr(t, key)
+    a, b = out.reads
+    value = {
+        "MISSING": None,
+        "CONFLICT": (h("a"),),
+        "NO_SPACE": (),
+        "FOREIGN": (h("intruder"),),
+        "DRIFT": (h("c"),),
+    }[expected]
+    reads = (
+        edit(a, survivors=value),
+        b if expected in {"MISSING", "CONFLICT"} else edit(b, survivors=value),
+    )
+    t = edit(t, **{key: edit(out, reads=reads)})
+    w = f.Window.decode(edit(w, traces=(t,)).encode())
+    assert f.extract(w).status == "first_placement"
+    assert f.audit_use(w).status == expected
+    rev = review(w, seed.review.parent)
+    with pytest.raises(ValueError, match="unverified experience use"):
+        f.freeze(w, rev, rev.pin)
+    fake = edit(seed, window=w, review=rev, bank=edit(seed.bank, review=rev.pin))
+    with pytest.raises(ValueError, match="unverified experience use"):
+        c.approve_v2(fake, fake.pin, encode)
+
+
+def test_f2_access_unaffected_by_joint_inventory():
+    w = donor()
+    obs = w.observations[0]
+    ctx = obs.pre.context
+    ctx = edit(ctx, applicability=edit(ctx.applicability, relation="access"))
+    obs = edit(obs, pre=edit(obs.pre, kind="access", context=ctx))
+    w = edit(w, observations=(obs,), traces=(trace(obs, slots=""),))
+    assert f.audit_use(w).status == "ACCESS"
+    rev = review(w, h("parent"))
+    assert f.snapshot(w, rev, rev.pin).card.kind == "access"
+
+
+@pytest.mark.parametrize(
+    "mode", ["exact", "other_left", "still_free", "unverified", "noop", "drift"]
+)
+def test_f2_use_only_consumes_complete_frozen_group(mode):
+    w = donor()
+    obs = w.observations[0]
+    chair = f.Instance(
+        identity="new",
+        asset="seat",
+        scale=1.0,
+        matrix=(
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            2.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ),
+    )
+    lamp = edit(
+        chair,
+        identity="lamp_1",
+        asset="lamp",
+        matrix=(
+            1.0,
+            0.0,
+            0.0,
+            -1.0,
+            0.0,
+            1.0,
+            0.0,
+            2.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ),
+    )
+    pin = f.joint_member((lamp,))
+    opts = edit(obs.witnesses, members=tuple(sorted((h("a"), h("b"), pin))))
+    obs = edit(
+        obs, witnesses=opts, pre=edit(obs.pre, witnesses_sha=digest(opts.encode()))
+    )
+    t = trace(obs)
+    begin = f.Snapshot(version=8, state=t.immediate.state, objects=(chair,))
+    placed = edit(lamp, scale=1.1) if mode == "unverified" else lamp
+    end = (
+        edit(begin, version=9)
+        if mode in ("noop", "drift")
+        else f.Snapshot(version=9, state=h("changed"), objects=(placed, chair))
+    )
+    change = f.Write(
+        version=9,
+        before=begin,
+        after=end,
+        call_id="second",
+        affected=begin.changes(end),
+    )
+    kept = (pin, h("a")) if mode == "other_left" else (pin,)
+    left = {"noop": (pin,), "still_free": (pin,), "other_left": (h("a"),)}.get(mode, ())
+    instant = edit(
+        t.immediate, reads=tuple(edit(r, survivors=kept) for r in t.immediate.reads)
+    )
+    delivery = edit(
+        t.delivery,
+        state=end.state,
+        instances=end.ids,
+        version=9,
+        reads=tuple(edit(r, state=end.state, survivors=left) for r in t.delivery.reads),
+    )
+    w = edit(
+        w,
+        observations=(obs,),
+        traces=(edit(t, immediate=instant, delivery=delivery, subsequent=(change,)),),
+    )
+    assert f.extract(w).status == "first_placement"
+    result = f.audit_use(w)
+    assert (
+        result.status
+        == {
+            "exact": "CONSUMED",
+            "other_left": "CONSUMED",
+            "still_free": "MANUAL",
+            "noop": "ELIGIBLE",
+            "unverified": "MANUAL",
+            "drift": "DRIFT",
+        }[mode]
+    )
+    assert result.writes == (change.pin,)
+    assert result.consumed == (pin if mode in {"exact", "other_left"} else None)
+
+
+def test_f2_pinned_readers_rebuild_and_disagree_with_false_success(tmp_path):
+    pytest.importorskip("pydrake")
+    from control import d_prepare
+    from control import d_provider as dp
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    tree = tmp_path / "standalone"
+    out = sdk_visit(
+        tree,
+        "base",
+        native=True,
+        sequence=("look", "list", "add"),
+        release=True,
+        asset_root=tree / "private",
+    )
+    assert out["use"] == "ELIGIBLE"
+    assert {
+        "observe_scene",
+        f.ADD,
+        "list_available_assets",
+        "get_current_scene_state",
+        "check_physics",
+    } <= set(out["tools"])
+    raw_data = (tree / "private" / "inputs.json").read_bytes()
+    site = dp.Site.model_validate_json(e._wire(json.loads(raw_data)["site"]))
+    pins = tuple(out["readers"])
+    readers = dp.load_readers(tree, site, pins)
+    private = tree / "outputs" / "scenersi" / "runfake" / "private"
+    frame = f.Snapshot.decode((private / "scene.1.json").read_bytes())
+    new = next(row for row in frame.objects if row.identity == "sofa_1")
+
+    def read(objects):
+        snap = edit(frame, objects=tuple(reversed(objects)), state=h("probe"))
+        a, b = (fn(snap.encode(), "delivery") for fn in readers.values())
+        assert a != b and edit(a, reader=b.reader) == b
+        return a
+
+    result = read(frame.objects)
+    assert result.guards.safe and result.target and len(result.survivors) == 1
+
+    def change(x, y, rot=1.0):
+        matrix = (
+            rot,
+            0.0,
+            0.0,
+            x,
+            0.0,
+            rot,
+            0.0,
+            y,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        )
+        return read(
+            [o if o != new else edit(new, matrix=matrix) for o in frame.objects]
+        )
+
+    assert change(1.0, 2.0, -1.0).target is False
+    assert change(1.5, 2.0).target is False
+    assert change(-0.15, 2.0).guards.collision is False
+    assert change(-3.4, -3.0).guards.passage is False
+    assert change(4.0, 2.0).guards.constraints is False
+    assert change(0.82, 2.0).guards.collision is None
+    assert change(1.24, 2.0).target is None
+    assert (
+        read([o for o in frame.objects if o.identity != "shelf_0"]).guards.safe is False
+    )
+    for reader in readers.values():
+        tilted = tuple(edit(o, scale=1.1) if o == new else o for o in frame.objects)
+        assert reader(edit(frame, objects=tilted).encode(), "instant") is None
+    with pytest.raises(ValueError):
+        dp.load_readers(tree, site, (pins[0], pins[0]))
+    with pytest.raises(ValueError):
+        dp.load_readers(tree, edit(site, duty=edit(site.duty, frame=h("wrong"))), pins)
+    path = tree / "control" / "readers" / (pins[0] + ".py")
+    with path.open("ab") as stream:
+        stream.write(b"# changed")
+    with pytest.raises(ValueError, match="release drift"):
+        dp.load_readers(tree, site, pins)
+    with (tree / "private" / "seat.obj").open("ab") as stream:
+        stream.write(b"# changed")
+    with pytest.raises(ValueError, match="changed reader asset"):
+        dp.load_readers(tree, site, tuple(reversed(pins)))
+    with pytest.raises(ValueError, match="unexpected draft"):
+        d_prepare.prepare(tree, b"{}", h("other"))

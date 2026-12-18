@@ -73,6 +73,7 @@ class Site(f.F1):
     origin: Hash
     admission: dict
     endpoint: str
+    service_port: int
     instructions: str
     prompt: str
     visible: tuple[Key, ...]
@@ -80,6 +81,16 @@ class Site(f.F1):
     room: dict
     config: dict
     duty: Duty
+
+    def valid_ports(self) -> bool:
+        """Require independent, unprivileged, loopback-only service and gateway ports."""
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", self.endpoint)
+        return (
+            match is not None
+            and 1024 <= int(match[1]) <= 65535
+            and 1024 <= self.service_port <= 65535
+            and self.service_port != int(match[1])
+        )
 
 
 def poses(raw: bytes) -> dict[str, f.Measured]:
@@ -163,8 +174,7 @@ def validate_site(plan: e.ColdPlan, description: str, data: bytes) -> Site:
         and not policy.get("adapter_sha256")
         and not policy.get("adapter_scale")
         and site.admission == {"records": {"success": [], "failure": []}}
-        and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", site.endpoint)
-        and int(site.endpoint.rsplit(":", 1)[1].split("/")[0]) < 65536
+        and site.valid_ports()
         and site.visible
         and not set(site.visible).intersection({"wall", "floor"})
         and f.unique(site.visible)
@@ -427,7 +437,7 @@ def restore(site: Site, root: Path) -> tuple[Any, list]:
     return scene, assets
 
 
-def _reader(root: Path, pin: str) -> Callable:
+def _reader(root: Path, pin: str, site: Site) -> Callable:
     """Only exact reader modules from the independently signed, read-only release."""
     from importlib.util import module_from_spec, spec_from_file_location
 
@@ -438,6 +448,29 @@ def _reader(root: Path, pin: str) -> Callable:
     # Execute exactly the authenticated bytes, never an adjacent cached .pyc.
     exec(compile(source, str(path), "exec"), module.__dict__)  # noqa: S102 - PI-signed release code verified above
 
+    facts = module.SPEC
+    duty = site.duty
+    check(
+        digest(e._wire(facts)) == duty.generator
+        and facts["initial"] == duty.initial
+        and tuple(sorted(facts["options"])) == duty.candidates
+        and facts["obligation"]
+        == duty.model_dump(
+            mode="json", exclude={"initial", "generator", "tolerance", "candidates"}
+        )
+        and digest(e._wire(facts["geometry"]["limits"])) == duty.tolerance,
+        "reader bound to different obligation",
+    )
+    for name, expected in facts["assets"].items():
+        file = root / "private" / name
+        check(
+            file.is_relative_to(root / "private")
+            and file.resolve() == file
+            and file.is_file()
+            and digest(file.read_bytes()) == expected,
+            "changed reader asset",
+        )
+
     def read(raw: bytes, phase: str) -> f.Reading | None:
         result = module.read(raw, phase)
         if result is None:
@@ -445,6 +478,12 @@ def _reader(root: Path, pin: str) -> Callable:
         return f.Reading(reader=pin, **result)
 
     return read
+
+
+def load_readers(root: Path, site: Site, pins: tuple[str, ...]) -> dict:
+    """Recheck both content pins, frozen duty and referenced files before service startup."""
+    check(len(pins) == 2 and f.unique(pins), "reader pair")
+    return {k: _reader(root, k, site) for k in pins}
 
 
 def open_visit(private: Path, description: str, data: bytes) -> Provider:
@@ -484,7 +523,7 @@ def open_visit(private: Path, description: str, data: bytes) -> Provider:
     e._pinned(ctrl / "d_provider.py", plan.provider)
     site = validate_site(plan, description, data)
     scene, assets = restore(site, root / "private")
-    readers = {k: _reader(root, k) for k in plan.readers}
+    readers = load_readers(root, site, plan.readers)
     from omegaconf import OmegaConf
 
     from scenesmith.furniture_agents.stateful_furniture_agent import (

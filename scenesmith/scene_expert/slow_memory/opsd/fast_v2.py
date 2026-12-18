@@ -783,6 +783,107 @@ def extract(window: Window) -> Extraction:
     return Extraction(status="UNKNOWN", event=None, rejected=tuple(rejected))
 
 
+def joint_member(objects: tuple[Instance, ...]) -> str:
+    """Commit to a complete simultaneous placement, independent of assigned instance IDs."""
+    check(bool(objects), "empty joint option")
+    poses = sorted((o.asset, o.scale, o.matrix) for o in objects)
+    return digest(
+        json.dumps(
+            ["joint-world-v1", poses], allow_nan=False, separators=(",", ":")
+        ).encode()
+    )
+
+
+class UseAudit(F1):
+    """Transferability of one sealed event. Never an authorization or a new score."""
+
+    window: Hash
+    status: Literal[
+        "NO_EVENT",
+        "ACCESS",
+        "MISSING",
+        "CONFLICT",
+        "FOREIGN",
+        "NO_SPACE",
+        "DRIFT",
+        "MANUAL",
+        "CONSUMED",
+        "ELIGIBLE",
+    ]
+    instant: tuple[Hash, ...] | None = None
+    delivery: tuple[Hash, ...] | None = None
+    writes: tuple[Hash, ...] = ()
+    consumed: Hash | None = None
+
+
+def audit_use(window: Window) -> UseAudit:
+    """Audit both witness sets in the original universe, even after a successful ADD."""
+    result = extract(window)
+    if result.event is None:
+        return UseAudit(window=window.pin, status="NO_EVENT")
+    index = result.event.decision
+    obs, trace = window.observations[index], window.traces[index]
+    if obs.pre.kind == "access":
+        return UseAudit(window=window.pin, status="ACCESS")
+    i, d = trace.immediate, trace.delivery
+    errors = []
+    slots = []
+    for out in (i, d):
+        try:
+            kept = out.slots(obs)
+        except ValueError:
+            errors.append("FOREIGN")
+            kept = None
+        else:
+            if kept is None:
+                errors.append(
+                    "MISSING"
+                    if not obs.witnesses.members
+                    or any(r.survivors is None for r in out.reads)
+                    else "CONFLICT"
+                )
+        slots.append(None if kept is None else tuple(sorted(kept)))
+    start, end = slots
+    writes = trace.subsequent
+    evidence = {
+        "window": window.pin,
+        "instant": start,
+        "delivery": end,
+        "writes": tuple(w.pin for w in writes),
+    }
+    if {r.reader for r in i.reads} != {r.reader for r in d.reads}:
+        errors.append("FOREIGN")
+    if errors:
+        return UseAudit(
+            status="FOREIGN" if "FOREIGN" in errors else errors[0], **evidence
+        )
+    if not start:
+        return UseAudit(status="NO_SPACE", **evidence)
+    # extract already checks adjacency, IDs, poses and every call. A signed
+    # candidate can only be consumed by exact, persistent native additions.
+    added = []
+    for w in writes:
+        if not w.affected:
+            continue
+        if set(w.affected) != set(w.after.ids) - set(w.before.ids):
+            return UseAudit(status="MANUAL", **evidence)
+        added.extend(x for x in w.after.objects if x.identity in w.affected)
+    if added:
+        member = joint_member(tuple(added))
+        if (
+            member in start
+            and member not in end
+            and set(end) < set(start)
+            and i.state != d.state
+        ):
+            return UseAudit(status="CONSUMED", consumed=member, **evidence)
+        return UseAudit(status="MANUAL", **evidence)
+    return UseAudit(
+        status="ELIGIBLE" if start == end and i.state == d.state else "DRIFT",
+        **evidence,
+    )
+
+
 class Review(F1):
     """External review commitment. A self-computed hash is never permission."""
 
@@ -803,6 +904,10 @@ def freeze(window: Window, review: Review, review_pin: str) -> api.CardEnvelope:
         and review.extraction == result.pin
         and window.completed < review.reviewed < review.published,
         "absent or stale review",
+    )
+    check(
+        audit_use(window).status in {"ACCESS", "ELIGIBLE", "CONSUMED"},
+        "unverified experience use",
     )
     t = window.traces[e.decision]
     reads = tuple(

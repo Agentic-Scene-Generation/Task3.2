@@ -1476,6 +1476,10 @@ def _d_review(
             "candidate": result.pin if result and result.event else None,
             "private_evidence_sha256": capture.seal,
             "bank_writes": 0,
+            "experience_use": capture.use.status
+            if getattr(capture, "use", None)
+            else None,
+            "use_sha256": capture.use.pin if getattr(capture, "use", None) else None,
         },
         "trace.json": {
             "rejected": result.rejected if result else None,
@@ -1569,6 +1573,8 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
         if window is not None:
             capture._save("window.json", window.encode())
             result = f.extract(window)
+            capture.use = f.audit_use(window)
+            capture._save("experience_use.json", capture.use.encode())
         else:
             result = f.Extraction(
                 status="STOP_HARM" if capture.halted else "UNKNOWN",
