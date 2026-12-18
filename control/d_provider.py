@@ -81,6 +81,7 @@ class Site(f.F1):
     room: dict
     config: dict
     duty: Duty
+    preview: dict | None = None
 
     def valid_ports(self) -> bool:
         """Require independent, unprivileged, loopback-only service and gateway ports."""
@@ -210,6 +211,16 @@ def catalog(objects: list[Any], visible: tuple[str, ...]) -> Callable[[Any], str
             return obj.object_type.value
         path = key(obj)
         check(path in paths, "hidden asset")
+        source = next(a for a in objects if str(a.object_id) == paths[path])
+        check(
+            all(
+                tuple(getattr(source, k)) == tuple(getattr(obj, k))
+                for k in ("bbox_min", "bbox_max")
+            )
+            and source.sdf_path == obj.sdf_path
+            and source.scale_factor == obj.scale_factor,
+            "instance/catalog mismatch",
+        )
         return paths[path]
 
     return resolve
@@ -470,6 +481,24 @@ def _reader(root: Path, pin: str, site: Site) -> Callable:
             and digest(file.read_bytes()) == expected,
             "changed reader asset",
         )
+
+    if hasattr(module, "MEASURED"):
+        from control import d_geometry
+
+        pins = dict(facts["assets"])
+        measured, record = d_geometry.measure(
+            root / "private",
+            site.model_dump(mode="json"),
+            pins,
+            facts["geometry"]["limits"]["uncertainty_m"],
+        )
+        check(
+            pins == facts["assets"]
+            and record == facts["measured"]
+            and measured == facts["boxes"],
+            "rebuilt mesh drift",
+        )
+        module.MEASURED = measured
 
     def read(raw: bytes, phase: str) -> f.Reading | None:
         result = module.read(raw, phase)

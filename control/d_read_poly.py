@@ -8,6 +8,7 @@ import numpy as np
 from shapely.geometry import Polygon, box
 
 SPEC: dict = {}
+MEASURED: dict = {}
 
 
 def _footprint(item: dict) -> tuple:
@@ -25,7 +26,7 @@ def _footprint(item: dict) -> tuple:
         rotation.T @ rotation, np.eye(2), atol=1e-12, rtol=0
     ):
         raise ValueError("not rigid")
-    w, h, height = SPEC["boxes"][item["asset"]]
+    w, h, height = MEASURED[item["asset"]]
     pts = np.array([[-w, -h], [w, -h], [w, h], [-w, h]])
     polygon = Polygon(pts @ rotation.T + pose[:2, 3])
     return polygon, pose[2, 3], pose[2, 3] + height

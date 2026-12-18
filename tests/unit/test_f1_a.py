@@ -3726,8 +3726,21 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
             for x, y in [(0.0, -2.0), (1.0, 2.0)]
         ],
     }
+    from unittest.mock import patch
+
+    from control import d_render
+
+    assert draft["site"].pop("preview", None) is None
+    parent_example(draft, tree / "private")
     blob = e._wire(draft)
-    report = d_prepare.prepare(tree, blob, digest(blob))
+
+    def offline(site, scene, assets):
+        renderer = SimpleNamespace(render_scene=lambda *args, **kwargs: tree / "pixels")
+        tools = d_prepare.native_tools(scene, assets, site.config, renderer=renderer)
+        return tools, d_render.observe_tools(tree, tools)
+
+    with patch.object(d_render, "native", offline):
+        report = d_prepare.prepare(tree, blob, digest(blob))
     with pytest.raises(ValueError, match="already prepared"):
         d_prepare.prepare(tree, blob, digest(blob))
     pins = report["readers"]
@@ -3738,6 +3751,12 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
         and report["rendered"] == plan.rendered
     )
     plan = edit(plan, inputs=digest(data))
+    unverified = json.loads(data)
+    del unverified["site"]["preview"]
+    raw = e._wire(unverified)
+    with pytest.raises(ValueError, match="unverified native preflight"):
+        d_render.before_claim(tree, edit(plan, inputs=digest(raw)), original, raw)
+    assert not (tree.parent / "opsd_ledger" / "cold" / plan.job.run).exists()
     (ctrl / "source.sha256").write_bytes(b"synthetic release only\n")
     audit = sources.Audit(
         version="opsd.source.v1",
@@ -4488,3 +4507,239 @@ def test_f2_pinned_readers_rebuild_and_disagree_with_false_success(tmp_path):
         dp.load_readers(tree, site, tuple(reversed(pins)))
     with pytest.raises(ValueError, match="unexpected draft"):
         d_prepare.prepare(tree, b"{}", h("other"))
+
+
+def parent_example(draft, root):
+    """Supply a synthetic doorway, floor and actual SDF render and collision references."""
+    site = draft["site"]
+    site["config"]["rendering"] = {
+        "layout": "top_plus_sides",
+        "top_view_width": 1536,
+        "top_view_height": 1536,
+        "side_view_width": 1536,
+        "side_view_height": 1536,
+        "side_view_count": 1,
+        "taa_samples": 4,
+    }
+    site["room"]["room_geometry"]["openings"] = [
+        {
+            "opening_id": "south_entry",
+            "opening_type": "open",
+            "wall_direction": "south",
+            "center_world": [-3.45, -4.0, 1.05],
+            "width": 0.9,
+            "sill_height": 0.0,
+            "height": 2.1,
+            "clearance_bbox_min": None,
+            "clearance_bbox_max": None,
+            "wall_start": [-4.0, -4.0],
+            "wall_end": [4.0, -4.0],
+            "position_along_wall": 0.55,
+            "wall_inward_normal": [0.0, 1.0],
+        }
+    ]
+
+    def sdf(link, parts):
+        return (
+            '<sdf version="1.9"><model name="fixture"><link name="'
+            + link
+            + '">'
+            + "".join(
+                f'<{role} name="{role}_{i}"><pose>{pos} 0 0 0</pose><geometry>{shape}</geometry></{role}>'
+                for i, (pos, shape) in enumerate(parts)
+                for role in ("visual", "collision")
+            )
+            + "</link></model></sdf>"
+        )
+
+    parts = [
+        ("0 0 -0.05", "8 8 0.1"),
+        ("0 4.05 1.25", "8 0.1 2.5"),
+        ("-4.05 0 1.25", "0.1 8 2.5"),
+        ("4.05 0 1.25", "0.1 8 2.5"),
+        ("0.5 -4.05 1.25", "7 0.1 2.5"),
+        ("-3.95 -4.05 1.25", "0.1 0.1 2.5"),
+    ]
+    (root / "layout.sdf").write_text(
+        sdf(
+            "room_geometry_body_link",
+            [(p, f"<box><size>{size}</size></box>") for p, size in parts],
+        )
+    )
+    for k, asset in site["assets"].items():
+        asset["sdf_path"] = k + ".sdf"
+        (root / (k + ".sdf")).write_text(
+            sdf("body", [("0 0 0", f"<mesh><uri>{k}.obj</uri></mesh>")])
+        )
+    for row in site["room"]["objects"].values():
+        row["sdf_path"] = row["geometry_path"].replace(".obj", ".sdf")
+    return draft
+
+
+def change_parent(draft, root, case):
+    """One independent change to the same unsigned parent."""
+    import trimesh
+
+    site = draft["site"]
+    notes = draft["geometry"]
+    options = notes["options"]
+    fixed = site["room"]["objects"]["sofa_0"]
+    if case in {"mesh_only", "all_wide"}:
+        mesh = trimesh.load(root / "seat.obj", force="mesh")
+        mesh.apply_scale([1 / 0.55, 1, 1])
+        mesh.export(root / "seat.obj")
+    if case in {"instance_only", "all_wide"}:
+        for row in [fixed, site["assets"]["seat"]] if case == "all_wide" else [fixed]:
+            row["bbox_min"][0], row["bbox_max"][0] = -1.0, 1.0
+    if case in {"same", "turn", "uncertain"}:
+        options[1][0].update(options[0][0])
+        if case == "turn":
+            options[1][0]["yaw_deg"] = 360.0
+        if case == "uncertain":
+            options[1][0]["x"] = 5e-9
+    if case == "outside":
+        notes["passages"] = [[9.0, 9.0, 11.0, 11.0]]
+    if case == "island":
+        notes["passages"].append([2.0, -3.0, 3.0, -2.0])
+    if case == "no_door":
+        site["room"]["room_geometry"]["openings"] = []
+    if case == "sealed_door":
+        p = root / "layout.sdf"
+        p.write_text(
+            p.read_text()
+            .replace("0.5 -4.05", "0 -4.05")
+            .replace("7 0.1 2.5", "8 0.1 2.5")
+        )
+    if case == "bad_render":
+        site["config"]["rendering"].update(
+            top_view_width=768,
+            top_view_height=768,
+            side_view_count=2,
+            side_view_width=384,
+            side_view_height=384,
+        )
+    if case in {"child", "child_drift"}:
+        scene = trimesh.Scene()
+        scene.graph.update(
+            frame_to="parent",
+            matrix=trimesh.transformations.translation_matrix([0, 0.35, 0]),
+        )
+        for sign in [-1, 1]:
+            scene.add_geometry(
+                trimesh.creation.box(extents=[0.55, 0.7, 0.76]),
+                parent_node_name="parent",
+                transform=trimesh.transformations.translation_matrix(
+                    [sign * (0.5 if case == "child_drift" else 0.275), 0.0, 0.0]
+                ),
+            )
+        (root / "seat.glb").write_bytes(scene.export(file_type="glb"))
+        fixed["geometry_path"] = site["assets"]["seat"]["geometry_path"] = "seat.glb"
+        p = root / "seat.sdf"
+        p.write_text(p.read_text().replace("seat.obj", "seat.glb"))
+    if case in {"collision", "proxy"}:
+        p = root / "seat.sdf"
+        mesh = trimesh.load(root / "seat.obj", force="mesh")
+        if case == "collision":
+            mesh.apply_translation([0.5, 0.0, 0.0])
+        mesh.export(root / "proxy.obj")
+        left, right = p.read_text().split("<collision")
+        p.write_text(left + "<collision" + right.replace("seat.obj", "proxy.obj"))
+
+
+def test_parent_geometry_before_claim(tmp_path, monkeypatch):
+    """Use new draft bytes per scenario, never a replayed claim or stale file digest."""
+    import shutil
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from control import d_prepare, d_render
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    pytest.importorskip("pydrake")
+
+    class Unsigned(Exception):
+        pass
+
+    def capture(tree, raw, expected):
+        assert digest(raw) == expected
+        raise Unsigned(raw)
+
+    base = tmp_path / "base"
+    with (
+        patch.object(d_prepare, "prepare", capture),
+        pytest.raises(Unsigned) as stopped,
+    ):
+        sdk_visit(
+            base,
+            "base",
+            native=True,
+            sequence=("list", "look", "add"),
+            release=True,
+            asset_root=base / "private",
+        )
+    for case in (
+        "control",
+        "child",
+        "proxy",
+        "child_drift",
+        "mesh_only",
+        "all_wide",
+        "instance_only",
+        "same",
+        "turn",
+        "outside",
+        "bad_render",
+        "island",
+        "no_door",
+        "sealed_door",
+        "uncertain",
+        "collision",
+        "duplicate",
+    ):
+        tree = tmp_path / case
+        shutil.copytree(base, tree)
+        draft = json.loads(stopped.value.args[0])
+        change_parent(draft, tree / "private", case)
+        raw = e._wire(draft)
+        if case == "duplicate":
+            shutil.copyfile(
+                tree / "pixels" / "0_top.png", tree / "pixels" / "0_side.png"
+            )
+
+        def render(site, scene, assets, tree=tree):
+            renderer = SimpleNamespace(render_scene=lambda *a, **kw: tree / "pixels")
+            tools = d_prepare.native_tools(
+                scene, assets, site.config, renderer=renderer
+            )
+            return tools, d_render.observe_tools(tree, tools)
+
+        monkeypatch.setattr(d_render, "native", render)
+        if case in ("control", "child", "proxy"):
+            row = d_prepare.prepare(tree, raw, digest(raw))
+            assert len(row["options"]) == 2 and row["preview"]["inventory"] == 4
+            assert len(row["preview"]["views"]) == 2
+            if case == "proxy":
+                assert "proxy.obj" in row["files"]
+        else:
+            with pytest.raises((ValueError, e.vision.FeedbackError)):
+                d_prepare.prepare(tree, raw, digest(raw))
+            assert not (tree / "private" / "inputs.json").exists()
+        assert not (tmp_path / "opsd_ledger").exists()
+
+
+def test_parent_indistinguishable_multisets():
+    from control.d_prepare import Limits, Placement, geo
+
+    limits = Limits(
+        max_error_m=0.12,
+        facing_deg=8.0,
+        floor_error_m=0.002,
+        uncertainty_m=1e-8,
+        uncertainty_deg=1e-7,
+    )
+    left = Placement(asset="lamp", x=-0.0, y=0.0, yaw_deg=-360.0)
+    right = Placement(asset="lamp", x=2.0, y=1.0, yaw_deg=90.0)
+    same = Placement(asset="lamp", x=0.0, y=-0.0, yaw_deg=0.0)
+    assert left.instance(0).pin == same.instance(0).pin
+    with pytest.raises(ValueError, match="indistinguishable"):
+        geo.distinct(((left, right), (right, same)), limits)

@@ -1553,6 +1553,9 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
     from control import d_native
 
     check(Path(d_native.__file__).resolve() == root / "d_native.py", "driver path")
+    from control import d_render
+
+    d_render.before_claim(tree, release, prompts[release.assignment.pin], data)
     deadline = cold_gate(release, grant, allocation, job, time.time_ns())
     claim_once(tree.parent / "opsd_ledger" / "cold", job.run, release.pin)
     private = output / "private"

@@ -1,7 +1,7 @@
 """Build an unsigned, private D input and two content-addressed blind readers.
 
 Only a separate PI release can sign these bytes. Never generate a task, grant,
-answer, model endpoint, mesh or observation here.
+answer, model endpoint or mesh here. Preview a detached scene only.
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ from pathlib import Path
 
 from pydantic import Field
 
+from control import d_geometry as geo
 from control import d_provider as dp
+from control import d_render
 from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 from scenesmith.scene_expert.slow_memory.opsd import fast_v2 as f
 from scenesmith.scene_expert.slow_memory.opsd.schema import Key, check, digest
@@ -30,7 +32,7 @@ class Placement(f.F1):
 
     def instance(self, index: int) -> f.Instance:
         """Build an upright rigid transform without consulting any model outputs."""
-        a = math.radians(self.yaw_deg)
+        a = math.radians(self.yaw_deg % 360.0 or 0.0)
         c, s = math.cos(a), math.sin(a)
         return f.Instance(
             identity=f"future_{index}",
@@ -38,13 +40,13 @@ class Placement(f.F1):
             scale=1.0,
             matrix=(
                 c,
-                -s,
+                -s or 0.0,
                 0.0,
-                self.x,
+                self.x or 0.0,
                 s,
                 c,
                 0.0,
-                self.y,
+                self.y or 0.0,
                 0.0,
                 0.0,
                 1.0,
@@ -112,6 +114,8 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
     )
     geom = Geometry.model_validate_json(e._wire(source.pop("geometry")))
     site = source["site"]
+    check(site.pop("preview", None) is None, "precomputed preview")
+    d_render.profile(site["config"])
     duty = site["duty"]
     check(
         not {"initial", "candidates", "generator", "tolerance"}.intersection(duty),
@@ -165,17 +169,16 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
         ),
         "unsupported room footprint",
     )
-    boxes = {}
-    for asset in assets:
-        lo, hi = asset.bbox_min, asset.bbox_max
-        check(
-            asset.scale_factor == 1
-            and lo[2] == 0
-            and all(l < u for l, u in zip(lo, hi, strict=True))
-            and all(lo[i] == -hi[i] for i in (0, 1)),
-            "unsupported asset origin or scale",
-        )
-        boxes[str(asset.object_id)] = [float(hi[0]), float(hi[1]), float(hi[2])]
+    boxes, measured = geo.measure(root, site, pins, limits.uncertainty_m)
+    openings = geo.entrances(
+        root,
+        site["room"]["room_geometry"],
+        pins,
+        bounds,
+        geom.passages,
+        limits.uncertainty_m,
+    )
+    geo.distinct(geom.options, limits)
     check(all(o.scale == 1 for o in initial.objects), "unsupported initial scale")
     options = {}
     for option in geom.options:
@@ -195,6 +198,8 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
         "initial": initial.pin,
         "fixed": frozen,
         "boxes": boxes,
+        "measured": measured,
+        "openings": openings,
         "bounds": bounds,
         "height": site["room"]["room_geometry"]["wall_height"],
         "options": options,
@@ -243,6 +248,10 @@ def build(draft: bytes, root: Path) -> tuple[bytes, dict[str, bytes], dict]:
             "options": sorted(options),
             "draft": digest(draft),
             "files": pins,
+            "measured": measured,
+            "openings": openings,
+            "raw_options": geom.model_dump(mode="json")["options"],
+            "competition": geo.competition(frozen, boxes, options, geom),
         },
     )
 
@@ -330,6 +339,13 @@ def prepare(tree: Path, draft: bytes, expected: str) -> dict:
             "unsupported initial geometry or infeasible option",
         )
     tools = native_tools(scene, assets, site.config)
+    preview = d_render.inspect_parent(site, root, tools)
+    # The rendering process must not change any dependency after measurement.
+    dp.load_readers(tree, site, tuple(programs))
+    payload = f._read_json(data)
+    payload["site"]["preview"] = preview
+    data = e._wire(payload)
+    report.update(preview=preview, inputs=digest(data))
     intent = dp.designer_intent.freeze_sdk_turn(
         dp.designer_session.initial_messages(
             site.instructions, [{"role": "user", "content": site.prompt}]
