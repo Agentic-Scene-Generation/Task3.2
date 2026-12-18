@@ -1076,11 +1076,23 @@ class PhaseRead(f.F1):
     ]
 
 
+class RangeAudit(f.F1):
+    """Continuous geometry is independent of field attribution and formal scoring."""
+
+    bounds: geometry.ResidualBox | None
+    strict: bool | None
+    radius_m: float | None
+    roundoff_m: float | None
+    margins: tuple[geometry.ArmMargin, ...]
+    issues: tuple[str, ...]
+
+
 class SceneComparison(f.F1):
     """A separate diagnostic with full per-option margins. Never grants a label."""
 
     official: Qualification
     diagnostic: geometry.Diagnostic | None
+    range_audit: RangeAudit | None = None
     status: str
     phases: tuple[PhaseRead, ...] = ()
     comparisons: tuple[ComparisonRow, ...] = ()
@@ -1226,6 +1238,7 @@ def compare_geometry(
     readers: tuple[Hash, Hash],
     profile: Noise,
     binding: SceneFrame | None = None,
+    bounds: geometry.ResidualBox | None = None,
 ) -> SceneComparison:
     """The unsigned public rehearsal accepts synthetic inputs only."""
     check(
@@ -1242,6 +1255,7 @@ def compare_geometry(
         readers=readers,
         profile=profile,
         binding=binding,
+        bounds=bounds,
     )
 
 
@@ -1256,6 +1270,7 @@ def _compare_geometry(
     readers: tuple[Hash, Hash],
     profile: Noise,
     binding: SceneFrame | None,
+    bounds: geometry.ResidualBox | None,
 ) -> SceneComparison:
     """Join the four receipts to public geometry. The official missing-fit veto stays intact."""
     q = qualify(cal, bank, encode)
@@ -1356,13 +1371,24 @@ def _compare_geometry(
     # conflict. Explain that first, while keeping every unrelated veto in force.
     if set(q.issues) - {"witness_conflict"}:
         return stop("UNKNOWN")
-    diag = geometry.shadow(layout, tuple(runs))
+    # Never estimate a range from these observations. A failed range proof
+    # is distinct from a measured collision or an identified teaching field.
+    envelope = geometry.check_envelope(layout, tuple(runs), bounds)
+    diag = envelope.point
     field = _candidate(tuple(proposals), tuple(measured))
     stable = diag.status == "STABLE_LOCAL"
     check(not stable or field is not None, "ambiguous field")
     return SceneComparison(
         official=q,
         diagnostic=diag,
+        range_audit=RangeAudit(
+            bounds=envelope.bounds,
+            strict=envelope.strict,
+            radius_m=envelope.rho_m,
+            roundoff_m=envelope.roundoff_m,
+            margins=envelope.margins,
+            issues=envelope.issues,
+        ),
         phases=tuple(phases),
         comparisons=tuple(
             ComparisonRow(offset=row.residual, differences=row.differences)
@@ -1391,6 +1417,12 @@ class CPlan(f.F1):
     noise: Literal["natural", "perfect"]
     signed_ns: Nat
     expiry_ns: Nat
+
+
+class BoundedCPlan(CPlan):
+    """An optional residual range signed with the plan, never the post-action archive."""
+
+    bounds: geometry.ResidualBox
 
 
 class CArchive(f.F1):
@@ -1454,7 +1486,12 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
     seal_path = tree / "control/C_SEAL.json"
     seal = CSeal.decode(_pinned(seal_path, os.environ["PI_C_SEAL_SHA"]))
     seal.verify(_pinned(key, os.environ["PI_C_KEY_SHA"]))
-    plan = CPlan.decode(_pinned(tree / "control/C_PLAN.json", seal.plan))
+    plan_bytes = _pinned(tree / "control/C_PLAN.json", seal.plan)
+    plan = (BoundedCPlan if "bounds" in f._read_json(plan_bytes) else CPlan).decode(
+        plan_bytes
+    )
+    bounds = plan.bounds if isinstance(plan, BoundedCPlan) else None
+    check(bounds is None or bounds.layout_sha == plan.layout, "foreign residual range")
     now = time.time_ns()
     check(plan.signed_ns < seal.seal_ns <= now < plan.expiry_ns, "expired C evidence")
     blob = _pinned(tree / "private/C_ARCHIVE.json", seal.evidence)
@@ -1527,6 +1564,7 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
         records=archive.records,
         readers=plan.readers,
         profile=plan.noise,
+        bounds=bounds,
         binding=archive.binding if isinstance(archive, FramedCArchive) else None,
     )
 

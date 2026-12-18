@@ -3387,6 +3387,33 @@ def test_f2_c_seals_refuse_synthetic_even_with_matching_test_signatures(
     monkeypatch.setattr(c.time, "time_ns", lambda: 51)
     with pytest.raises(ValueError, match="unapproved C scope"):
         c.review_c(tree, encode)
+    # A change to the support domain invalidates the pre-action signature.
+    # Even with fresh test signatures this fixture must stay synthetic.
+    for layout, reason in (
+        (h("wrong"), "foreign residual range"),
+        (plan.layout, "unapproved C scope"),
+    ):
+        bounds = c.geometry.ResidualBox(
+            layout_sha=layout,
+            pivot="footprint_center",
+            lower=(-0.09, -0.09, -3.0),
+            upper=(0.09, 0.09, 3.0),
+        )
+        bounded = c.BoundedCPlan(**plan.model_dump(), bounds=bounds)
+        (ctrl / "C_PLAN.json").write_bytes(bounded.encode())
+        with pytest.raises(ValueError, match="release drift"):
+            c.review_c(tree, encode)
+        prefix = f"{bounded.order}/{bounded.purpose}/{bounded.pin}"
+        updated = edit(
+            seal,
+            plan=bounded.pin,
+            before_hex=key.sign(prefix.encode()).hex(),
+            after_hex=key.sign(f"{prefix}/{archive.pin}/50".encode()).hex(),
+        )
+        (ctrl / "C_SEAL.json").write_bytes(updated.encode())
+        monkeypatch.setenv("PI_C_SEAL_SHA", updated.pin)
+        with pytest.raises(ValueError, match=reason):
+            c.review_c(tree, encode)
     monkeypatch.setenv("PI_C_SEAL_SHA", h("drift"))
     with pytest.raises(ValueError, match="release drift"):
         c.review_c(tree, encode)
@@ -3902,3 +3929,36 @@ def test_f2_readback_boundaries():
             result.phases[-2].status == expected
             and result.phases[-1].status == "MATCHED"
         )
+
+
+def test_f2_geometry_range_needs_independent_scope():
+    pytest.importorskip("pydrake")
+    cal, bank, kw = synthetic_geometry(shell=True)
+    point = c.compare_geometry(cal, bank, encode, **kw)
+    assert point.range_audit.strict is None and point.range_audit.issues == (
+        "missing_bounds",
+    )
+    box = c.geometry.ResidualBox(
+        layout_sha=kw["layout"].pin,
+        lower=(-0.09, -0.09, -3.0),
+        upper=(0.09, 0.09, 3.0),
+        pivot="footprint_center",
+    )
+
+    def bounded(bounds):
+        out = c.compare_geometry(cal, bank, encode, **kw, bounds=bounds)
+        assert out.official == point.official and out.diagnostic == point.diagnostic
+        assert out.decision == "NO_UPDATE" and not out.official.parameters
+        return out.range_audit
+
+    audit = bounded(box)
+    assert audit.strict is True and len(audit.margins) == 4
+    assert all(row.slack_m > 0 for row in audit.margins)
+    for changed, reason in (
+        (edit(box, pivot="other"), "unsupported_pivot"),
+        (edit(box, layout_sha=h("other")), "layout_mismatch"),
+        (edit(box, lower=(0.0, 0.0, 0.0), upper=(0.0, 0.0, 0.0)), "outside_bounds"),
+        (edit(box, lower=(-1.0, -1.0, -10.0), upper=(1.0, 1.0, 10.0)), "margin"),
+    ):
+        refused = bounded(changed)
+        assert refused.strict is None and any(reason in i for i in refused.issues)
