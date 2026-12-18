@@ -9,6 +9,7 @@ Unsupported geometry must stay unknown. No inferred boxes from object names.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
@@ -28,6 +29,7 @@ from .experience_v2 import (
 Length = Annotated[float, Field(gt=0)]
 Size = tuple[Length, Length]
 Arm = Literal["N", "P", "Z", "M"]
+Control = Literal["N", "P", "Z"]
 _METRIC = digest(
     b"upright-rect.v1;metres;degrees;closed-room;interior-overlap;zero-tolerance"
 )
@@ -322,10 +324,34 @@ class Execution(Record):
 class Difference(Record):
     """Observed or hypothetical M relative to one control."""
 
-    control: Literal["P", "Z"]
+    control: Control
     relation: Literal["superset", "equal", "subset", "incomparable", "unknown"]
     gained: tuple[Sha, ...]
     lost: tuple[Sha, ...]
+
+
+class RetentionDelta(Difference):
+    """A displaced alternative need not imply that the task became infeasible."""
+
+    loss: Literal["unknown", "none", "partial", "exchange", "last"]
+
+
+def _delta(control: Control, baseline: Reading, matched: Reading) -> RetentionDelta:
+    m, c = matched.slots, baseline.slots
+    if m is None or c is None:
+        return RetentionDelta(
+            control=control, relation="unknown", gained=(), lost=(), loss="unknown"
+        )
+    lost, gained = tuple(sorted(c - m)), tuple(sorted(m - c))
+    if not lost:
+        loss = "none"
+    elif not m:
+        loss = "last"
+    else:
+        loss = "exchange" if gained else "partial"
+    return RetentionDelta(
+        control=control, relation=compare(m, c), gained=gained, lost=lost, loss=loss
+    )
 
 
 class Contrast(Record):
@@ -336,24 +362,22 @@ class Contrast(Record):
     comparisons: tuple[Difference, Difference]
 
     @property
+    def differences(self) -> tuple[RetentionDelta, RetentionDelta, RetentionDelta]:
+        """Derive N/P/Z from the rows. Keep archived P/Z bytes and indices intact."""
+        n, p, z, m = self.rows
+        return _delta("N", n, m), _delta("P", p, m), _delta("Z", z, m)
+
+    @property
     def strict(self) -> bool:
-        """Check both controls for a strict gain under this same perturbation."""
-        return all(r.safe for r in self.rows) and all(
-            d.relation == "superset" for d in self.comparisons
-        )
+        """Strictly improve both controls without losing a native option."""
+        n, p, z = self.differences
+        return n.loss == "none" and p.relation == z.relation == "superset"
 
 
 def _contrast(rows: tuple[Reading, ...], residual: Pose | None) -> Contrast:
-    def relative(control: Literal["P", "Z"], row: Reading) -> Difference:
-        m, c = rows[-1].slots, row.slots
-        if m is None or c is None:
-            return Difference(control=control, relation="unknown", gained=(), lost=())
-        return Difference(
-            control=control,
-            relation=compare(m, c),
-            gained=tuple(sorted(m - c)),
-            lost=tuple(sorted(c - m)),
-        )
+    def relative(control: Control, row: Reading) -> Difference:
+        delta = _delta(control, row, rows[-1])
+        return Difference(**delta.model_dump(exclude={"loss"}))
 
     return Contrast(
         residual=residual,
@@ -369,6 +393,7 @@ class Diagnostic(Record):
         "STOP_HARM",
         "UNKNOWN",
         "FALLBACK",
+        "TRADEOFF",
         "NO_GAIN",
         "JOINT_OR_IMPLICIT",
         "UNSTABLE",
@@ -493,8 +518,10 @@ def shadow(layout: Layout, inputs: tuple[Execution, ...]) -> Diagnostic:
                 for e, offset, row in zip(arms, offsets, actual.rows, strict=True)
             )
             trials.append(_contrast(rows, noise))
-        if not actual.strict:
+        if not all(d.relation == "superset" for d in actual.comparisons):
             status = "NO_GAIN"
+        elif not actual.strict:
+            status = "TRADEOFF"
         elif not single or not all(proposed[0] <= item for item in measured):
             status = "JOINT_OR_IMPLICIT"
         elif not all(r.strict for r in trials):
@@ -508,4 +535,168 @@ def shadow(layout: Layout, inputs: tuple[Execution, ...]) -> Diagnostic:
         issues=tuple(issues),
         field_sets_equal=single and proposed == measured,
         trials=tuple(trials),
+    )
+
+
+class ResidualBox(Record):
+    """Closed x/y (metres) and yaw (degrees) intervals in the registered frame.
+
+    Spell an arc across the branch cut as [179, 181]. Only rotation about the
+    footprint centre with independent world-frame translation is supported.
+    """
+
+    layout_sha: Sha
+    lower: Pose
+    upper: Pose
+    pivot: Literal["footprint_center", "other"] | None
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if any(lo > hi for lo, hi in zip(self.lower, self.upper, strict=True)):
+            raise ValueError("reversed residual interval")
+        if not -180 <= self.lower[2] <= 180 or self.upper[2] - self.lower[2] > 360:
+            raise ValueError("use one unwrapped yaw arc")
+        return self
+
+    def covers(self, proposal: Pose, actual: Pose) -> bool:
+        """Compare the encoded values exactly, including inclusive endpoints."""
+        for i, (lo, hi) in enumerate(zip(self.lower, self.upper, strict=True)):
+            delta = Fraction(actual[i]) - Fraction(proposal[i])
+            if i == 2:
+                delta = (delta - Fraction(lo)) % 360 + Fraction(lo)
+            if not lo <= delta <= hi:
+                return False
+        return True
+
+
+class ArmMargin(Record):
+    """Signed central gaps. A negative group gap means at least one blocked part."""
+
+    arm: Arm
+    hard_m: float
+    groups_m: tuple[tuple[Sha, float], ...]
+    slack_m: float
+
+
+class Envelope(Record):
+    """Read-only geometry evidence. It cannot authorize teaching or a write."""
+
+    point: Diagnostic
+    bounds: ResidualBox | None
+    center: Pose | None = None
+    rho_m: float | None = None
+    roundoff_m: float | None = None
+    margins: tuple[ArmMargin, ...] = ()
+    issues: tuple[str, ...]
+    decision: Literal["NO_UPDATE"] = "NO_UPDATE"
+
+    @property
+    def strict(self) -> bool | None:
+        """True/False for invariant sets, None when no interval claim is justified."""
+        if self.issues or len(self.margins) != 4 or self.bounds is None:
+            return None
+        return self.point.observed.strict
+
+
+def _arm_margin(layout: Layout, e: Execution, center: Pose, budget: float) -> ArmMargin:
+    # Reduce yaw before adding the centre so that whole turns cannot swallow it.
+    x, y, yaw = e.proposal
+    target = _placed(layout, _add((x, y, _yaw(yaw)), center))
+    hard = min(m.metres for m in _margins(layout, (target,), layout.fixed))
+    groups = {_key(g): g for g in layout.candidates}
+    # min over all required parts: all gaps must remain positive for a fit.
+    # One robustly negative gap suffices to rule out the entire combination.
+    gaps = tuple(
+        (key, min(_gap(target, part) for part in groups[key]))
+        for key in layout.witnesses.members
+    )
+    slack = min(hard, *(abs(gap) for _, gap in gaps)) - budget
+    return ArmMargin(arm=e.arm, hard_m=hard, groups_m=gaps, slack_m=slack)
+
+
+def check_envelope(
+    layout: Layout, inputs: tuple[Execution, ...], bounds: ResidualBox | None
+) -> Envelope:
+    """Check invariance of the registered planar sets throughout a residual box.
+
+    External readers must bind the interval, pivot, exact fixed geometry,
+    observed guards and the single write. No bound is inferred from responses.
+    Invalid snapshots still fail shadow validation. A nonpositive lower bound
+    means insufficient separation for this proof, never measured harm.
+    """
+    layout = Layout.model_validate(layout)
+    arms = tuple(Execution.model_validate(e) for e in inputs)
+    point = shadow(layout, arms)
+    if bounds is not None:
+        bounds = ResidualBox.model_validate(bounds)
+    issues = []
+    if point.status in ("UNKNOWN", "STOP_HARM", "FALLBACK"):
+        issues.extend((point.status, *point.issues))
+    if bounds is None:
+        issues.append("missing_bounds")
+    elif bounds.layout_sha != layout.pin:
+        issues.append("layout_mismatch")
+    elif bounds.pivot != "footprint_center":
+        issues.append("unsupported_pivot")
+    if bounds is None or issues:
+        return Envelope(point=point, bounds=bounds, issues=tuple(issues))
+
+    for e, row in zip(arms, point.observed.rows, strict=True):
+        if not bounds.covers(e.proposal, row.pose):
+            issues.append(f"{e.arm}.outside_bounds")
+
+    # The maximal chord bounds the support change in every unit direction.
+    # At the centre the four SAT axes are exactly the face normals of the
+    # Minkowski difference. A disk inside every face stays inside under this
+    # perturbation, even if the maximising axis changes.
+    spans = tuple(zip(bounds.lower, bounds.upper, strict=True))
+    center: Pose = tuple(lo / 2 + hi / 2 for lo, hi in spans)
+    dx, dy, da = (hi / 2 - lo / 2 for lo, hi in spans)
+    diameter = math.hypot(*layout.target.size)
+    rho = math.hypot(dx, dy) + diameter * math.sin(min(math.pi, math.radians(da)) / 2)
+
+    # Binary64 error allowance, for the bounded, quadrant-reduced libm path
+    # (sin/cos within two ulps). Scale includes off-room forbidden regions.
+    # Each projected gap uses <64 elementary ops with unit axes. Allow 64
+    # ulps of scale per op including angular conversion and centre rounding.
+    scale = max(
+        1.0,
+        *layout.room,
+        *layout.target.size,
+        *(
+            abs(v)
+            for b in (*layout.openings, *layout.passages, *layout.fixed)
+            for v in (*b.pose[:2], *b.size)
+        ),
+        *(abs(v) for e in arms for v in e.proposal[:2]),
+        *(abs(v) for pair in spans[:2] for v in pair),
+    )
+    if scale > 1e100:
+        return Envelope(point=point, bounds=bounds, issues=(*issues, "numeric_range"))
+    error = 4096 * math.ulp(scale)
+    # Frozen contacts are legal at a point. Do not certify a numerically
+    # ambiguous static contact as clearance throughout an interval.
+    if any(m.metres <= error for m in _margins(layout, layout.fixed, ())) or any(
+        m.metres <= error
+        for group in layout.candidates
+        for m in _margins(layout, group, layout.fixed)
+    ):
+        issues.append("static_clearance_unresolved")
+    budget = rho + error
+    margins = tuple(_arm_margin(layout, e, center, budget) for e in arms)
+    for item, row in zip(margins, point.observed.rows, strict=True):
+        if item.hard_m <= budget:
+            issues.append(f"{item.arm}.hard_margin")
+        if any(abs(gap) <= budget for _, gap in item.groups_m):
+            issues.append(f"{item.arm}.group_margin")
+        if item.slack_m > 0 and {k for k, g in item.groups_m if g > 0} != row.slots:
+            issues.append(f"{item.arm}.set_mismatch")
+    return Envelope(
+        point=point,
+        bounds=bounds,
+        center=center,
+        rho_m=rho,
+        roundoff_m=error,
+        margins=margins,
+        issues=tuple(issues),
     )

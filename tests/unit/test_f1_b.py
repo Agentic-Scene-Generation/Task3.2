@@ -2154,3 +2154,265 @@ def test_geometry_recomputed_no_noise_and_zero_slot_case() -> None:
         geo.read_geometry(narrowed, _snapshot(narrowed, (3.0, 2.5, 0))).slots
         == frozenset()
     )
+
+
+def native_quartet(keep_all: bool) -> tuple[geo.Layout, tuple[geo.Execution, ...]]:
+    """Two controls occupy W and E. X fits in all four arms."""
+    base = public_layout()
+    groups = tuple(
+        (
+            _rect("seat", (0.75, 0.75), (x, 2.5, 0)),
+            _rect("table", (0.5, 0.5), (x, 3.5, 0)),
+        )
+        for x in (3.0, 4.0, 7.25)
+    )
+    layout = change(base, candidates=groups)
+    arms = tuple(
+        _execution(layout, a, (x, 2.5, 0), (0, 0, 0))
+        for a, x in zip(
+            "NPZM", (5.625, 3.25, 3.75, 5.625 if keep_all else 2.5), strict=True
+        )
+    )
+    return layout, arms
+
+
+@pytest.mark.parametrize("keep_all", [False, True])
+def test_native_quartet(keep_all: bool) -> None:
+    layout, arms = native_quartet(keep_all)
+    result = geo.shadow(layout, arms)
+    w, e, x = (
+        change(layout, candidates=(g,)).witnesses.members[0] for g in layout.candidates
+    )
+    assert [r.slots for r in result.observed.rows] == [
+        {w, e, x},
+        {x},
+        {x},
+        {w, e, x} if keep_all else {e, x},
+    ]
+    assert result.observed.strict is keep_all
+    assert result.status == ("STABLE_LOCAL" if keep_all else "TRADEOFF")
+    assert result.decision == "NO_UPDATE"
+    for reading in (result.observed, *result.trials):
+        native, p, z = reading.differences
+        assert (native.control, p.control, z.control) == ("N", "P", "Z")
+        assert native.gained == () and native.lost == (() if keep_all else (w,))
+        assert native.loss == ("none" if keep_all else "partial")
+        assert all(
+            set(d.gained) == ({w, e} if keep_all else {e}) and not d.lost
+            for d in (p, z)
+        )
+        assert reading.strict is keep_all
+
+
+def residual_box(
+    layout: geo.Layout,
+    lower: public.Pose = (-0.09, -0.09, -3.0),
+    upper: public.Pose = (0.09, 0.09, 3.0),
+) -> geo.ResidualBox:
+    """Synthetic bounds for counterexamples only, not a model of the noise tail."""
+    return geo.ResidualBox(
+        layout_sha=layout.pin, lower=lower, upper=upper, pivot="footprint_center"
+    )
+
+
+def test_native_loss_under_shared_perturbation() -> None:
+    layout, (n, p, z, _) = native_quartet(True)
+    p = _execution(layout, "P", p.proposal, (-0.1875, 0, 0))
+    m = _execution(layout, "M", (5.5, 2.5, 0), (0, 0, 0))
+    report = geo.shadow(layout, (n, p, z, m))
+    assert report.observed.strict and report.status == "UNSTABLE"
+    trial = report.trials[-1]
+    assert trial.differences[0].loss == "partial"
+    assert all(d.relation == "superset" for d in trial.comparisons)
+    assert not trial.strict
+
+
+def test_native_empty_exchange_and_unknown_are_distinct() -> None:
+    layout = public_layout()
+    cases = public_perturbations(layout)
+    exchange = geo.shadow(layout, cases["exchange"]).observed
+    assert all(d.loss == "exchange" for d in exchange.differences)
+    east = change(layout, candidates=layout.candidates[1:])
+    arms = tuple(
+        _execution(east, e.arm, e.proposal, (0, 0, 0)) for e in cases["exchange"]
+    )
+    last = geo.shadow(east, arms)
+    assert last.status == "NO_GAIN" and all(
+        d.loss == "last" for d in last.observed.differences
+    )
+    unsafe = _execution(east, "N", (1.0, 2.5, 0), (0, 0, 0))
+    bad = geo.shadow(east, (unsafe, *arms[1:]))
+    assert bad.status == "STOP_HARM" and bad.observed.differences[0].loss == "unknown"
+    assert not bad.observed.strict
+
+
+@pytest.mark.parametrize(
+    "case,low,high,observed_mm,wide_mm",
+    [
+        (
+            "stable",
+            (-0.015625, -0.03125, -0.5),
+            (0.0625, 0.03125, 1.0),
+            208.839,
+            68.756,
+        ),
+        ("rotation", (0, 0, -2), (0, 0, 2), 89.021, -56.244),
+        (
+            "finite_only",
+            (-0.015625, -0.03125, -0.5),
+            (0.0234375, 0, 4.0),
+            -45.313,
+            -149.994,
+        ),
+    ],
+)
+def test_continuous_margin(
+    case: str, low: public.Pose, high: public.Pose, observed_mm: float, wide_mm: float
+) -> None:
+    layout = public_layout()
+    arms = public_perturbations(layout)[case]
+    for box, mm in [
+        (residual_box(layout, low, high), observed_mm),
+        (residual_box(layout), wide_mm),
+    ]:
+        result = geo.check_envelope(layout, arms, box)
+        assert result.point.status == "STABLE_LOCAL" and result.decision == "NO_UPDATE"
+        assert result.strict is (True if mm > 0 else None)
+        assert 1000 * min(a.slack_m for a in result.margins) == pytest.approx(
+            mm, abs=0.001
+        )
+        assert result.roundoff_m > 0
+        assert geo.Envelope.decode(result.encode()) == result
+        if mm < 0:
+            assert any(reason.endswith(".group_margin") for reason in result.issues)
+        if case == "finite_only" and mm == wide_mm:
+            assert "P.outside_bounds" in result.issues
+
+
+@pytest.mark.parametrize("keep_all", [True, False])
+def test_envelope_distinguishes_certified_tradeoff(keep_all: bool) -> None:
+    layout, arms = native_quartet(keep_all)
+    prove = geo.check_envelope(
+        layout, arms, residual_box(layout, (-0.01, -0.01, -0.1), (0.01, 0.01, 0.1))
+    )
+    assert prove.strict is keep_all and not prove.issues
+    assert prove.decision == "NO_UPDATE"
+
+
+def test_residual_interval_is_explicit_and_circular() -> None:
+    layout = public_layout()
+    b = residual_box(layout, (0, 0, 179), (0, 0, 181))
+    assert b.covers((0, 0, 359), (0, 0, 178))
+    assert b.covers((0, 0, 1), (0, 0, 180))
+    assert not b.covers((0, 0, 359), (0, 0, 181))
+    assert not b.covers((0, 0, 0), (0, 0, 0))
+    assert residual_box(layout).covers((0, 0, 359), (0, 0, 1))
+    for lo, hi in [
+        ((0.1, 0, 0), (0, 0, 0)),
+        ((0, 0, 0), (0, 0, 361)),
+        ((0, 0, 0), (0, 0, float("inf"))),
+    ]:
+        with pytest.raises(ValueError):
+            residual_box(layout, lo, hi)
+
+
+def test_envelope_requires_coverage_and_registration() -> None:
+    layout = public_layout()
+    arms = public_perturbations(layout)["stable"]
+    box = residual_box(layout)
+    for value, issue in (
+        (None, "missing_bounds"),
+        (change(box, layout_sha=h("wrong")), "layout_mismatch"),
+        (change(box, pivot=None), "unsupported_pivot"),
+        (change(box, pivot="other"), "unsupported_pivot"),
+        (change(box, upper=(0.06249, 0.09, 3)), "N.outside_bounds"),
+    ):
+        r = geo.check_envelope(layout, arms, value)
+        assert r.point.observed.strict and r.strict is None and issue in r.issues
+        assert r.decision == "NO_UPDATE"
+    outside = geo.check_envelope(
+        layout, arms, residual_box(layout, (0, 0, 0), (0, 0, 0))
+    )
+    assert min(a.slack_m for a in outside.margins) > 0 and outside.strict is None
+
+
+def test_envelope_requires_valid_pair_and_hard_guards() -> None:
+    layout = public_layout()
+    cases = public_perturbations(layout)
+    n, p, z, m = cases["stable"]
+    interrupted = change(m, delivery=None)
+    harmed = change(n, now=change(n.now, collision=False))
+    for arms, status in [
+        (cases["opening_fallback"], "FALLBACK"),
+        ((n, p, z, interrupted), "UNKNOWN"),
+        ((harmed, p, z, interrupted), "STOP_HARM"),
+        ((n, p, z, change(m, motion="controller")), "UNKNOWN"),
+    ]:
+        r = geo.check_envelope(layout, arms, residual_box(layout))
+        assert status in r.issues and not r.margins and r.strict is None
+    unsafe = geo.check_envelope(layout, cases["unsafe_trial"], residual_box(layout))
+    assert "P.hard_margin" in unsafe.issues
+    assert unsafe.strict is None and unsafe.point.status == "UNSTABLE"
+
+
+def test_envelope_contact_never_counts_as_positive_slack() -> None:
+    layout = public_layout()
+    near = _execution(layout, "N", (2.25, 2.5, 0), (0, 0, 0))
+    _, p, z, m = public_perturbations(layout)["stable"]
+    arms = (
+        near,
+        *(_execution(layout, e.arm, e.proposal, (0, 0, 0)) for e in (p, z, m)),
+    )
+    r = geo.check_envelope(layout, arms, residual_box(layout, (0, 0, 0), (0, 0, 0)))
+    assert r.point.observed.rows[0].safe and r.margins[0].hard_m == 0
+    assert r.strict is None and "N.hard_margin" in r.issues
+
+
+def test_envelope_only_the_table_blocks_one_complete_group() -> None:
+    layout = public_layout()
+    west, east = _members(layout)
+    arms = tuple(
+        _execution(layout, a, (x, 3.50, 0), (0, 0, 0))
+        for a, x in zip("NPZM", (3.0, 3.0, 2.875, 4.75), strict=True)
+    )
+    proof = geo.check_envelope(layout, arms, residual_box(layout))
+    assert proof.strict is True
+    assert proof.point.observed.rows[1].slots == {east}
+    assert {
+        c.subject
+        for w in proof.point.observed.rows[1].options
+        for c in w.checks
+        if c.metres < 0
+    } == {"table"}
+    assert dict(proof.margins[1].groups_m)[west] < -proof.rho_m
+    assert dict(proof.margins[3].groups_m)[west] > proof.rho_m
+
+
+def test_envelope_does_not_promote_joint_proposals_or_expand_static_contacts() -> None:
+    layout = public_layout()
+    joint = geo.check_envelope(
+        layout, public_perturbations(layout)["joint"], residual_box(layout)
+    )
+    assert joint.point.status == "JOINT_OR_IMPLICIT" and joint.decision == "NO_UPDATE"
+    touching = change(layout, fixed=(_rect("rack", (1.0, 0.5), (4.0, 0.25, 0)),))
+    r = geo.check_envelope(
+        touching, public_perturbations(touching)["stable"], residual_box(touching)
+    )
+    assert "static_clearance_unresolved" in r.issues and r.strict is None
+    assert r.point.observed.strict
+
+
+def test_envelope_no_claim_on_one_ulp_contact_or_huge_box() -> None:
+    layout = public_layout()
+    _, p, z, m = public_perturbations(layout)["stable"]
+    n = _execution(layout, "N", (2.2500000000000004, 2.5, 0), (0, 0, 0))
+    arms = (n, *(_execution(layout, e.arm, e.proposal, (0, 0, 0)) for e in (p, z, m)))
+    result = geo.check_envelope(
+        layout, arms, residual_box(layout, (0, 0, 0), (0, 0, 0))
+    )
+    assert 0 < result.margins[0].hard_m < result.roundoff_m
+    assert "N.hard_margin" in result.issues and result.strict is None
+    huge = geo.check_envelope(
+        layout, arms, residual_box(layout, (-1e200, 0, 0), (1e200, 0, 0))
+    )
+    assert "numeric_range" in huge.issues and huge.strict is None
