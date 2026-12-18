@@ -3133,7 +3133,9 @@ def test_f2_translation_reversal(positions, joint, reason):
     assert result.decision == "NO_UPDATE"
 
 
-def synthetic_geometry(trial_data=None, *, shell=False, native_loss=None):
+def synthetic_geometry(
+    trial_data=None, *, shell=False, native_loss=None, preregister=None, tie=False
+):
     """Build signed-format inputs from private synthetic ADDs and a two-part obligation."""
     from control.d_provider import poses
 
@@ -3183,6 +3185,9 @@ def synthetic_geometry(trial_data=None, *, shell=False, native_loss=None):
     positions = (0.9, 1.0, 1.1, 3.0)
     groups = (group(1.0), group(5.0))
     expected = ((1,), (1,), (1,), (0, 1))
+    if tie:
+        positions = (*positions[:3], positions[1])
+        expected = (*expected[:3], expected[1])
     if native_loss:
         positions = (2.05, 1.0, 1.1, 3.0)
         groups = (
@@ -3228,6 +3233,17 @@ def synthetic_geometry(trial_data=None, *, shell=False, native_loss=None):
         ),
     )
     reg = edit(reg, observations=(obs,), fit=None)
+    if preregister is not None:
+        preregister(
+            reg,
+            trial_data.bank,
+            jobs=tuple(a.job for a in old.arms),
+            layout=layout,
+            pre=pre,
+            binding=binding,
+            readers=(h("one"), h("two")),
+            profile="natural",
+        )
     records = []
     arms = []
     for arm, x, kept_indices in zip(old.arms, positions, expected, strict=True):
@@ -3785,9 +3801,8 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
     _, a, g = cold_fixtures()
     a = edit(a, deadline_ns=plan.expiry_ns)
     key = Ed25519PrivateKey.generate()
-    (tree.parent / "pi_f2_ed25519.pub").open("xb").write(
-        key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    )
+    with (tree.parent / "pi_f2_ed25519.pub").open("xb") as stream:
+        stream.write(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
     g = edit(
         g,
         plan=plan.pin,
@@ -4743,3 +4758,248 @@ def test_parent_indistinguishable_multisets():
     assert left.instance(0).pin == same.instance(0).pin
     with pytest.raises(ValueError, match="indistinguishable"):
         geo.distinct(((left, right), (right, same)), limits)
+
+
+def probe_case(kind="positive", *, seed=None):
+    """Register before constructing the first ADD. Nothing is frozen from a winning label."""
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as probe
+
+    frozen = []
+
+    def register(reg, bank, **inputs):
+        bound = (0.0, 0.0, 0.0) if kind == "outside" else (0.09, 0.09, 3.0)
+        bounds = c.geometry.ResidualBox(
+            layout_sha=inputs["layout"].pin,
+            lower=tuple(-x for x in bound),
+            upper=bound,
+            pivot="footprint_center",
+        )
+        plan = probe.freeze(reg, bank, bounds=bounds, **inputs)
+        frozen.append((plan, plan.pin))
+
+    cal, bank, kw = synthetic_geometry(
+        seed,
+        shell=True,
+        native_loss=kind if kind in {"exchange", "partial", "none"} else None,
+        preregister=register,
+        tie=kind == "tie",
+    )
+    plan, pin = frozen[0]
+    records = kw["records"]
+    m = cal.arms[-1]
+    trace_m = m.trace
+    now = trace_m.immediate
+    if kind == "program":
+        plan = None
+    if kind == "receipt":
+        records = (*records[:3], edit(records[-1], receipt=records[1].receipt))
+    if kind == "changed":
+        plan = edit(plan, program=h("different"))
+    if kind in {
+        "missing",
+        "conflict",
+        "drift",
+        "harm",
+        "consumed",
+        "substitution",
+        "partial_write",
+    }:
+        if kind == "missing":
+            out = edit(now, reads=(edit(now.reads[0], survivors=None), now.reads[1]))
+        elif kind == "harm":
+            out = edit(
+                now,
+                reads=(
+                    edit(
+                        now.reads[0], guards=edit(now.reads[0].guards, collision=False)
+                    ),
+                    now.reads[1],
+                ),
+            )
+        elif kind in {"drift", "conflict"}:
+            out = edit(now, reads=tuple(edit(r, survivors=()) for r in now.reads))
+        else:
+            before = records[-1].immediate
+            group = plan.layout.candidates[0]
+            extras = tuple(
+                f.Instance(
+                    identity=f"extra_{k}",
+                    asset="seat" if kind == "substitution" else box.asset,
+                    scale=1.0,
+                    matrix=(
+                        1.0,
+                        0.0,
+                        0.0,
+                        box.pose[0],
+                        0.0,
+                        1.0,
+                        0.0,
+                        box.pose[1],
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                    ),
+                )
+                for k, box in enumerate(group)
+            )
+            if kind == "partial_write":
+                extras = extras[:1]
+            after = f.Snapshot(
+                version=before.version + 1,
+                state=h("consumed"),
+                objects=tuple(
+                    sorted((*before.objects, *extras), key=lambda a: a.identity)
+                ),
+            )
+            write = f.Write(
+                version=after.version,
+                before=before,
+                after=after,
+                call_id="later",
+                affected=before.changes(after),
+            )
+            out = edit(
+                now,
+                version=after.version,
+                state=after.state,
+                instances=after.ids,
+                reads=tuple(
+                    edit(
+                        r,
+                        state=after.state,
+                        survivors=(c.geometry._key(plan.layout.candidates[1]),),
+                    )
+                    for r in now.reads
+                ),
+            )
+            trace_m = edit(trace_m, subsequent=(write,))
+            records = (*records[:3], edit(records[-1], delivery=after))
+        trace_m = edit(
+            trace_m, immediate=out if kind == "conflict" else now, delivery=out
+        )
+        cal = edit(cal, arms=(*cal.arms[:3], edit(m, trace=trace_m)))
+    return plan, pin, cal, bank, encode, records
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        ("positive", "TEST_CANDIDATE"),
+        ("none", "TEST_CANDIDATE"),
+        ("tie", "FAST_ONLY"),
+        ("exchange", "NATIVE_LOSS"),
+        ("partial", "NATIVE_LOSS"),
+        ("outside", "UNPROVED_RANGE"),
+        ("program", "MISSING_PROGRAM"),
+        ("missing", "MISSING_READ"),
+        ("drift", "UNLOGGED_DRIFT"),
+        ("conflict", "WITNESS_CONFLICT"),
+        ("harm", "STOP_HARM"),
+        ("consumed", "CONSUMED"),
+    ],
+)
+def test_precommitted_probe(kind, expected):
+    pytest.importorskip("pydrake")
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as probe
+
+    inputs = probe_case(kind)
+    legacy = c.qualify(*inputs[2:5]).encode()
+    row = probe.evaluate(*inputs)
+    assert row.status == expected
+    assert row.decision == "NO_UPDATE"
+    assert (
+        c.qualify(*inputs[2:5]).encode() == legacy
+        and inputs[2].registration.fit is None
+    )
+    if expected == "TEST_CANDIDATE":
+        assert row.test_field == "x" and row.envelope.strict
+        assert row.contrast.status == "QUALIFY_LOCAL" and not row.contrast.authorized
+        assert row.legacy_status == "UNKNOWN"
+        assert len(row.phases) == 8 and all(
+            r.recomputed and r.status == "MATCHED" for r in row.phases
+        )
+    else:
+        assert row.test_field is None
+    if expected == "CONSUMED":
+        assert len(row.phases) == 8 and row.consumed == (
+            c.geometry._key(inputs[0].layout.candidates[0]),
+        )
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("receipt", "receipt substitution"),
+        ("changed", "changed program"),
+        ("substitution", "unbound additions"),
+        ("partial_write", "incomplete consumption"),
+    ],
+)
+def test_rejected_probe(kind, reason):
+    pytest.importorskip("pydrake")
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as probe
+
+    with pytest.raises(ValueError, match=reason):
+        probe.evaluate(*probe_case(kind))
+
+
+def linked_geometry_probe(tree):
+    """Follow one synthetic sealed first placement through retrieval, without issuing C."""
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as probe
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as entry
+
+    cold = sdk_visit(
+        tree,
+        "base",
+        native=True,
+        sequence=("list", "look", "add"),
+        release=True,
+        asset_root=tree / "private",
+    )
+    directory = tree / "outputs" / "scenersi" / "runfake" / "private"
+    for name, expected in json.loads(
+        (directory / "evidence.sha256.json").read_bytes()
+    ).items():
+        assert digest((directory / name).read_bytes()) == expected
+    outer = entry.ColdPlan.decode((directory / "outer.json").read_bytes())
+    w = f.Window.decode((directory / "window.json").read_bytes())
+    extracted = f.extract(w)
+    assert extracted.encode() == (directory / "extraction.json").read_bytes()
+    assert w.source == f.component(outer.assignment, "synthetic")
+    assert w.pin == cold["window"] and cold["writes"] == 0
+    assert extracted.status == "first_placement" and extracted.event
+    # Reuse only the existing trial's registration template and arm isolation metadata.
+    # Rebuild the arm traces after committing the joint geometry, not the legacy fit.
+    seed = trial(native=(outer, w))
+    inputs = probe_case(seed=seed)
+    plan, pin, cal, bank, _, _ = inputs
+    assert (
+        bank.card.event_sha == digest(extracted.event.encode())
+        and bank.card.evidence_sha == extracted.pin
+    )
+    obs = cal.registration.observations[-1]
+    card = bank.retrieve(cal.registration.source, obs)
+    assert card is not None and digest(card) == bank.card.visible_sha
+    assert (
+        c.inject(cal.registration.original, cal.registration.offset, "M", card)
+        == cal.arms[-1].sent
+    )
+    row = probe.evaluate(*inputs)
+    assert (
+        plan.pin == pin == row.plan
+        and row.test_field == "x"
+        and row.decision == "NO_UPDATE"
+    )
+    return cold, inputs, row
+
+
+def test_first_placement_to_geometry_probe(tmp_path):
+    pytest.importorskip("pydrake")
+    cold, _, row = linked_geometry_probe(tmp_path / "synthetic")
+    assert cold["duplicate"] == 2 and cold["requests"] == 4
+    assert row.status == "TEST_CANDIDATE" and row.legacy_status == "UNKNOWN"

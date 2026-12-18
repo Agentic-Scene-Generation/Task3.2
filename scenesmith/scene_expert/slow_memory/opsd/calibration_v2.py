@@ -388,7 +388,11 @@ def _differences(a: f.Pose, b: f.Pose) -> set[str]:
 
 
 def _check_effects(
-    cal: Calibration, obs: f.Observation, valid: list[bool]
+    cal: Calibration,
+    obs: f.Observation,
+    valid: list[bool],
+    *,
+    measured: tuple[PhaseRead, ...] = (),
 ) -> tuple[set[str], list[Slots]]:
     """One state has one answer per preregistered reader and witness plan."""
     seen = {}
@@ -396,6 +400,16 @@ def _check_effects(
     issues = set()
     slots = []
     fit = cal.registration.fit
+    if measured:
+        check(
+            fit is None
+            and cal.registration.source.domain == "synthetic"
+            and all(valid)
+            and tuple((r.arm, r.phase) for r in measured)
+            == tuple((k, p) for k in ARMS for p in ("instant", "delivery")),
+            "incomplete probe",
+        )
+    rows = iter(measured)
     for ok, arm in zip(valid, cal.arms, strict=True):
         t = arm.trace
         if not ok:
@@ -416,6 +430,15 @@ def _check_effects(
                 if fit and not (phase == "delivery" and t.subsequent)
                 else None
             )
+            if measured:
+                row = next(rows)
+                check(
+                    row.status == "MATCHED"
+                    and row.recomputed is not None
+                    and row.readers == tuple(r.survivors for r in out.reads),
+                    "unconfirmed probe",
+                )
+                expected = frozenset(row.recomputed)
             if phase == "instant":
                 slots.append(expected)
             if observed is None or expected is None or expected != observed:
@@ -442,6 +465,13 @@ def _check_effects(
 def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
     """Rebuild Y and action differences; there are no caller-supplied win flags."""
     validate_arms(cal, bank, encode)
+    return _adjudicate(cal, bank)
+
+
+def _adjudicate(
+    cal: Calibration, bank: f.Bank, *, measured_phases: tuple[PhaseRead, ...] = ()
+) -> Qualification:
+    """Common comparator. Only the isolated synthetic probe supplies reconstructed phases."""
     r = cal.registration
     obs = r.observations[-1]
     harm = False
@@ -468,7 +498,7 @@ def qualify(cal: Calibration, bank: f.Bank, encode: Encoder) -> Qualification:
         native = pair and t.origin == "designer" and t.dispatch == t.proposal
         poses.append(pair[0] if native else None)
         valid.append(bool(pair))
-    issues, slots = _check_effects(cal, obs, valid)
+    issues, slots = _check_effects(cal, obs, valid, measured=measured_phases)
     m = poses[-1]
     diffs = []
     ties = []
@@ -1202,9 +1232,11 @@ def read_actual_geometry(
     arm: ArmName,
     phase: Literal["instant", "delivery"],
     snapshot: Hash,
+    *,
+    additions: geometry.Group = (),
 ) -> PhaseRead:
     """Independently recompute all options. A missing set is not an empty set."""
-    reading = geometry.read_geometry(layout, frame)
+    reading = geometry.read_geometry(layout, frame, additions=additions)
     actual = reading.slots
     first, second = (r.survivors for r in out.reads)
     if not reading.safe:

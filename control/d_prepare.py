@@ -323,7 +323,8 @@ def prepare(tree: Path, draft: bytes, expected: str) -> dict:
     where = ctrl / "readers"
     where.mkdir(mode=0o700)
     for pin, code in programs.items():
-        (where / (pin + ".py")).open("xb").write(code)
+        with (where / (pin + ".py")).open("xb") as stream:
+            stream.write(code)
     site = dp.Site.model_validate_json(e._wire(f._read_json(data)["site"]))
     scene, assets = dp.restore(site, root)
     start = e.Snapshot.read(scene, 0, dp.catalog(assets, site.visible))
@@ -357,8 +358,10 @@ def prepare(tree: Path, draft: bytes, expected: str) -> dict:
         tools=intent.tools_sha256,
         rendered=intent.messages_sha256,
     )
-    (root / "inputs.json").open("xb").write(data)
-    (root / "preflight.json").open("xb").write(e._wire(report))
+    with (root / "inputs.json").open("xb") as stream:
+        stream.write(data)
+    with (root / "preflight.json").open("xb") as stream:
+        stream.write(e._wire(report))
     return report
 
 
