@@ -2416,3 +2416,202 @@ def test_envelope_no_claim_on_one_ulp_contact_or_huge_box() -> None:
         layout, arms, residual_box(layout, (-1e200, 0, 0), (1e200, 0, 0))
     )
     assert "numeric_range" in huge.issues and huge.strict is None
+
+
+# Public fixed-grid examples. Each alternative needs both pieces simultaneously.
+def _grid_bay(**changes: object) -> geo.GridLayout:
+    groups = tuple(
+        (
+            _rect("stool", (0.2, 0.2), (x, 0.5, 0)),
+            _rect("shelf", (0.2, 0.2), (x, 0.8, 0)),
+        )
+        for x in (0.5, 1.5)
+    )
+    values = {
+        "reader": "axis-grid.v1",
+        "ticks_per_metre": 10000,
+        "room": (2.0, 1.0),
+        "pre_sha": h("empty bay"),
+        "frame_sha": h("bay axes"),
+        "obligation_sha": h("stool and shelf together"),
+        "fixed": (),
+        "openings": (),
+        "passages": (),
+        "required": tuple(b.part for b in groups[0]),
+        "target": _rect("bin", (0.2, 0.2), (1.0, 0.5, 0)).part,
+        "candidates": groups,
+    }
+    return geo.GridLayout.model_validate({**values, **changes})
+
+
+def _grid_frame(
+    layout: geo.GridLayout, x: float, y: float = 0.5, angle: float = 0.0
+) -> geo.Snapshot:
+    item = _rect("bin", layout.target.size, (x, y, angle))
+    return geo.Snapshot(
+        layout_sha=layout.pin,
+        subject_id=item.key,
+        state_sha=h(layout.encode() + item.encode()),
+        instances=(*layout.fixed, item),
+    )
+
+
+def test_grid_preserves_contact_at_the_wall_and_both_parts() -> None:
+    layout = _grid_bay()
+    for x, y in ((0.7, 0.5), (0.7, 0.8), (1.3, 0.5), (1.0, 0.9)):
+        r = geo.read_geometry(layout, _grid_frame(layout, x, y))
+        assert r.safe and r.slots == set(layout.witnesses.members)
+        assert any(
+            m.metres == 0
+            for checks in (r.checks, *(opt.checks for opt in r.options))
+            for m in checks
+        )
+
+
+@pytest.mark.parametrize("y", [0.5, 0.8])
+@pytest.mark.parametrize("ticks", [-1, 0, 1])
+def test_grid_signed_gap_for_either_required_part(y: float, ticks: int) -> None:
+    layout = _grid_bay()
+    frame = _grid_frame(layout, (7000 + ticks) / 10000, y)
+    r = geo.read_geometry(layout, frame)
+    assert r.safe and r.slots is not None
+    assert len(r.slots) == (1 if ticks < 0 else 2)
+    west = change(layout, candidates=layout.candidates[:1]).witnesses.members[0]
+    option = next(row for row in r.options if row.key == west)
+    assert min(m.metres for m in option.checks) == ticks / 10000
+    assert (west in r.slots) == (ticks >= 0)
+
+
+@pytest.mark.parametrize("area", ["fixed", "openings", "passages"])
+def test_grid_obstacle_and_pre_action_contacts(area: str) -> None:
+    gate = _rect("divider", (0.2, 0.2), (0.7, 0.5, 0))
+    layout = _grid_bay(**{area: (gate,)})
+    r = geo.read_geometry(layout, _grid_frame(layout, 0.9))
+    assert r.safe and r.slots == set(layout.witnesses.members)
+    assert geo.read_geometry(layout, _grid_frame(layout, 0.8999)).slots is None
+    bad = change(gate, pose=(0.6999, 0.5, 0))
+    with pytest.raises(ValueError, match="infeasible pre-action"):
+        _grid_bay(**{area: (bad,)})
+
+
+def test_grid_disjoint_and_touching_additions() -> None:
+    g = _grid_bay()
+    frame = _grid_frame(g, 1.0)
+    for x, size in [(0.7, 2), (0.6999, 1)]:
+        other = _rect("other", (0.2, 0.2), (x, 0.5, 0))
+        later = change(
+            frame, instances=(*frame.instances, other), state_sha=h(other.encode())
+        )
+        with pytest.raises(ValueError, match="delta"):
+            geo.read_geometry(g, later)
+        result = geo.read_geometry(g, later, additions=(other,))
+        assert result.slots is not None and len(result.slots) == size
+
+
+@pytest.mark.parametrize("yaw", [90, 450, -90])
+def test_grid_odd_width_and_quarter_turns(yaw: int) -> None:
+    g = _grid_bay()
+    layout = change(g, target=change(g.target, size=(0.2001, 0.1)))
+    row = geo.read_geometry(layout, _grid_frame(layout, 0.65, angle=yaw))
+    assert row.slots == set(layout.witnesses.members)
+    r = geo.read_geometry(layout, _grid_frame(layout, 0.7, angle=360))
+    assert min(m.metres for o in r.options for m in o.checks) == -0.00005
+    assert len(r.slots or ()) == 1
+
+
+@pytest.mark.parametrize("ticks", [0, -1, True, 1.5, 10**9 + 1])
+def test_grid_reject_invalid_scale(ticks: object) -> None:
+    with pytest.raises(ValueError):
+        _grid_bay(ticks_per_metre=ticks)
+
+
+def test_grid_reject_ambiguous_registration_and_input() -> None:
+    g = _grid_bay()
+    assert geo.GridLayout.decode(g.encode()) == g
+    precise = change(g, ticks_per_metre=100000)
+    assert precise.pin != g.pin
+    assert precise.witnesses.tolerance_sha != g.witnesses.tolerance_sha
+    assert g.witnesses.members == precise.witnesses.members
+    frame = _grid_frame(g, 0.7)
+    with pytest.raises(ValueError, match="drift"):
+        geo.read_geometry(precise, frame)
+    with pytest.raises(ValueError, match="axis-aligned"):
+        geo.read_geometry(g, _grid_frame(g, 0.7, angle=89.999999))
+    with pytest.raises(ValueError, match="axis-aligned"):
+        change(g, fixed=(_rect("tilted", (0.2, 0.2), (1.0, 0.1, 45)),))
+    with pytest.raises(ValueError, match="off-grid"):
+        geo.read_geometry(g, _grid_frame(g, 0.6999999999999998))
+    with pytest.raises(ValueError, match="off-grid"):
+        change(g, target=change(g.target, size=(0.20001, 0.1)))
+    with pytest.raises(ValueError, match="resolution"):
+        change(g, room=(1e15, 1.0))
+    with pytest.raises(ValueError):
+        geo.Layout.decode(g.encode())
+    with pytest.raises(ValueError):
+        geo.GridLayout.decode(public_layout().encode())
+    with pytest.raises(ValueError):
+        geo.shadow(g, ())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "native_x,matched_x,loss,gained,lost,strict",
+    [
+        (0.5, 0.7, "none", 1, 0, True),
+        (0.7, 0.7, "none", 0, 0, True),
+        (0.7, 0.5, "partial", 0, 1, False),
+        (0.5, 1.5, "exchange", 1, 1, False),
+        (0.7, 0.0, "unknown", 0, 0, False),
+    ],
+)
+def test_grid_complete_deltas(
+    native_x: float, matched_x: float, loss: str, gained: int, lost: int, strict: bool
+) -> None:
+    g = _grid_bay()
+    row = geo.compare_grid(
+        g,
+        native=_grid_frame(g, native_x),
+        fixed=_grid_frame(g, 0.5),
+        unrelated=_grid_frame(g, 1.5),
+        matched=_grid_frame(g, matched_x),
+    )
+    n, p, z = row.differences
+    assert (n.control, p.control, z.control) == ("N", "P", "Z")
+    assert (n.loss, len(n.gained), len(n.lost)) == (loss, gained, lost)
+    assert row.strict is strict
+    m = row.rows[-1].slots
+    for base, d in zip(row.rows[:3], row.differences, strict=True):
+        if m is None:
+            assert d.relation == d.loss == "unknown"
+        else:
+            assert base.slots is not None
+            assert set(d.lost) == base.slots - m
+            assert set(d.gained) == m - base.slots
+
+
+def test_grid_empty_and_missing_do_not_collapse() -> None:
+    g = _grid_bay()
+    one = change(g, candidates=g.candidates[:1])
+    full = _grid_frame(one, 0.7)
+    none = _grid_frame(one, 0.5)
+    row = geo.compare_grid(one, native=full, fixed=full, unrelated=full, matched=none)
+    assert row.rows[-1].slots == frozenset()
+    assert all(d.loss == "last" for d in row.differences)
+    for bad in (
+        change(none, state_sha=full.state_sha),
+        change(none, state_sha=one.pre_sha),
+    ):
+        with pytest.raises(ValueError, match="state conflict"):
+            geo.compare_grid(one, native=full, fixed=full, unrelated=full, matched=bad)
+    renamed = change(
+        none, subject_id="other", instances=(change(none.instances[0], key="other"),)
+    )
+    with pytest.raises(ValueError, match="unmatched grid instance"):
+        geo.compare_grid(one, native=full, fixed=full, unrelated=full, matched=renamed)
+    with pytest.raises(ValueError, match="wrong target"):
+        geo.compare_grid(
+            one,
+            native=full,
+            fixed=full,
+            unrelated=full,
+            matched=change(none, instances=()),
+        )

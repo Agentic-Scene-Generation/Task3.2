@@ -106,15 +106,12 @@ class Margin(Record):
 Group = tuple[Box, ...]
 
 
-def _margins(layout: Layout, group: Group, occupied: Group) -> tuple[Margin, ...]:
+def _margins(
+    layout: _Registration, group: Group, occupied: Group
+) -> tuple[Margin, ...]:
     checks = []
     for i, part in enumerate(group):
-        x, y, _ = part.pose
-        w, h = layout.room
-        gap = min(
-            min(x, w - x) - _radius(part, (1, 0)),
-            min(y, h - y) - _radius(part, (0, 1)),
-        )
+        gap = layout._bounds(part)
         checks.append(Margin(kind="bounds", subject=part.key, against=None, metres=gap))
         for kind, boxes in (
             ("opening", layout.openings),
@@ -126,7 +123,7 @@ def _margins(layout: Layout, group: Group, occupied: Group) -> tuple[Margin, ...
                     kind=kind,
                     subject=part.key,
                     against=other.key,
-                    metres=_gap(part, other),
+                    metres=layout._separation(part, other),
                 )
                 for other in boxes
             )
@@ -151,10 +148,10 @@ def _index(boxes: Group) -> dict[str, Box]:
     return result
 
 
-class Layout(Record):
+class _Registration(Record):
     """Pre-action registration. Each candidate places the entire remaining group."""
 
-    reader: Literal["upright-rect.v1"]
+    reader: str
     frame_sha: Sha
     pre_sha: Sha
     obligation_sha: Sha
@@ -165,6 +162,20 @@ class Layout(Record):
     target: Part
     required: tuple[Part, ...] = Field(min_length=1)
     candidates: tuple[Group, ...] = Field(min_length=1)
+
+    def _bounds(self, part: Box) -> float:
+        x, y, _ = part.pose
+        w, h = self.room
+        return min(
+            min(x, w - x) - _radius(part, (1, 0)),
+            min(y, h - y) - _radius(part, (0, 1)),
+        )
+
+    def _separation(self, a: Box, b: Box) -> float:
+        return _gap(a, b)
+
+    def _metric(self) -> str:
+        return _METRIC
 
     @model_validator(mode="after")
     def _freeze(self) -> Self:
@@ -197,9 +208,67 @@ class Layout(Record):
         return WitnessPlan.from_verified(
             [_key(group) for group in self.candidates],
             generator_sha=self.pin,
-            tolerance_sha=_METRIC,
+            tolerance_sha=self._metric(),
             obligation_sha=self.obligation_sha,
         )
+
+
+class Layout(_Registration):
+    """Original upright-rectangle reader for observed poses and interval checks."""
+
+    reader: Literal["upright-rect.v1"]
+
+
+class GridLayout(_Registration):
+    """Explicit decimal grid for synthetic axis-aligned data with legal contact.
+
+    Lengths and centres are declared by their canonical decimal spellings in
+    metres. The source must establish these exact values before registration.
+    Never derive the grid by rounding a measurement or a model answer.
+    """
+
+    reader: Literal["axis-grid.v1"]
+    ticks_per_metre: int = Field(gt=0, le=10**9)
+
+    def _metric(self) -> str:
+        return digest(f"axis-grid.v1;contact;{self.ticks_per_metre}".encode("ascii"))
+
+    def _ticks(self, value: float) -> int:
+        if math.ulp(value) * self.ticks_per_metre >= 1:
+            raise ValueError("grid resolution unsupported at this magnitude")
+        scaled = Fraction(str(value)) * self.ticks_per_metre
+        if scaled.denominator != 1:
+            raise ValueError("off-grid length or coordinate")
+        return scaled.numerator
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> Self:
+        for length in self.target.size:
+            self._ticks(length)
+        return self
+
+    def _edges(self, part: Box) -> tuple[int, int, int, int]:
+        x, y, angle = part.pose
+        if math.remainder(angle, 90):
+            raise ValueError("grid requires axis-aligned footprints")
+        w, h = map(self._ticks, part.size)
+        if math.remainder(angle, 180):
+            w, h = h, w
+        # Doubled units preserve exact half-edges for odd full widths.
+        cx, cy = 2 * self._ticks(x), 2 * self._ticks(y)
+        return cx - w, cy - h, cx + w, cy + h
+
+    def _bounds(self, part: Box) -> float:
+        left, bottom, right, top = self._edges(part)
+        w, h = map(self._ticks, self.room)
+        gap = min(left, bottom, 2 * w - right, 2 * h - top)
+        return gap / (2 * self.ticks_per_metre)
+
+    def _separation(self, a: Box, b: Box) -> float:
+        ax0, ay0, ax1, ay1 = self._edges(a)
+        bx0, by0, bx1, by1 = self._edges(b)
+        gap = max(ax0 - bx1, bx0 - ax1, ay0 - by1, by0 - ay1)
+        return gap / (2 * self.ticks_per_metre)
 
 
 class Snapshot(Record):
@@ -247,7 +316,7 @@ def _placed(layout: Layout, pose: Pose) -> Box:
     return Box(**layout.target.model_dump(), pose=pose, z=0, roll=0, pitch=0)
 
 
-def _evaluate(layout: Layout, target: Box, extra: Group = ()) -> Reading:
+def _evaluate(layout: _Registration, target: Box, extra: Group = ()) -> Reading:
     groups = {_key(g): g for g in layout.candidates}
     occupied = (*layout.fixed, target, *extra)
     return Reading(
@@ -260,7 +329,7 @@ def _evaluate(layout: Layout, target: Box, extra: Group = ()) -> Reading:
     )
 
 
-def _target(layout: Layout, frame: Snapshot, additions: Group) -> Box:
+def _target(layout: _Registration, frame: Snapshot, additions: Group) -> Box:
     if layout.pin != frame.layout_sha:
         raise ValueError("geometry registration drift")
     items = _index(frame.instances)
@@ -281,13 +350,16 @@ def _target(layout: Layout, frame: Snapshot, additions: Group) -> Box:
     return target
 
 
-def read_geometry(layout: Layout, frame: Snapshot, *, additions: Group = ()) -> Reading:
+def read_geometry(
+    layout: Layout | GridLayout, frame: Snapshot, *, additions: Group = ()
+) -> Reading:
     """Read one complete snapshot after external state and write-log verification.
 
     Additions must come from separately verified later events. An unsupported
     change raises ValueError (unknown), never a fabricated empty feasible set.
     """
-    layout = Layout.model_validate(layout)
+    reader = GridLayout if isinstance(layout, GridLayout) else Layout
+    layout = reader.model_validate(layout)
     frame = Snapshot.model_validate(frame)
     extra = tuple(Box.model_validate(b) for b in additions)
     return _evaluate(layout, _target(layout, frame, extra), extra)
@@ -384,6 +456,38 @@ def _contrast(rows: tuple[Reading, ...], residual: Pose | None) -> Contrast:
         rows=rows,
         comparisons=(relative("P", rows[1]), relative("Z", rows[2])),
     )
+
+
+def compare_grid(
+    layout: GridLayout,
+    *,
+    native: Snapshot,
+    fixed: Snapshot,
+    unrelated: Snapshot,
+    matched: Snapshot,
+) -> Contrast:
+    """Recompute all four discrete states against one pre-action inventory.
+
+    This is a point comparison only. It provides no causal, execution or
+    continuous-motion evidence. Unbound and off-grid inputs raise ValueError.
+    """
+    layout = GridLayout.model_validate(layout)
+    frames = tuple(
+        Snapshot.model_validate(item) for item in (native, fixed, unrelated, matched)
+    )
+    if len({frame.subject_id for frame in frames}) != 1:
+        raise ValueError("unmatched grid instance")
+    rows = []
+    seen: dict[str, Box] = {}
+    for frame in frames:
+        target = _target(layout, frame, ())
+        if (
+            frame.state_sha == layout.pre_sha
+            or seen.setdefault(frame.state_sha, target) != target
+        ):
+            raise ValueError("grid state conflict")
+        rows.append(_evaluate(layout, target))
+    return _contrast(tuple(rows), None)
 
 
 class Diagnostic(Record):
