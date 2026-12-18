@@ -2396,7 +2396,9 @@ def cross_pair(native=None):
     ctx = pairs[0][0].identity
     d = plan.roster[0]
     policy = ticket.policy
-    pre = plan.window.observations[0].pre
+    event = f.extract(plan.window).event
+    assert event is not None
+    pre = event.pre
     rx = c.bf.Receiver(
         precision="BF16",
         parent=c.bf.INDEX_SHA,
@@ -2414,7 +2416,7 @@ def cross_pair(native=None):
         donor_event=plan.bank.card.event_sha,
         donor_lineage="pure-qwen",
         donor_tools=pre.tools_sha,
-        donor_sample=digest(plan.window.traces[0].proposal),
+        donor_sample=event.proposal_sha,
         card=plan.bank.card.visible_sha,
         review=plan.bank.review,
         calibration=plan.calibration.pin,
@@ -2550,8 +2552,18 @@ def linked_replay(directory):
     outer = e.ColdPlan.decode((directory / "outer.json").read_bytes())
     window = f.Window.decode((directory / "window.json").read_bytes())
     result = f.Extraction.decode((directory / "extraction.json").read_bytes())
-    tools = raw(json.loads((directory / "1.request").read_bytes())["tools"])
-    assert digest(tools) == outer.tools and result == f.extract(window)
+    assert result == f.extract(window) and result.event is not None
+    obs = window.observations[result.event.decision]
+    bindings = [
+        f.Dispatch.decode(path.read_bytes()) for path in directory.glob("*.binding")
+    ]
+    (binding,) = (x for x in bindings if x.pre == obs.pin)
+    request = (directory / f"{binding.turn}.request").read_bytes()
+    assert digest(request) == binding.request and obs.pre == result.event.pre
+    tools = json.dumps(
+        json.loads(request)["tools"], ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    assert digest(tools) == outer.tools == obs.pre.tools_sha
     assert window.source == f.component(outer.assignment, "synthetic")
     plan, ticket, pairs, sample = cross_pair((outer, window, tools))
     assert plan.bank.card.event_sha == digest(result.event.encode())
@@ -3071,7 +3083,7 @@ def test_f2_translation_reversal(positions, joint, reason):
     assert result.decision == "NO_UPDATE"
 
 
-def synthetic_geometry(trial_data=None):
+def synthetic_geometry(trial_data=None, *, shell=False, native_loss=None):
     """Build signed-format inputs from private synthetic ADDs and a two-part obligation."""
     from control.d_provider import poses
 
@@ -3080,7 +3092,29 @@ def synthetic_geometry(trial_data=None):
     old = trial_data.calibration
     reg = old.registration
     obs = reg.observations[-1]
-    pre = f.Snapshot(state=obs.pre.observation_sha, version=obs.current, objects=())
+    structure = ()
+    if shell:
+        matrix = tuple(float(i % 5 == 0) for i in range(16))
+        structure = (
+            f.Instance(identity="floor_1", asset="floor", matrix=matrix, scale=1.0),
+            f.Instance(identity="wall_1", asset="wall", matrix=matrix, scale=1.0),
+        )
+    pre = f.Snapshot(
+        state=obs.pre.observation_sha, version=obs.current, objects=structure
+    )
+    binding = (
+        c.SceneFrame(
+            coordinates=h("floor-frame"),
+            boundary=h("boundary"),
+            room=(6.0, 5.0),
+            lengths="m",
+            axes="xy-center-z-up",
+            yaw="ccw-degrees",
+            shell=structure,
+        )
+        if shell
+        else None
+    )
 
     def box(key, x, y):
         return g.Box(
@@ -3096,9 +3130,26 @@ def synthetic_geometry(trial_data=None):
     def group(x):
         return (box("lampA", x, 2.0), box("lampB", x, 3.0))
 
+    positions = (0.9, 1.0, 1.1, 3.0)
+    groups = (group(1.0), group(5.0))
+    expected = ((1,), (1,), (1,), (0, 1))
+    if native_loss:
+        positions = (2.05, 1.0, 1.1, 3.0)
+        groups = (
+            group(1.0),
+            (box("lampA", 1.0, 2.0), box("lampB", 3.0, 2.0)),
+            group(5.0),
+        )
+        expected = ((0, 1, 2), (2,), (2,), (0, 2))
+        if native_loss == "exchange":
+            groups += ((box("lampA", 1.0, 2.0), box("lampB", 2.05, 2.0)),)
+            expected = (*expected[:3], (0, 2, 3))
+        if native_loss == "none":
+            positions = (*positions[:3], 4.0)
+            expected = (*expected[:3], (0, 1, 2))
     layout = g.Layout(
         reader="upright-rect.v1",
-        frame_sha=h("floor-frame"),
+        frame_sha=binding.pin if binding else h("floor-frame"),
         pre_sha=pre.state,
         obligation_sha=obs.pre.obligation_sha,
         room=(6.0, 5.0),
@@ -3107,11 +3158,11 @@ def synthetic_geometry(trial_data=None):
         passages=(box("walk", 3.0, 0.5),),
         target=g.Part(key="seatRole", asset="seat", size=(0.9, 0.7)),
         required=tuple(item.part for item in group(1.0)),
-        candidates=(group(1.0), group(5.0)),
+        candidates=groups,
     )
     w = layout.witnesses
     state = f.view_pin(
-        (), pre.state, obs.current, obs.registry.pin, obs.pre.images, pre.pin
+        pre.ids, pre.state, obs.current, obs.registry.pin, obs.pre.images, pre.pin
     )
     ctx = edit(
         obs.pre.context,
@@ -3120,6 +3171,7 @@ def synthetic_geometry(trial_data=None):
     obs = edit(
         obs,
         geometry=pre.pin,
+        instances=pre.ids,
         witnesses=w,
         pre=edit(
             obs.pre, context=ctx, instances_sha=state, witnesses_sha=digest(w.encode())
@@ -3128,22 +3180,25 @@ def synthetic_geometry(trial_data=None):
     reg = edit(reg, observations=(obs,), fit=None)
     records = []
     arms = []
-    for arm, x in zip(old.arms, (0.9, 1.0, 1.1, 3.0), strict=True):
+    for arm, x, kept_indices in zip(old.arms, positions, expected, strict=True):
         t = trace(obs, x=x, call_id="call" + arm.arm)
         attempt = noisy_xyz(x, 2.0, 0.0, "natural")
         ax, ay, _ = attempt
         tf = noisy_transform(x, 2.0, 0.0, "natural")
         mat = tuple(map(float, tf.GetAsMatrix4().flat))
         obj = f.Instance(identity="new", asset="seat", scale=1.0, matrix=mat)
-        state = f.Snapshot(version=pre.version + 1, state=obj.pin, objects=(obj,))
+        state = f.Snapshot(
+            version=pre.version + 1,
+            state=obj.pin,
+            objects=tuple(sorted((*structure, obj), key=lambda a: a.identity)),
+        )
         angle = poses(state.encode())["new"].yaw
         t = shifted_trace(t, x=ax, y=ay, yaw=angle)
-        # Independent hard-coded expectations. Only M leaves both pairs available.
-        kept = tuple(
-            sorted(g._key(group(v)) for v in ((1.0, 5.0) if arm.arm == "M" else (5.0,)))
-        )
+        # The test oracle is specified before replay, including both native losses.
+        kept = tuple(sorted(g._key(groups[i]) for i in kept_indices))
         frame = edit(
             t.immediate,
+            instances=state.ids,
             state=state.state,
             reads=tuple(
                 edit(a, state=state.state, survivors=kept) for a in t.immediate.reads
@@ -3167,6 +3222,7 @@ def synthetic_geometry(trial_data=None):
         trial_data.bank,
         {
             "layout": layout,
+            "binding": binding,
             "pre": pre,
             "profile": "natural",
             "readers": (h("one"), h("two")),
@@ -3724,3 +3780,125 @@ def interval_matrix(root):
 def test_f2_native_interval(tmp_path):
     pytest.importorskip("pydrake")
     assert len(interval_matrix(tmp_path)) == 21
+    root = (
+        tmp_path / "view_first" / "outputs" / "scenersi" / job("fake").run / "private"
+    )
+    plan, _, _, proof = linked_replay(root)
+    assert f.extract(plan.window).event.decision == 1 and len(proof.weights) == 4
+    assert plan.transfer.grant.donor_sample != digest(plan.window.traces[0].proposal)
+
+
+@pytest.mark.parametrize("profile", ["off", "natural"])
+def test_f2_swap_keeps_legacy_and_blocks_shadow(profile):
+    pytest.importorskip("pydrake")
+    seed = trial(pattern=("a", "ab", "a", "ac"))
+    cal, bank = noisy_translation(profile, (1.0, -1.0, 0.0, 2.0), plan=seed)
+    audit = c.translation_audit(cal, bank, encode, profile)
+    assert audit.official == c.qualify(cal, bank, encode)
+    assert (
+        audit.official.verdict.status == "QUALIFY_LOCAL" and audit.status == "TRADEOFF"
+    )
+    assert audit.candidate is None and audit.decision == "NO_UPDATE"
+    assert len(audit.comparisons) == len(audit.rows) + 1
+    n, p, z = audit.comparisons[0].differences
+    assert n.lost == (h("b"),) and n.gained == (h("c"),) and n.loss == "exchange"
+    assert p.relation == z.relation == "superset"
+    assert all(not r.strict for r in audit.rows)
+    last = c.ReplayRow(offset=None, sets=((h("a"),), (), (), ()))
+    assert last.differences[0].loss == "last" and not last.strict
+
+
+@pytest.mark.parametrize("loss", ["partial", "exchange", "none"])
+def test_f2_signed_frame_replay_controls(loss):
+    pytest.importorskip("pydrake")
+    cal, bank, kw = synthetic_geometry(shell=True, native_loss=loss)
+    out = c.compare_geometry(cal, bank, encode, **kw)
+    assert out.official.issues == ("witness_conflict",)
+    assert out.decision == "NO_UPDATE" and len(out.phases) == 8
+    assert all(
+        r.status == "MATCHED" and r.readers == (r.recomputed, r.recomputed)
+        for r in out.phases
+    )
+    assert [len(r.recomputed) for r in out.phases[::2]] == [
+        3,
+        1,
+        1,
+        2 if loss == "partial" else 3,
+    ]
+    assert len(out.comparisons) == 6 and out.comparisons[0].offset is None
+    for row in out.comparisons:
+        n, p, z = row.differences
+        assert n.loss == loss and p.relation == z.relation == "superset"
+    assert out.status == ("STABLE_LOCAL" if loss == "none" else "TRADEOFF")
+    assert out.candidate == ("x" if loss == "none" else None)
+    assert c.SceneComparison.decode(out.encode()) == out
+
+
+def test_f2_readback_boundaries():
+    pytest.importorskip("pydrake")
+    cal, bank, kw = synthetic_geometry(shell=True)
+
+    def compare(**changes):
+        return c.compare_geometry(cal, bank, encode, **{**kw, **changes})
+
+    assert compare().status == "STABLE_LOCAL"
+    for change in (
+        {"boundary": h("different")},
+        {"coordinates": h("other")},
+        {"room": (2.0, 5.0)},
+    ):
+        with pytest.raises(ValueError, match="coordinate frame"):
+            compare(binding=edit(kw["binding"], **change))
+    for change in ({"lengths": "cm"}, {"yaw": "radian"}):
+        with pytest.raises(ValueError):
+            edit(kw["binding"], **change)
+    with pytest.raises(ValueError, match="footprint inventory"):
+        compare(binding=None)
+    rec = kw["records"][-1]
+    floor, subject, wall = rec.immediate.objects
+
+    def replace_objects(objects):
+        snap = edit(rec.immediate, objects=objects)
+        return compare(
+            records=(*kw["records"][:-1], edit(rec, immediate=snap, delivery=snap))
+        )
+
+    assert (
+        replace_objects((floor, edit(subject, scale=2.0), wall)).status
+        == "UNSUPPORTED_GEOMETRY"
+    )
+    with pytest.raises(ValueError):
+        replace_objects((edit(floor, scale=2.0), subject, wall))
+    with pytest.raises(ValueError):
+        replace_objects((subject, wall))
+    with pytest.raises(ValueError):
+        replace_objects((floor, subject, wall, edit(subject, identity="z")))
+    from pydrake.all import RigidTransform, RollPitchYaw
+
+    mat = RigidTransform(
+        rpy=RollPitchYaw(0.01, 0.0, 0.0), p=[1.0, 2.0, 0.0]
+    ).GetAsMatrix4()
+    assert (
+        replace_objects(
+            (floor, edit(subject, matrix=tuple(map(float, mat.flat))), wall)
+        ).status
+        == "UNSUPPORTED_GEOMETRY"
+    )
+    arm = cal.arms[-1]
+    t = arm.trace
+    ra, rb = t.immediate.reads
+    for sets, expected in ((None, "MISSING_READ"), ((), "WITNESS_CONFLICT")):
+        now = edit(t.immediate, reads=(ra, edit(rb, survivors=sets)))
+        updated = edit(arm, trace=edit(t, immediate=now))
+        result = c.compare_geometry(
+            edit(cal, arms=(*cal.arms[:3], updated)), bank, encode, **kw
+        )
+        assert (
+            result.status == expected
+            and result.candidate is None
+            and result.diagnostic is None
+        )
+        assert (
+            result.phases[-2].status == expected
+            and result.phases[-1].status == "MATCHED"
+        )

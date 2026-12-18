@@ -858,14 +858,49 @@ def _candidate(
 
 
 class ReplayRow(f.F1):
-    """Four sets in NPZM order. The diagonal uses the actual measurement."""
+    """NPZM matched survivors for either the actual observation or one common residual."""
 
-    offset: XYZ
+    offset: XYZ | None
     sets: tuple[tuple[Hash, ...], ...] = Field(min_length=4, max_length=4)
 
     @property
+    def differences(self) -> tuple[geometry.RetentionDelta, ...]:
+        """Compute losses before considering a surplus over the two reminders."""
+        matched = frozenset(self.sets[-1])
+        rows = []
+        for arm, items in zip(ARMS[:3], self.sets[:3], strict=True):
+            prior = frozenset(items)
+            lost, gained = (
+                tuple(sorted(prior - matched)),
+                tuple(sorted(matched - prior)),
+            )
+            loss = "none"
+            if lost:
+                loss = "last" if not matched else "exchange" if gained else "partial"
+            rows.append(
+                geometry.RetentionDelta(
+                    control=arm,
+                    relation=api.compare(matched, prior),
+                    gained=gained,
+                    lost=lost,
+                    loss=loss,
+                )
+            )
+        return tuple(rows)
+
+    @property
     def strict(self) -> bool:
-        return all(set(self.sets[-1]) > set(s) for s in self.sets[1:3])
+        n, p, z = self.differences
+        return n.loss == "none" and p.relation == z.relation == "superset"
+
+
+class ComparisonRow(f.F1):
+    """Serialized pointwise audit. These rows cannot enter qualify or approve_v2."""
+
+    offset: XYZ | None
+    differences: tuple[
+        geometry.RetentionDelta, geometry.RetentionDelta, geometry.RetentionDelta
+    ]
 
 
 class TranslationAudit(f.F1):
@@ -877,10 +912,12 @@ class TranslationAudit(f.F1):
         "UNKNOWN",
         "NO_GAIN",
         "JOINT_OR_IMPLICIT",
+        "TRADEOFF",
         "UNSTABLE",
         "STABLE_LOCAL",
     ]
     rows: tuple[ReplayRow, ...] = Field(max_length=5)
+    comparisons: tuple[ComparisonRow, ...] = ()
     candidate: Literal["x", "y", "yaw"] | None
     decision: Literal["NO_UPDATE"] = "NO_UPDATE"
 
@@ -896,10 +933,19 @@ def translation_audit(
     obs = r.observations[-1]
     q = qualify(cal, bank, encode)
     rows = []
+    actual = None
 
     def result(status: str, field: str | None = None) -> TranslationAudit:
         return TranslationAudit(
-            official=q, status=status, rows=tuple(rows), candidate=field
+            official=q,
+            status=status,
+            rows=tuple(rows),
+            candidate=field,
+            comparisons=tuple(
+                ComparisonRow(offset=r.offset, differences=r.differences)
+                for r in (actual, *rows)
+                if r is not None
+            ),
         )
 
     if q.verdict.status == "STOP_HARM":
@@ -933,6 +979,10 @@ def translation_audit(
         offsets.append(
             (v.x - p.x, v.y - p.y, math.remainder(v.yaw - (p.yaw or 0.0), 360.0))
         )
+    actual = ReplayRow(
+        offset=None,
+        sets=tuple(tuple(sorted(arm.trace.immediate.slots(obs))) for arm in cal.arms),
+    )
     field = _candidate(tuple(proposals), tuple(measured))
     for residual in dict.fromkeys(((0.0, 0.0, 0.0), *offsets)):
         surviving = []
@@ -957,6 +1007,8 @@ def translation_audit(
         rows.append(ReplayRow(offset=residual, sets=tuple(surviving)))
     if q.verdict.vs_p != "local" or q.verdict.vs_z != "local":
         return result("NO_GAIN")
+    if not actual.strict:
+        return result("TRADEOFF")
     if not field:
         return result("JOINT_OR_IMPLICIT")
     if not all(row.strict for row in rows):
@@ -977,37 +1029,109 @@ class GeometryRecord(f.F1):
     delivery: f.Snapshot
 
 
+class SceneFrame(f.F1):
+    """Bound by Layout.frame_sha before any proposal. Only floor and wall are structural."""
+
+    coordinates: Hash
+    boundary: Hash
+    room: tuple[float, float]
+    axes: Literal["xy-center-z-up"]
+    lengths: Literal["m"]
+    yaw: Literal["ccw-degrees"]
+    shell: tuple[f.Instance, ...]
+
+    def verify(self, layout: geometry.Layout, obs: f.Observation) -> None:
+        """Bind the exact room and its shell to the preregistered witness inventory."""
+        check(
+            self.pin == layout.frame_sha
+            and self.room == layout.room
+            and obs.pre.context
+            and obs.pre.context.applicability
+            and self.boundary == obs.pre.context.applicability.boundary_sha,
+            "foreign coordinate frame or boundary",
+        )
+        keys = tuple(x.identity for x in self.shell)
+        check(
+            keys == tuple(sorted(set(keys)))
+            and all(x.asset in ("wall", "floor") and x.scale == 1.0 for x in self.shell)
+            and not set(keys).intersection(b.key for b in layout.fixed),
+            "invalid shell inventory",
+        )
+
+
+class PhaseRead(f.F1):
+    """Actual values and both blinded results indexed by arm and phase."""
+
+    arm: ArmName
+    phase: Literal["instant", "delivery"]
+    snapshot: Hash
+    recomputed: tuple[Hash, ...] | None
+    readers: tuple[tuple[Hash, ...] | None, tuple[Hash, ...] | None]
+    status: Literal[
+        "MATCHED",
+        "STOP_HARM",
+        "MISSING_READ",
+        "WITNESS_CONFLICT",
+        "UNSUPPORTED_GEOMETRY",
+    ]
+
+
 class SceneComparison(f.F1):
     """A separate diagnostic with full per-option margins. Never grants a label."""
 
     official: Qualification
     diagnostic: geometry.Diagnostic | None
     status: str
+    phases: tuple[PhaseRead, ...] = ()
+    comparisons: tuple[ComparisonRow, ...] = ()
     candidate: Literal["x", "y", "yaw"] | None = None
     decision: Literal["NO_UPDATE"] = "NO_UPDATE"
 
 
+class UnsupportedGeometry(ValueError):
+    """An unmodelled footprint is not evidence of disagreement between readers."""
+
+
 def _project(
-    snapshot: f.Snapshot, layout: geometry.Layout, subject: str | None
+    snapshot: f.Snapshot,
+    layout: geometry.Layout,
+    subject: str | None,
+    binding: SceneFrame | None = None,
 ) -> geometry.Group:
     """Reject unregistered geometry, unsupported tilts, scale or unexplained changes."""
     from control.d_provider import poses
 
     table = poses(snapshot.encode())
     fixed = {item.key: item for item in layout.fixed}
-    expected = set(fixed)
+    structure = {x.identity: x for x in binding.shell} if binding else {}
+    check(
+        all(
+            x.asset not in ("floor", "wall")
+            for x in (*layout.fixed, layout.target, *layout.required)
+        ),
+        "unregistered structure",
+    )
+    expected = set(fixed) | set(structure)
     if subject is not None:
         check(subject not in expected, "existing subject")
         expected.add(subject)
     check(snapshot.ids == tuple(sorted(expected)), "incomplete footprint inventory")
     boxes = []
     for item in snapshot.objects:
+        if item.identity in structure:
+            check(item == structure[item.identity], "changed shell")
+            continue
         pose = table[item.identity]
         target = item.identity == subject
         part = layout.target if target else fixed[item.identity]
-        check(
-            item.asset == part.asset and item.scale == 1.0, "foreign geometry or scale"
-        )
+        check(item.asset == part.asset, "foreign geometry")
+        if (
+            item.scale != 1.0
+            or pose.z
+            or math.remainder(pose.roll, 360.0)
+            or math.remainder(pose.pitch, 360.0)
+        ):
+            raise UnsupportedGeometry("unsupported scale, support or tilt")
         box = geometry.Box(
             key=item.identity,
             asset=item.asset,
@@ -1023,7 +1147,11 @@ def _project(
 
 
 def _paired_frame(
-    layout: geometry.Layout, snap: f.Snapshot, out: f.Outcome, readers: tuple[str, str]
+    layout: geometry.Layout,
+    snap: f.Snapshot,
+    out: f.Outcome,
+    readers: tuple[str, str],
+    binding: SceneFrame | None = None,
 ) -> tuple[geometry.Snapshot, geometry.Guards]:
     ident = out.instance_id
     check(
@@ -1041,7 +1169,7 @@ def _paired_frame(
         layout_sha=layout.pin,
         state_sha=out.state,
         subject_id=ident,
-        instances=_project(snap, layout, ident),
+        instances=_project(snap, layout, ident, binding),
     )
     placed = next(b for b in frame.instances if b.key == ident)
     p = out.pose
@@ -1055,6 +1183,38 @@ def _paired_frame(
     return frame, guard
 
 
+def read_actual_geometry(
+    layout: geometry.Layout,
+    frame: geometry.Snapshot,
+    out: f.Outcome,
+    arm: ArmName,
+    phase: Literal["instant", "delivery"],
+    snapshot: Hash,
+) -> PhaseRead:
+    """Independently recompute all options. A missing set is not an empty set."""
+    reading = geometry.read_geometry(layout, frame)
+    actual = reading.slots
+    first, second = (r.survivors for r in out.reads)
+    if not reading.safe:
+        status = "STOP_HARM"
+    elif actual is None:
+        status = "UNSUPPORTED_GEOMETRY"
+    elif first is None or second is None:
+        status = "MISSING_READ"
+    elif actual != set(first) or actual != set(second):
+        status = "WITNESS_CONFLICT"
+    else:
+        status = "MATCHED"
+    return PhaseRead(
+        arm=arm,
+        phase=phase,
+        snapshot=snapshot,
+        recomputed=None if actual is None else tuple(sorted(actual)),
+        readers=(first, second),
+        status=status,
+    )
+
+
 def compare_geometry(
     cal: Calibration,
     bank: f.Bank,
@@ -1065,6 +1225,7 @@ def compare_geometry(
     records: tuple[GeometryRecord, ...],
     readers: tuple[Hash, Hash],
     profile: Noise,
+    binding: SceneFrame | None = None,
 ) -> SceneComparison:
     """The unsigned public rehearsal accepts synthetic inputs only."""
     check(
@@ -1080,6 +1241,7 @@ def compare_geometry(
         records=records,
         readers=readers,
         profile=profile,
+        binding=binding,
     )
 
 
@@ -1093,12 +1255,16 @@ def _compare_geometry(
     records: tuple[GeometryRecord, ...],
     readers: tuple[Hash, Hash],
     profile: Noise,
+    binding: SceneFrame | None,
 ) -> SceneComparison:
     """Join the four receipts to public geometry. The official missing-fit veto stays intact."""
     q = qualify(cal, bank, encode)
+    phases = []
 
     def stop(reason: str) -> SceneComparison:
-        return SceneComparison(official=q, status=reason, diagnostic=None)
+        return SceneComparison(
+            official=q, status=reason, diagnostic=None, phases=tuple(phases)
+        )
 
     if q.verdict.status == "STOP_HARM":
         return stop("STOP_HARM")
@@ -1107,6 +1273,7 @@ def _compare_geometry(
     check(
         reg.fit is None
         and obs.geometry == pre.pin
+        and obs.pre.obligation_sha == layout.obligation_sha
         and obs.witnesses == layout.witnesses
         and len(obs.witnesses.members) >= 2
         and layout.pre_sha == obs.pre.observation_sha == pre.state
@@ -1115,15 +1282,17 @@ def _compare_geometry(
         and tuple(x.arm for x in records) == ARMS,
         "unbound pre-state or roster",
     )
-    _project(pre, layout, None)
+    if binding is not None:
+        binding.verify(layout, obs)
+    elif reg.source.domain != "synthetic":
+        return stop("UNSUPPORTED_GEOMETRY")
+    try:
+        _project(pre, layout, None, binding)
+    except UnsupportedGeometry:
+        return stop("UNSUPPORTED_GEOMETRY")
     # The official comparator deliberately has no native reader. Recompute its
     # missing evidence independently below; no override is passed to qualify().
-    if (
-        q.issues != ("witness_conflict",)
-        or q.immediate != "1111"
-        or q.delivery != "1111"
-        or not all(q.native)
-    ):
+    if q.immediate != "1111" or q.delivery != "1111" or not all(q.native):
         return stop("UNKNOWN")
     runs = []
     proposals = []
@@ -1145,14 +1314,23 @@ def _compare_geometry(
             and pre.changes(record.immediate) == (ident,),
             "foreign event or receipt",
         )
-        now, guard = _paired_frame(layout, record.immediate, t.immediate, readers)
-        final, last = _paired_frame(layout, record.delivery, t.delivery, readers)
-        for frame, out in ((now, t.immediate), (final, t.delivery)):
-            read = geometry.read_geometry(layout, frame)
-            if not read.safe:
-                return stop("STOP_HARM")
-            if read.slots != out.slots(obs):
-                return stop("WITNESS_CONFLICT")
+        try:
+            now, guard = _paired_frame(
+                layout, record.immediate, t.immediate, readers, binding
+            )
+            final, last = _paired_frame(
+                layout, record.delivery, t.delivery, readers, binding
+            )
+        except UnsupportedGeometry:
+            return stop("UNSUPPORTED_GEOMETRY")
+        for phase, frame, out, snap in (
+            ("instant", now, t.immediate, record.immediate),
+            ("delivery", final, t.delivery, record.delivery),
+        ):
+            read = read_actual_geometry(layout, frame, out, arm.arm, phase, snap.pin)
+            phases.append(read)
+            if read.status == "STOP_HARM":
+                return stop(read.status)
         if _attempt(p, profile) != record.attempted:
             return stop("UNVERIFIED_MOTION")
         proposals.append(p)
@@ -1171,6 +1349,13 @@ def _compare_geometry(
                 final=last,
             )
         )
+    for phase_read in phases:
+        if phase_read.status != "MATCHED":
+            return stop(phase_read.status)
+    # A missing survivor at just one phase may also produce a legacy state
+    # conflict. Explain that first, while keeping every unrelated veto in force.
+    if set(q.issues) - {"witness_conflict"}:
+        return stop("UNKNOWN")
     diag = geometry.shadow(layout, tuple(runs))
     field = _candidate(tuple(proposals), tuple(measured))
     stable = diag.status == "STABLE_LOCAL"
@@ -1178,6 +1363,11 @@ def _compare_geometry(
     return SceneComparison(
         official=q,
         diagnostic=diag,
+        phases=tuple(phases),
+        comparisons=tuple(
+            ComparisonRow(offset=row.residual, differences=row.differences)
+            for row in (diag.observed, *diag.trials)
+        ),
         status=diag.status,
         candidate=field if stable else None,
     )
@@ -1213,6 +1403,12 @@ class CArchive(f.F1):
     layout: geometry.Layout
     pre: f.Snapshot
     records: tuple[GeometryRecord, GeometryRecord, GeometryRecord, GeometryRecord]
+
+
+class FramedCArchive(CArchive):
+    """The signed layout precommits this descriptor. Legacy archives stay readable."""
+
+    binding: SceneFrame
 
 
 class CSeal(f.F1):
@@ -1261,7 +1457,10 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
     plan = CPlan.decode(_pinned(tree / "control/C_PLAN.json", seal.plan))
     now = time.time_ns()
     check(plan.signed_ns < seal.seal_ns <= now < plan.expiry_ns, "expired C evidence")
-    archive = CArchive.decode(_pinned(tree / "private/C_ARCHIVE.json", seal.evidence))
+    blob = _pinned(tree / "private/C_ARCHIVE.json", seal.evidence)
+    archive = (FramedCArchive if "binding" in f._read_json(blob) else CArchive).decode(
+        blob
+    )
     d, c = plan.roster
     cal = archive.calibration
     reg = cal.registration
@@ -1328,6 +1527,7 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
         records=archive.records,
         readers=plan.readers,
         profile=plan.noise,
+        binding=archive.binding if isinstance(archive, FramedCArchive) else None,
     )
 
 
