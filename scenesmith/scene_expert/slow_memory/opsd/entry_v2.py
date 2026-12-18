@@ -706,25 +706,11 @@ def _wire(value: object) -> bytes:
     ).encode()
 
 
-class Instance(f.F1):
-    """Canonical transform and asset as read from the native registry."""
-
-    identity: Key
-    asset: Key
-    matrix: tuple[float, ...] = Field(min_length=16, max_length=16)
-    scale: float = Field(gt=0)
+Instance = f.Instance
 
 
-class Snapshot(f.F1):
-    """Immutable raw evidence shared by the readers, never inferred from a tool result."""
-
-    version: Nat
-    state: Hash
-    objects: tuple[Instance, ...]
-
-    @property
-    def ids(self) -> tuple[str, ...]:
-        return tuple(item.identity for item in self.objects)
+class Snapshot(f.Snapshot):
+    """Read full immutable frames for the native callback journal."""
 
     @classmethod
     def read(cls, scene: Any, version: int, resolve: Any) -> Snapshot:
@@ -754,11 +740,6 @@ class Snapshot(f.F1):
             f.unique(snap.ids) and vision.version(scene) == state, "unstable inventory"
         )
         return snap
-
-    def changes(self, other: Snapshot) -> tuple[str, ...]:
-        """Additions, removals, transforms, scales and asset substitutions."""
-        a, b = ({o.identity: o for o in s.objects} for s in (self, other))
-        return tuple(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))
 
 
 def _scene_read(scene: Any, frame: f.Outcome) -> None:
@@ -826,6 +807,8 @@ class ColdCapture:
         self.evidence: dict[str, str] = {}
         self.seal: str | None = None
         self.frames: dict[str, tuple[Snapshot, tuple[str, ...], int]] = {}
+        self.failed_callback = False
+        self.on_change = None
         self.clock = 0
         self.decision = None
 
@@ -885,12 +868,17 @@ class ColdCapture:
         )
         self._save(f"scene.{version}.json", after.encode())
         self.history.append(after)
-        if affected:
-            write = f.Write(version=version, call_id=call_id, affected=affected)
-            self.writes.append(write)
-            self._save(f"write.{version}.json", write.encode())
-        else:
-            self._save(f"noop.{version}", call_id.encode())
+        event = f.Write(
+            version=version,
+            call_id=call_id,
+            affected=affected,
+            before=previous,
+            after=after,
+        )
+        self.writes.append(event)
+        self._save(f"event.{version}.json", event.encode())
+        if self.on_change and affected:
+            self.on_change(after)
 
     def _live(self) -> None:
         check(not self.halted and time.time_ns() < self.deadline, "cold stop")
@@ -1062,7 +1050,13 @@ class ColdCapture:
             from ...group_accounting import MUTATIONS
 
             before = self.snapshot()
-            result = await tool.on_invoke_tool(ctx, arguments)
+            try:
+                result = await tool.on_invoke_tool(ctx, arguments)
+            except BaseException:
+                self.failed_callback = True
+                if tool.name in MUTATIONS:
+                    self.transition(cid, self.active.writes.epoch)
+                raise
             if tool.name in MUTATIONS:
                 self.transition(cid, self.active.writes.epoch)
             else:
@@ -1223,6 +1217,16 @@ class ColdCapture:
             )
         if not self.halted:
             self.snapshot()
+            check(
+                len(self.history) == len(self.writes) + 1
+                and all(
+                    w.before.encode() == a.encode() and w.after.encode() == b.encode()
+                    for w, a, b in zip(
+                        self.writes, self.history[:-1], self.history[1:], strict=True
+                    )
+                ),
+                "broken journal",
+            )
             self._seal()
         now = time.time_ns()
         check(now < self.deadline or self.halted, "expired window")

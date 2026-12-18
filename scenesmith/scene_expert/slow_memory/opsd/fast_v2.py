@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -150,12 +151,58 @@ class Measured(Pose):
     pitch: float
 
 
+class Instance(F1):
+    """Canonical transform and asset as read from the native registry."""
+
+    identity: Key
+    asset: Key
+    matrix: tuple[float, ...] = Field(min_length=16, max_length=16)
+    scale: float = Field(gt=0)
+
+
+class Snapshot(F1):
+    """Immutable raw evidence shared by the readers, never inferred from a tool result."""
+
+    version: Nat
+    state: Hash
+    objects: tuple[Instance, ...]
+
+    @property
+    def ids(self) -> tuple[str, ...]:
+        return tuple(item.identity for item in self.objects)
+
+    def changes(self, other: Snapshot) -> tuple[str, ...]:
+        """Additions, removals, transforms, scales and asset substitutions."""
+        a, b = ({o.identity: o for o in s.objects} for s in (self, other))
+        return tuple(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))
+
+
 class Write(F1):
-    """Each scene epoch after the observed mutation needs a known write set."""
+    """A consecutive native callback. Even a no-op needs two complete frames."""
 
     version: Nat
     call_id: Key
-    affected: tuple[Key, ...] = Field(min_length=1)
+    affected: tuple[Key, ...]
+    before: Snapshot
+    after: Snapshot
+
+    @model_validator(mode="after")
+    def validate_delta(self) -> Write:
+        check(
+            self.after.version == self.version == self.before.version + 1
+            and all(
+                unique(s.ids) and tuple(sorted(s.ids)) == s.ids
+                for s in (self.before, self.after)
+            )
+            and self.affected == self.before.changes(self.after)
+            and (
+                bool(self.affected)
+                or self.before.model_copy(update={"version": self.version}).encode()
+                == self.after.encode()
+            ),
+            "invalid callback evidence",
+        )
+        return self
 
 
 def view_pin(
@@ -549,6 +596,19 @@ class Trace(F1):
                 or not (set(t.instances) ^ set(i.instances))
                 <= {k for w in writes for k in w.affected}
                 or t.version != i.version + len(writes)
+                or (not writes and (t.state != i.state or t.instances != i.instances))
+                or (
+                    writes
+                    and (
+                        (writes[0].before.state, writes[0].before.ids)
+                        != (i.state, i.instances)
+                        or (writes[-1].after.state, writes[-1].after.ids)
+                        != (t.state, t.instances)
+                        or any(
+                            a.after != b.before for a, b in itertools.pairwise(writes)
+                        )
+                    )
+                )
                 or not unique((m.call_id, *(w.call_id for w in writes)))
                 or any(
                     w.version != v or obj in w.affected or not unique(w.affected)

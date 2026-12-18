@@ -197,7 +197,7 @@ def trace(
     )
 
     def outcome(stage: str) -> f.Outcome:
-        state = h(stage + obs.pin + str(x))
+        state = h(obs.pin + str(x))
         guards = f.Guards(
             collision=not harm,
             support=True,
@@ -921,14 +921,10 @@ def test_f2_real_add_series():
             edit(frame, pose=edit(frame.pose, asset_id="another")),
         ):
             assert not accept(edit(t, **{field: other}))
-    rewrites = tuple(
-        f.Write(version=k, call_id=f"x{k}", affected=("new",)) for k in (9, 10)
-    )
-    later = edit(t, delivery=edit(d, version=10))
-    assert not accept(later) and not accept(edit(later, subsequent=rewrites))
-    assert accept(
-        edit(later, subsequent=tuple(edit(x, affected=("another",)) for x in rewrites))
-    )
+    late = edit(t, delivery=edit(d, version=10))
+    assert not accept(late)
+    with pytest.raises(ValueError):
+        f.Write(version=9, call_id="missing", affected=())
     assert not accept(edit(t, subsequent=None))
     assert not accept(edit(t, delivery=edit(d, pose=None)))
     assert not accept(edit(t, delivery=None))
@@ -1035,7 +1031,7 @@ def test_f2_cold_limits(tmp_path):
         e.claim_once(tmp_path, plan.job.run, h("different"))
 
 
-def sdk_visit(tmp_path, case="control"):
+def sdk_visit(tmp_path, case="control", *, native=False):
     """A three-turn real SDK rehearsal. All world and model inputs are synthetic."""
     import asyncio
     import time
@@ -1379,21 +1375,22 @@ def sdk_visit(tmp_path, case="control"):
             registry=reg,
         )
 
-    def subject(blob):
+    def poses(blob):
         import math
 
-        snap = e.Snapshot.decode(blob)
-        obj = next(o for o in snap.objects if o.asset == "seat")
-        matrix = obj.matrix
-        return obj.identity, f.Measured(
-            asset_id=obj.asset,
-            x=matrix[3],
-            y=matrix[7],
-            z=matrix[11],
-            roll=0.0,
-            pitch=0.0,
-            yaw=math.degrees(math.atan2(matrix[4], matrix[0])),
-        )
+        table = {}
+        for obj in e.Snapshot.decode(blob).objects:
+            m = obj.matrix
+            table[obj.identity] = f.Measured(
+                asset_id=obj.asset,
+                x=m[3],
+                y=m[7],
+                z=m[11],
+                roll=0.0,
+                pitch=0.0,
+                yaw=math.degrees(math.atan2(m[4], m[0])),
+            )
+        return table
 
     def reading(author, state, ok):
         return f.Reading(
@@ -1431,6 +1428,11 @@ def sdk_visit(tmp_path, case="control"):
         )
 
     async def deliver(record):
+        if case in ("noop", "duplicate", "gap"):
+            record(
+                "call" if case == "duplicate" else "unchanged",
+                3 if case == "gap" else 2,
+            )
         if case in ("extra", "delete"):
             scene.objects["extra"] = SimpleNamespace(
                 object_id="extra",
@@ -1461,7 +1463,7 @@ def sdk_visit(tmp_path, case="control"):
         designer=designer,
         observe=observe,
         readers={h("one"): one, h("two"): two},
-        subject=subject,
+        poses=poses,
         deliver=deliver,
     )
     if case == "uid":
@@ -1479,6 +1481,18 @@ def sdk_visit(tmp_path, case="control"):
         )
     if case == "rendered":
         cap.plan = edit(plan, rendered=h("other"))
+    if native:
+        runtime, data = _native_site(
+            tmp_path,
+            cap,
+            data,
+            original,
+            instructions,
+            text,
+            tools[0],
+            httpx.MockTransport(transport),
+            case,
+        )
     deliveries = asyncio.run(d_native.exercise(cap, original, data, runtime))
     if case == "ghost":
         deliveries[0] = (edit(deliveries[0][0], instances=("new", "not_in_scene")), ())
@@ -1581,6 +1595,8 @@ def test_f2_synthetic_positive_signature():
         ("ghost", "scene inventory"),
         ("rendered", "template source"),
         ("reverse", "write order"),
+        ("duplicate", "write order"),
+        ("gap", "write order"),
         ("move", "unlogged change"),
         ("delete", "unlogged change"),
         ("receipt", "changed dispatch"),
@@ -1606,7 +1622,12 @@ def test_d_reject(tmp_path, case, reason):
 
 @pytest.mark.parametrize(
     "case,expected",
-    [("extra", "first_placement"), ("wrong", "UNKNOWN"), ("missing", "UNKNOWN")],
+    [
+        ("extra", "first_placement"),
+        ("noop", "first_placement"),
+        ("wrong", "UNKNOWN"),
+        ("missing", "UNKNOWN"),
+    ],
 )
 def test_d_receipt_and_inventory(tmp_path, case, expected):
     cap, window, result = sdk_visit(tmp_path, case)
@@ -2513,3 +2534,382 @@ def linked_replay(directory):
 def test_f2_one_sdk_window_through_calibration_and_scoring(tmp_path):
     cap, _, _ = sdk_visit(tmp_path)
     linked_replay(cap.private)
+
+
+def _native_tools():
+    """Use native placement, including grounding and bounds. Generation/rescale are out of scope."""
+    import sys
+    from pathlib import Path
+    from types import ModuleType
+
+    from scenesmith.agent_utils.house import RoomGeometry
+    from scenesmith.agent_utils.room import RoomScene
+
+    with pytest.MonkeyPatch.context() as mp:
+        m = ModuleType("scenesmith.agent_utils.asset_manager")
+        m.AssetGenerationRequest = m.AssetGenerationResult = m.AssetManager = object
+        mp.setitem(sys.modules, m.__name__, m)
+        b = ModuleType("scenesmith.agent_utils.rescale_helpers")
+        b.rescale_object_common = None
+        mp.setitem(sys.modules, b.__name__, b)
+        ns = ModuleType("scenesmith.floor_plan_agents.tools")
+        ns.__path__ = [
+            str(
+                Path(__file__).resolve().parents[2]
+                / "scenesmith/floor_plan_agents/tools"
+            )
+        ]
+        mp.setitem(sys.modules, ns.__name__, ns)
+        from scenesmith.furniture_agents.tools.furniture_tools import FurnitureTools
+    return RoomScene, RoomGeometry, FurnitureTools
+
+
+def _native_site(root, cap, data, original, instructions, text, look, transport, case):
+    """Self-contained two-sofa obligation with two competing follow-on positions."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from xml.etree import ElementTree as ET
+
+    import numpy as np
+    from omegaconf import OmegaConf
+    from pydrake.all import RigidTransform
+
+    from control import d_provider as dp
+    from scenesmith.scene_expert.qwen4 import designer_intent as di
+    from scenesmith.scene_expert.qwen4 import designer_session
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as entry
+
+    RoomScene, RoomGeometry, FurnitureTools = _native_tools()
+    import trimesh
+    from shapely.geometry import Polygon, box
+
+    from scenesmith.agent_utils.asset_registry import AssetRegistry
+    from scenesmith.agent_utils.room import (
+        ObjectType,
+        SceneObject,
+        UniqueID,
+        copy_scene_object_with_new_pose,
+    )
+
+    floor = root / "layout.sdf"
+    floor.write_text('<sdf version="1.9"><model name="fixture"/></sdf>')
+    geom = RoomGeometry(
+        ET.parse(floor),
+        floor,
+        width=8.0,
+        length=8.0,
+        footprint_vertices=[(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)],
+    )
+    scene = RoomScene(geom, root, text_description=original)
+    dims = {
+        "seat": (0.55, 0.38),
+        "table": (0.42, 0.42),
+        "shelf": (0.45, 0.5),
+        "lamp": (0.16, 0.16),
+    }
+    assets = {}
+    for k, (x, y) in dims.items():
+        path = root / (k + ".obj")
+        trimesh.creation.box(
+            extents=(2 * x, 2 * y, 0.7),
+            transform=RigidTransform([0.0, 0.0, 0.35]).GetAsMatrix4(),
+        ).export(path)
+        assets[k] = SceneObject(
+            UniqueID(k),
+            ObjectType.FURNITURE,
+            "sofa" if k == "seat" else k,
+            k,
+            RigidTransform(),
+            geometry_path=path,
+            bbox_min=np.array([-x, -y, 0.0]),
+            bbox_max=np.array([x, y, 0.7]),
+        )
+
+    def place(k, x, y):
+        obj = copy_scene_object_with_new_pose(
+            scene, assets[k], x, y, 0.0, 0.0, 0.0, 0.0
+        )
+        scene.add_object(obj)
+        return obj
+
+    place("seat", -1.3, 2.0)
+    place("table", 0.0, 0.6)
+    place("shelf", 2.9, 0.0)
+    vis = tuple(assets)
+    options = {h("a"): (0.0, -2.0), h("b"): (0.12, 2.0)}
+    scene_record = scene.to_state_dict()
+    frozen = RoomScene(None, root)
+    frozen.restore_from_state_dict(scene_record)
+    before = entry.Snapshot.read(frozen, 0, dp.catalog(list(assets.values()), vis))
+    rule = api.Applicability(
+        duty_class_sha=h("seat"),
+        relation="joint_fit",
+        constraint_class_sha=h("table"),
+        boundary_sha=h("boundary"),
+    )
+    duty = dp.Duty(
+        spans=("seat near a table",),
+        roles=("seat", "table"),
+        frame=h("room-meters"),
+        boundary=h("boundary"),
+        remaining=("lamp",),
+        candidates=tuple(options),
+        rule=rule,
+        tolerance=h("closed"),
+        generator=digest(raw(options)),
+        initial=before.pin,
+        required_asset="seat",
+    )
+    site = dp.Site(
+        purpose="D_candidate_only",
+        assignment=cap.plan.assignment.pin,
+        case=cap.plan.assignment.task.case,
+        index=0,
+        origin=h(original),
+        admission={"records": {"success": [], "failure": []}},
+        endpoint="http://127.0.0.1:7999/v1",
+        instructions=instructions,
+        prompt=text,
+        visible=vis,
+        assets={k: o.to_dict(scene_dir=root) for k, o in assets.items()},
+        room=scene_record,
+        config={},
+        duty=duty,
+    )
+    scene, items = dp.restore(site, root)
+    registry = AssetRegistry()
+    for obj in items:
+        registry.register(obj)
+    manager = SimpleNamespace(
+        get_asset_by_id=registry.get, list_available_assets=registry.list_all
+    )
+    std = {"perfect": (0.001, 0.1), "off": (0.0, 0.0)}.get(case, (0.03, 1.0))
+    profile = {"position_xy_std_meters": std[0], "rotation_yaw_std_degrees": std[1]}
+    cfg = OmegaConf.create(
+        {
+            "placement_noise": {"natural_profile": profile, "perfect_profile": profile},
+            "loop_detection": {
+                "enabled": True,
+                "max_repeated_attempts": 3,
+                "tracking_window": 5,
+            },
+        }
+    )
+    furniture = FurnitureTools(scene, manager, cfg)
+    if case == "wrong":
+        add = furniture.tools[f.ADD]
+
+        async def wrong(ctx, args):
+            r = json.loads(await add.on_invoke_tool(ctx, args))
+            r["object_id"] = "sofa_0"
+            return json.dumps(r)
+
+        furniture.tools[f.ADD] = replace(add, on_invoke_tool=wrong)
+    tools = [look, *furniture.tools.values()]
+    intent = di.freeze_sdk_turn(
+        designer_session.initial_messages(
+            instructions, [{"role": "user", "content": text}]
+        ),
+        tools,
+    )
+    data = raw({**json.loads(data), "site": site.model_dump(mode="json")})
+    cap.plan = edit(
+        cap.plan,
+        inputs=digest(data),
+        rendered=intent.messages_sha256,
+        tools=intent.tools_sha256,
+    )
+    site = dp.validate_site(cap.plan, original, data)
+
+    def read(blob, phase, second):
+        if second and case == "missing":
+            return None
+        rows = json.loads(blob)["objects"]
+        if second or case == "reverse_order":
+            rows.reverse()
+        corners = []
+        supported = True
+        seats = []
+        for row in rows:
+            a, b = dims[row["asset"]]
+            m = np.array(row["matrix"]).reshape(4, 4)
+            supported &= bool(m[2, 3] == 0 and row["scale"] == 1)
+            if row["asset"] == "seat":
+                seats.append(m[:2, 3])
+            if second:
+                points = np.array(
+                    [
+                        (m @ np.array([dx, dy, 0.0, 1.0]))[:2]
+                        for dx, dy in ((-a, -b), (a, -b), (a, b), (-a, b))
+                    ]
+                )
+            else:
+                points = (
+                    np.array([[-a, -b], [a, -b], [a, b], [-a, b]]) @ m[:2, :2].T
+                    + m[:2, 3]
+                )
+            corners.append(points)
+
+        def overlap(a, b):
+            if not second:
+                return Polygon(a).intersects(Polygon(b))
+            for edges in [a, b]:
+                for edge in np.diff(edges[:3], axis=0):
+                    n = np.array([-edge[1], edge[0]])
+                    if max(a @ n) < min(b @ n) or max(b @ n) < min(a @ n):
+                        return False
+            return True
+
+        clear = not any(
+            overlap(a, b) for i, a in enumerate(corners) for b in corners[:i]
+        )
+        door = np.array(box(-4, -4, -3.0, -2.0).exterior.coords[:-1])
+        passage = all(not overlap(p, door) for p in corners)
+        within = all(np.max(abs(p)) <= 4 for p in corners)
+        survivors = tuple(
+            sorted(
+                key
+                for key, (x, y) in options.items()
+                if not any(
+                    overlap(
+                        p,
+                        np.array(
+                            box(x - 0.16, y - 0.16, x + 0.16, y + 0.16).exterior.coords[
+                                :-1
+                            ]
+                        ),
+                    )
+                    for p in corners
+                )
+            )
+        )
+        target = len(seats) == 2 and all(
+            np.linalg.norm(pos - [0, 0.6]) < 2.1 for pos in seats
+        )
+        return f.Reading(
+            reader=h("two" if second else "one"),
+            state=json.loads(blob)["state"],
+            target=bool(target),
+            retained=bool(target),
+            survivors=survivors,
+            guards=f.Guards(
+                collision=clear,
+                support=supported,
+                passage=passage,
+                quantity=len(seats) <= 2,
+                constraints=within,
+            ),
+        )
+
+    readers = {
+        h("one"): lambda blob, phase: read(blob, phase, False),
+        h("two"): lambda blob, phase: read(blob, phase, True),
+    }
+    runtime = dp.Provider(
+        cap.plan, site, scene, tools, items, readers, transport=transport
+    )
+    if case == "natural":
+        for change in (
+            {"case": "other"},
+            {"admission": {"records": {"success": ["old"], "failure": []}}},
+            {"visible": ["seat"]},
+            {"endpoint": "http://example.com/v1"},
+        ):
+            changed = raw(
+                {**json.loads(data), "site": {**json.loads(data)["site"], **change}}
+            )
+            with pytest.raises(ValueError):
+                dp.validate_site(
+                    edit(cap.plan, inputs=digest(changed)), original, changed
+                )
+        dirty = json.loads(data)
+        dirty["policy"]["base_sha256"] = h("swapped")
+        changed = raw(dirty)
+        with pytest.raises(ValueError):
+            dp.validate_site(edit(cap.plan, inputs=digest(changed)), original, changed)
+        with pytest.raises(ValueError):
+            dp.validate_site(cap.plan, "unrelated", data)
+        with pytest.raises(ValueError):
+            dp.catalog(items, vis[:-1])
+    if case == "legacy":
+        import math
+
+        def legacy(blob):
+            m = dp.poses(blob)
+            return {
+                x.identity: edit(
+                    m[x.identity],
+                    yaw=math.degrees(math.atan2(x.matrix[4], x.matrix[0])),
+                )
+                for x in f.Snapshot.decode(blob).objects
+            }
+
+        runtime.poses = legacy
+
+    async def deliver(record):
+        if case == "extra":
+            place("lamp", 2.0, -2.0)
+            record("later", 2)
+        if case == "noop":
+            record("noop", 2)
+        if case == "reverse_order":
+            scene.objects = dict(reversed(list(scene.objects.items())))
+        if case in ("back", "rebuild", "harm"):
+            key = UniqueID("sofa_1")
+            saved = scene.objects[key]
+            old = saved.transform
+            if case == "rebuild":
+                del scene.objects[key]
+            else:
+                saved.transform = RigidTransform(
+                    [-1.3 if case == "harm" else 1.5, 2.0, 0.0]
+                )
+            record("change", 2)
+            if case == "harm":
+                raise RuntimeError("interruption after collision")
+            saved.transform = old
+            scene.objects[key] = saved
+            record("undo", 3)
+
+    if case in ("extra", "noop", "reverse_order", "back", "rebuild", "harm"):
+        runtime.deliver = deliver
+    return runtime, data
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "natural",
+        "perfect",
+        "off",
+        "legacy",
+        "reverse_order",
+        "extra",
+        "noop",
+        "wrong",
+        "missing",
+        "back",
+        "rebuild",
+        "harm",
+    ],
+)
+def test_f2_native_drake(tmp_path, case):
+    pytest.importorskip("pydrake")
+    if case == "harm":
+        with pytest.raises(ValueError, match="STOP_HARM"):
+            sdk_visit(tmp_path, case, native=True)
+        assert json.loads(next(tmp_path.rglob("interruption.json")).read_bytes())[
+            "halted"
+        ]
+        return
+    cap, window, result = sdk_visit(tmp_path, case, native=True)
+    assert len(cap.requests) == 3
+    if case in ("legacy", "wrong", "missing", "back", "rebuild"):
+        assert result.status == "UNKNOWN" and not result.event
+    else:
+        assert result.event and result.event.instance_id == "sofa_1"
+        assert result.event.prevention_sha is None
+        assert result.status == "first_placement"
+        if case == "noop":
+            (row,) = window.traces[0].subsequent
+            assert not row.affected and row.before.state == row.after.state

@@ -103,6 +103,8 @@ class Bridge:
         self.wire = self.root / "repair_wire" / self.case
         self.completed: set[str] = set()
         self.pending: set[str] = set()
+        self.missing = False
+        capture.on_change = self.protect
 
     def boundary(self, phase: str, identity: dict) -> None:
         """An incomplete native decision is never a candidate."""
@@ -136,10 +138,17 @@ class Bridge:
             check(obs is not None, "missing observation")
         cap.sent(session, obs, raw, row)
 
-    def read(self, index: int, phase: str) -> f.Outcome | None:
-        """Both readers receive independently decoded scene bytes, not the proposal or label."""
+    def protect(self, snap: f.Snapshot) -> None:
+        """A later mutation may cause irreversible harm even if the tool then aborts."""
+        if not self.capture.failed_callback and not any(
+            t.immediate for t in self.capture.traces
+        ):
+            return
+        rows = self._readers(snap, "transition", str(snap.version))
+        self.missing |= len(rows) != 2 or any(r.guards.safe is not True for r in rows)
+
+    def _readers(self, snap: f.Snapshot, phase: str, tag: str) -> list[f.Reading]:
         cap = self.capture
-        snap = cap.snapshot()
         raw = (self.root / f"scene.{snap.version}.json").read_bytes()
         check(digest(raw) == snap.pin, "snapshot drift")
         readings = []
@@ -148,16 +157,51 @@ class Bridge:
             if item is None:
                 continue
             check(item.reader == key and item.state == snap.state, "foreign reader")
-            cap._save(f"{index}.{phase}.{key}.json", item.encode())
+            cap._save(f"{tag}.{phase}.{key}.json", item.encode())
             if item.guards.safe is False:
                 cap.halted = True
+                cap._save(
+                    "stop.json",
+                    e._wire(
+                        {"status": "STOP_HARM", "version": snap.version, "phase": phase}
+                    ),
+                )
+                raise ValueError("STOP_HARM")
             readings.append(item)
-        if len(readings) != 2 or cap.halted:
+        return readings
+
+    def read(self, index: int, phase: str) -> f.Outcome | None:
+        """Read the full pose table blind, then select only the confirmed instance."""
+        cap = self.capture
+        snap = cap.snapshot()
+        table = self.runtime.poses(snap.encode())
+        check(set(table) == set(snap.ids), "incomplete pose table")
+        readings = self._readers(snap, phase, str(index))
+        if len(readings) != 2 or self.missing:
             return None
-        obj = self.runtime.subject(raw)
-        if obj is None:
+        if phase == "instant":
+            if not cap.pending or len(cap.history) < 2:
+                return None
+            before = cap.history[-2]
+            added = set(snap.ids) - set(before.ids)
+            ids = [cid for cid, (name, _) in cap.active.calls.items() if name == f.ADD]
+            if len(added) != 1 or len(ids) != 1 or before.ids != cap.pending.instances:
+                return None
+            identity = added.pop()
+            receipt = f._read_json(cap.active.results[ids[0]].encode())
+            if (
+                not isinstance(receipt, dict)
+                or receipt.get("success") is not True
+                or receipt.get("object_id") != identity
+            ):
+                return None
+        else:
+            identity = cap.traces[index].immediate.instance_id
+        if identity not in table:
             return None
-        identity, pose = obj
+        pose = table[identity]
+        if pose.asset_id != getattr(self.runtime, "required_asset", pose.asset_id):
+            return None
         return f.Outcome(
             state=snap.state,
             version=snap.version,
@@ -197,11 +241,6 @@ class Bridge:
         instant = None
         if not terminal and any(x[0] == f.ADD for x in session.calls.values()):
             instant = self.read(len(cap.traces), "instant")
-        if cap.halted:
-            cap._save(
-                "stop.json", e._wire({"status": "STOP_HARM", "turn": session.turn})
-            )
-            raise ValueError("STOP_HARM")
         cap.returned(session, raw, instant)
         self.completed.add(rid)
 
@@ -298,4 +337,7 @@ def run(capture: e.ColdCapture, description: str, data: bytes) -> dict:
         "wrong runtime provider",
     )
     runtime = d_provider.open_visit(capture.private, description, data)
-    return asyncio.run(exercise(capture, description, data, runtime))
+    try:
+        return asyncio.run(exercise(capture, description, data, runtime))
+    finally:
+        runtime.close()
