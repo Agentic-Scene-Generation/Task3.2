@@ -161,6 +161,32 @@ def _freeze_rows(logits: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
     return tuple(rows)
 
 
+def bind_draw(
+    plan: Reservation, grant: rt.CardGrant, empty: b.FrozenSource, draw: Draw,
+    vocab: b.FrozenVocabulary,
+) -> tuple[b.FrozenSource, rt.PairIdentity, rt.StudentRead]:
+    """Reconstruct the student receipt independently from the original sampled bytes."""
+    r = grant.receiver
+    names = frozenset(json.loads(empty.registry)["available_assets"])
+    pieces = vocab.recover(draw.ids, draw.raw)
+    src = replace(empty, reply=draw.raw)
+    ctx = rt.PairIdentity(
+        origin="synthetic", purpose="R-reference", revision=rt.REVISION, index_sha=rt.INDEX_SHA,
+        role=rt.DESIGNER, family_sha=plan.family_sha, parent_house_sha=plan.parent_house_sha,
+        turn=plan.turn, library_sha=plan.library_sha, state_sha=plan.state_sha,
+        budget_sha=plan.budget_sha, instance_sha=plan.instance_sha, policy_sha=r.policy,
+        adapter_sha=r.adapter, sampling_sha=plan.sampling_sha, processor_sha=r.processor,
+        history=plan.history, raw=draw.raw, pieces=pieces, reply_ids=draw.ids,
+        assets=names, registry_sha=sha(empty.registry), observed=True,
+        terminal=plan.terminal.encode(), approved=frozenset(grant.fields),
+    )
+    read = rt.StudentRead(
+        receiver=r, sample=digest([plan.job, plan.input_pin, draw.sampled, sha(draw.raw)]),
+        source=src.pin(), identity=ctx.fingerprint(), grant=plan.grant,
+    )
+    return src, ctx, read
+
+
 def collect(
     root: Path, plan: Reservation, reservation_pin: str, empty: b.FrozenSource,
     grant: rt.CardGrant, reader: Reader, ledger: Ledger,
@@ -203,24 +229,9 @@ def collect(
                                   grant.calibration_sample), "old proposal")
     receipts = [draw.pin()]
     require(receipts[0] == ledger.receipt(draw_id), "unattested draw")
-    pieces = vocab.recover(draw.ids, draw.raw)
-    src = replace(empty, reply=draw.raw)
-    ctx = rt.PairIdentity(
-        origin="synthetic", purpose="R-reference", revision=rt.REVISION, index_sha=rt.INDEX_SHA,
-        role=rt.DESIGNER, family_sha=plan.family_sha, parent_house_sha=plan.parent_house_sha,
-        turn=plan.turn, library_sha=plan.library_sha, state_sha=plan.state_sha,
-        budget_sha=plan.budget_sha, instance_sha=plan.instance_sha, policy_sha=r.policy,
-        adapter_sha=r.adapter, sampling_sha=plan.sampling_sha, processor_sha=r.processor,
-        history=plan.history, raw=draw.raw, pieces=pieces, reply_ids=draw.ids,
-        assets=names, registry_sha=obs.registry_sha, observed=True,
-        terminal=plan.terminal.encode(), approved=frozenset(grant.fields),
-    )
+    src, ctx, read = bind_draw(plan, grant, empty, draw, vocab)
     indices = ctx.mask()
     require(bool(indices), "no eligible segment")
-    read = rt.StudentRead(
-        receiver=r, sample=digest([plan.job, plan.input_pin, draw.sampled, sha(draw.raw)]),
-        source=src.pin(), identity=ctx.fingerprint(), grant=plan.grant,
-    )
     read_pin = ledger.receipt(read.sample)
     rt.verify_transfer(grant, read, ctx, src, grant_pin=plan.grant, read_pin=read_pin)
     student, _, teacher = b.rebuild_views(root, src, read.source)

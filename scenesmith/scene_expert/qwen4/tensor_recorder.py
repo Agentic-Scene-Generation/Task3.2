@@ -1,0 +1,194 @@
+"""Single-host CPU probe recorder. Local SQLite only, no production authority."""
+
+from __future__ import annotations
+
+import math
+import multiprocessing as mp
+import os
+import random
+import sqlite3
+import time
+from dataclasses import dataclass, replace
+from multiprocessing.connection import Connection
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
+from .contract import digest, require, sha
+
+
+@dataclass(frozen=True)
+class Slot:
+    """One constrained digit in a self-made reply, never a natural R completion."""
+
+    prefix: bytes
+    suffix: bytes
+    seed: int
+
+    def pin(self) -> str:
+        """Bind the scaffold and random stream before looking at any scores."""
+        return digest(["cpu-digit-v1", sha(self.prefix), sha(self.suffix), self.seed])
+
+
+def _rows(blobs: tuple[bytes, ...]) -> tuple[np.ndarray, ...]:
+    arrays = tuple(np.frombuffer(z, dtype=np.float32) for z in blobs)
+    require(arrays and all(z.shape == (rt.V,) and np.isfinite(z).all() for z in arrays),
+            "raw tensor")
+    return arrays
+
+
+def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
+           grant: rt.CardGrant, empty: b.FrozenSource, slot: Slot) -> None:
+    # No torch, model object or returned ScoreStream enters the recording process.
+    db = sqlite3.connect(path, timeout=15)
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("CREATE TABLE IF NOT EXISTS intent (id TEXT PRIMARY KEY, plan TEXT, pid INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, intent TEXT, "
+               "kind TEXT, pin TEXT, raw TEXT, pid INTEGER)")
+    key = plan.key()
+    owner = False
+    drawn = None
+    caches: set[str] = set()
+    step = 0
+    modes = (("student", "incremental"), ("student", "forced"),
+             ("teacher", "incremental"), ("teacher", "forced"))
+
+    def save(request: str, kind: str, pin: str, raw: str) -> None:
+        db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?)",
+                   (request, key, kind, pin, raw, os.getpid()))
+
+    try:
+        pipe.send(os.getpid())
+        while True:
+            op, args = pipe.recv()
+            if op == "stop":
+                return
+            now = int(time.time())
+            if op == "claim":
+                require(args == (key,) and plan.start <= now < plan.expiry, "invalid claim")
+                with db:
+                    first = db.execute("INSERT OR IGNORE INTO intent VALUES (?,?,?)",
+                                       (key, plan.pin(), os.getpid())).rowcount == 1
+                owner = owner or first
+                pipe.send(first)
+                continue
+            require(owner and plan.start <= now < plan.expiry, "inactive recorder")
+            if op == "receipt":
+                row = db.execute("SELECT pin FROM evidence WHERE id=? AND intent=?", (*args, key)).fetchone()
+                pipe.send(row[0] if row else "")
+                continue
+            if op == "draw":
+                prompt, view, cache, prefix, blobs = args
+                require(drawn is None and plan.sampling_sha == slot.pin()
+                        and plan.source == empty.pin() and empty.reply == b""
+                        and plan.grant == grant.pin() and prompt.receiver == grant.receiver
+                        and prompt.images == empty.images and prompt.wire == view.wire
+                        and prompt.request == digest([plan.pin(), "draw", ro._layout(view)]),
+                        "wrong sampler input")
+                vocab = b.FrozenVocabulary(root)
+                require(prefix == vocab.encode(slot.prefix.decode()), "wrong sampling prefix")
+                z, = _rows(blobs)
+                # Hash the full output before selecting the ten allowed decimal tokens.
+                raw_pin = sha(blobs[0])
+                site = len(prefix)
+                values = [float(z[vocab.encode(str(i))[0]]) for i in range(10)]
+                weights = [math.exp(x - max(values)) for x in values]
+                token = random.Random(slot.seed).choices(range(10), weights=weights)[0]
+                raw = slot.prefix + str(token).encode() + slot.suffix
+                ids = vocab.encode(raw.decode())
+                require(ids[:len(prefix)] == prefix and ids[len(prefix)] == vocab.encode(str(token))[0],
+                        "digit boundary")
+                drawn = ro.Draw(prompt.request, now, cache, view, ids, raw, prompt.receiver)
+                caches.add(cache)
+                _, ctx, read = ro.bind_draw(plan, grant, empty, drawn, vocab)
+                with db:
+                    save(prompt.request, "draw", drawn.pin(), raw_pin)
+                    save(read.sample, "sample", read.pin(), sha(raw))
+                pipe.send(drawn)
+                continue
+            require(op == "score" and drawn is not None and step < len(modes), "unexpected tap")
+            meta, blobs = args
+            arm, mode = modes[step]
+            indices = ctx.mask()
+            require(not meta.logits and meta.receiver == drawn.receiver and meta.ids == drawn.ids
+                    and meta.cache not in caches and meta.origin == "synthetic-raw-fp32-causal"
+                    and (meta.arm, meta.mode) == (arm, mode)
+                    and meta.request == digest([drawn.request, drawn.pin(), read.pin(),
+                                                arm, mode, indices, ro._layout(meta.observed)])
+                    and len(blobs) == len(indices)
+                    and meta.positions == tuple(len(meta.observed.prompt) + i - 1 for i in indices),
+                    "tap mismatch")
+            caches.add(meta.cache)
+            if arm == "student":
+                require(site in indices and sha(blobs[indices.index(site)]) == raw_pin,
+                        "sampled logit drift")
+            pin = replace(meta, logits=_rows(blobs)).pin()
+            with db:
+                save(meta.request, arm + "-" + mode, pin, digest([sha(z) for z in blobs]))
+            step += 1
+            pipe.send(True)
+    except EOFError:
+        return
+    except Exception as exc:
+        pipe.send(("rejected", type(exc).__name__, str(exc)))
+    finally:
+        db.close()
+        pipe.close()
+
+
+class Recorder:
+    """Spawn a short-lived independent recorder and atomically reserve a local intent."""
+
+    def __init__(self, path: Path, root: Path, plan: ro.Reservation, grant: rt.CardGrant,
+                 empty: b.FrozenSource, slot: Slot) -> None:
+        ctx = mp.get_context("spawn")
+        self.pipe, other = ctx.Pipe()
+        self.process = ctx.Process(target=_serve, args=(other, path, root, plan, grant, empty, slot))
+        self.process.start()
+        other.close()
+        self.pid = self._receive()
+        require(self.pid == self.process.pid and self.pid != os.getpid(), "recorder pid")
+
+    def _receive(self) -> Any:
+        require(self.pipe.poll(60), "recorder timeout")
+        value = self.pipe.recv()
+        if isinstance(value, tuple) and value[0] == "rejected":
+            raise ValueError(value[2])
+        return value
+
+    def _rpc(self, op: str, *args: Any) -> Any:
+        self.pipe.send((op, args))
+        return self._receive()
+
+    def now(self) -> int:
+        """Return Unix seconds."""
+        return int(time.time())
+
+    def claim(self, key: str) -> bool:
+        """A durable intent survives a killed reader, even before the first tensor."""
+        return self._rpc("claim", key)
+
+    def receipt(self, request: str) -> str:
+        """Fetch only a committed receipt from this reservation."""
+        return self._rpc("receipt", request)
+
+    def draw(self, prompt: ro.Prompt, view: b.Expansion, cache: str,
+             prefix: tuple[int, ...], blobs: tuple[bytes, ...]) -> ro.Draw:
+        """Sample only after receiving the unmodified head output."""
+        return self._rpc("draw", prompt, view, cache, prefix, blobs)
+
+    def score(self, meta: ro.Reading, blobs: tuple[bytes, ...]) -> None:
+        """Wait for durable raw evidence before returning from the output hook."""
+        require(self._rpc("score", meta, blobs) is True, "missing score receipt")
+
+    def __enter__(self) -> Recorder:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.pipe.close()
+        self.process.join(10)
+        if self.process.is_alive():
+            self.process.terminate()
+            self.process.join()

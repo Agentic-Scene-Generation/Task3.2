@@ -1132,3 +1132,223 @@ def test_readonly_refusal(processor_root: Path, monkeypatch: pytest.MonkeyPatch)
         with pytest.raises(ValueError, match=reason):
             delivered.extend(reader.run().pairs)
         assert not delivered and reader.calls.count("draw") == 1
+
+
+def _tensor_case(root: Path) -> tuple:
+    import time
+    from scenesmith.scene_expert.qwen4 import tensor_reader as tr
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Slot
+
+    f = _Reader(root, 0, "Q8")
+    prefix, suffix = _RAW.split(b"-1.2")
+    slot = Slot(prefix + b"-1.", suffix, 937)
+    model = tr.TinyAttention()
+    runtime = tr.fingerprint(model)
+    receiver = f.grant.receiver.model_copy(update={
+        "runtime": runtime, "policy": digest(["synthetic-tiny-attention", runtime]),
+    })
+    grant = f.grant.model_copy(update=dict(receiver=receiver))
+    start = int(time.time())
+    plan = f.plan.model_copy(update=dict(grant=grant.pin(), start=start, expiry=start + 900,
+                                         sampling_sha=slot.pin()))
+    return plan, grant, f.empty, slot, model
+
+
+def test_tensor_cpu(processor_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import logging
+    import os
+    import sqlite3
+    from scenesmith.scene_expert.qwen4 import tensor_reader as tr
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Recorder
+
+    root = processor_root
+    plan, grant, empty, slot, model = _tensor_case(root)
+    path = tmp_path / "tensor.db"
+    before = tr.fingerprint(model)
+    with Recorder(path, root, plan, grant, empty, slot) as book:
+        assert book.pid != os.getpid()
+
+        class Capture(tr.TensorReader):
+            def draw(self, *args: object) -> ro.Draw:
+                self.drawn = super().draw(*args)
+                return self.drawn
+
+            def score(self, req: ro.ScoreRequest) -> ro.Reading:
+                value = super().score(req)
+                readings[req.arm, req.mode] = value
+                return value
+
+        readings = {}
+        reader = Capture(root, model, book, empty.card, slot)
+        out = ro.collect(root, plan, plan.pin(), empty, grant, reader, book)
+        assert len(reader.caches) == 5 and all(not x.count_nonzero() for x in reader.caches)
+        assert not model.head._forward_hooks
+        assert before == tr.fingerprint(model)
+        _check_tensor_faults(reader, readings, plan, grant, empty, out, monkeypatch)
+    s, t = out.pairs
+    assert len(s.rows) == len(t.rows) == 4
+    assert all(np.array_equal(row.incremental, row.forced) for st in (s, t) for row in st.rows)
+    assert all(q.causal - p.causal == 29 for p, q in zip(s.rows, t.rows, strict=True))
+    with sqlite3.connect(path) as db:
+        rows = db.execute("SELECT kind,raw,pid FROM evidence ORDER BY rowid").fetchall()
+    assert len(rows) == 6 and {x[2] for x in rows} == {book.pid}
+    assert rows[0][1] == sha(s.rows[-1].forced.tobytes())
+    assert rows[2][1] == rows[3][1] != rows[4][1] == rows[5][1]
+    logging.info("tensor runtime=%s params=%d inference_pid=%d recorder_pid=%d source=%s reply=%s",
+                 before, sum(p.numel() for p in model.parameters()), os.getpid(), book.pid,
+                 empty.pin(), sha(out.source.reply))
+    logging.info("tensor sites=%s student=%s teacher=%s raw=%s", s.identity.mask(),
+                 [r.causal for r in s.rows], [r.causal for r in t.rows], rows)
+    logging.info("tensor caches=%d incremental_forced_max_abs=0 sampled_row_exact=true",
+                 len(reader.caches))
+
+
+def _claim_probe(args: tuple, barrier: object, reply: object, kill: str) -> None:
+    """Independent spawn process. Stop abruptly after a durable claim when requested."""
+    import os
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Recorder
+
+    db, root, plan, grant, empty, slot = args
+    with Recorder(*args) as book:
+        barrier.wait(timeout=120)
+        if not book.claim(plan.key()):
+            reply.put(("blocked", os.getpid(), book.pid))
+            return
+        if kill == "before":
+            os._exit(73)
+        from scenesmith.scene_expert.qwen4 import tensor_reader as tr
+
+        p = b.prepare_views(root, empty, plan.source)[0]
+        reader = tr.TensorReader(root, tr.TinyAttention(), book, empty.card, slot)
+        request = digest([plan.pin(), "draw", ro._layout(p)])
+        draw = reader.draw(ro.Prompt(grant.receiver, p.wire, empty.images, request),
+                           plan.sampling_sha, plan.max_tokens)
+        assert draw.pin() == book.receipt(request)
+        if kill == "after":
+            os._exit(73)
+        reply.put(("draw", os.getpid(), book.pid))
+
+
+def test_tensor_concurrency(processor_root: Path, tmp_path: Path) -> None:
+    import logging
+    import multiprocessing as mp
+    import sqlite3
+    from scenesmith.scene_expert.qwen4.tensor_recorder import Recorder
+
+    plan, grant, empty, slot, _ = _tensor_case(processor_root)
+    ctx = mp.get_context("spawn")
+    for kill in ("", "before", "after"):
+        db = tmp_path / (f"crash-{kill}.db" if kill else "race.db")
+        args = db, processor_root, plan, grant, empty, slot
+        size = 1 if kill else 2
+        barrier, reply = ctx.Barrier(size), ctx.Queue()
+        processes = [ctx.Process(target=_claim_probe, args=(args, barrier, reply, kill))
+                     for _ in range(size)]
+        try:
+            for proc in processes:
+                proc.start()
+            for proc in processes:
+                proc.join(180)
+                assert proc.exitcode == (73 if kill else 0)
+            events = [reply.get(timeout=10) for _ in range(0 if kill else size)]
+            assert sorted(e[0] for e in events) == ([] if kill else ["blocked", "draw"])
+            assert len({p for e in events for p in e[1:]}) == len(events) * 2
+        finally:
+            for proc in processes:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join()
+            reply.close()
+        with Recorder(*args) as book:
+            assert book.claim(plan.key()) is False
+        with sqlite3.connect(db) as connection:
+            intents = connection.execute("SELECT count(*) FROM intent").fetchone()[0]
+            draws = connection.execute("SELECT count(*) FROM evidence WHERE kind='draw'").fetchone()[0]
+        assert intents == 1 and draws == int(kill != "before")
+        logging.info("tensor race kill=%s events=%s intent=%d draws=%d recovery=blocked",
+                     kill, events, intents, draws)
+
+
+def _check_tensor_faults(
+    reader: object, readings: dict, plan: ro.Reservation, grant: rt.CardGrant,
+    empty: b.FrozenSource, result: ro.Result, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Perturb the real capture, never issue another draw or write new evidence."""
+    import logging
+    import torch
+    from scenesmith.scene_expert.qwen4 import tensor_reader as tr
+
+    s, t = result.pairs
+    module = reader.model
+    prompt = ro.Prompt(grant.receiver, s.trace.wire, empty.images, PIN)
+    inputs = tr.materialize(reader.root, reader.vocab, prompt, b"", s.trace.reply)
+    positions = tuple(row.causal for row in s.rows)
+    with torch.inference_mode():
+        changed = inputs.ids.clone()
+        changed[positions[0]+1] += 1
+        later = module(replace(inputs, ids=changed), positions, "forced", module.new_cache())
+        assert np.array_equal(later[0].numpy(), s.rows[0].forced)
+        assert not np.array_equal(later[1].numpy(), s.rows[1].forced)
+        blank = module(replace(inputs, pixels=torch.zeros_like(inputs.pixels)),
+                       positions, "forced", module.new_cache())
+        assert not np.array_equal(blank[0].numpy(), s.rows[0].forced)
+        with monkeypatch.context() as m:
+            m.setattr(module, "new_cache", lambda: reader.caches[0])
+            with pytest.raises(ValueError, match="shared or dirty cache"):
+                reader._forward(prompt, inputs, positions, "forced", lambda *_: None)
+    logging.info("tensor future intervention prior_equal=true next_changed=true pixel_effect=true")
+
+    # Replay only. The real recorder remains the sole source of the accepted pins.
+    class Replay:
+        def now(self) -> int:
+            # Replay the original event time. The live recorder still checks wall time.
+            return reader.drawn.sampled
+
+        def claim(self, key: str) -> bool:
+            return key == plan.key()
+
+        def receipt(self, key: str) -> str:
+            return "" if fault == "invalid" and key == last.request else reader.recorder.receipt(key)
+
+        def draw(self, *args: object) -> ro.Draw:
+            draw = reader.drawn
+            if fault == "prior reply":
+                return replace(draw, request=args[0].request)
+            if fault == "images":
+                x = draw.observed
+                return replace(draw, observed=replace(x, views=x.views[::-1]))
+            if fault == "old":
+                return replace(draw, sampled=plan.start-1)
+            return draw
+
+        def score(self, request: ro.ScoreRequest) -> ro.Reading:
+            row = readings[request.arm, request.mode]
+            if fault == "both" and request.arm == "teacher":
+                return corrupted[request.mode]
+            if row is last:
+                if fault == "row":
+                    return replace(row, positions=(*row.positions[:-1], row.positions[-1] + 1))
+                if fault == "cache":
+                    return replace(row, cache=reader.drawn.cache)
+            return row
+
+    last = readings["teacher", "forced"]
+    corrupted = {}
+    for mode in ("incremental", "forced"):
+        orig = readings["teacher", mode]
+        z = orig.logits[-1].copy()
+        z[0] += 8
+        corrupted[mode] = replace(orig, logits=(*orig.logits[:-1], z))
+    assert np.array_equal(corrupted["incremental"].logits[-1], corrupted["forced"].logits[-1])
+    assert not np.array_equal(corrupted["forced"].logits[-1], t.rows[-1].forced)
+    replay = Replay()
+    for fault, expected in (("both", "unattested score"), ("images", "wrong draw"),
+                            ("row", "causal rows"), ("old", "stale"),
+                            ("cache", "score origin or cache"), ("invalid", "unattested score"),
+                            ("prior reply", "old proposal")):
+        checked = plan
+        if fault == "prior reply":
+            checked = plan.model_copy(update={"prior_proposals": (sha(result.source.reply),)})
+        with pytest.raises(ValueError, match=expected) as err:
+            ro.collect(reader.root, checked, checked.pin(), empty, grant, replay, replay)
+        logging.info("tensor reject=%s rows=0 cause=%s", fault, err.value)
