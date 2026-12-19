@@ -1608,6 +1608,10 @@ def main() -> int:
     for name in ("kind", "run_id", "plan", "approval", "allocation"):
         parser.add_argument(name)
     args = parser.parse_args()
+    if args.kind == "f1_r":
+        from ...qwen4.readonly_entry import main as read_only
+
+        return read_only(args.run_id, args.plan, args.approval, args.allocation)
     if args.kind != "f1_d" or (args.plan, args.approval, args.allocation) != (
         "control/PLAN.json",
         "control/APPROVAL.json",

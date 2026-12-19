@@ -11,6 +11,7 @@ import re
 from . import binding_v2 as b
 from .contract import digest, require, sha
 from .designer_reply import ADD, TERMINAL, Choice, FullReply, audit_attempt, choose
+from .native_replay import Journal, Replay
 
 READS = {"observe_scene", "list_available_assets", "get_current_scene_state",
          "check_physics", "check_reachability", "check_facing_tool"}
@@ -21,6 +22,7 @@ def _unique(items: list[tuple]) -> dict:
     data = dict(items)
     require(len(data) == len(items), "duplicate JSON key")
     return data
+
 
 @dataclass(frozen=True)
 class ToolEvent:
@@ -52,8 +54,8 @@ def _number(value: object) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
 
-def _placement(args: dict, actual: str, response: str, names: tuple[str, ...]) -> None:
-    """Check the invoked arguments as well as the pose reported by the offline executor."""
+def _exact_placement(args: dict, actual: str, response: str, names: tuple[str, ...]) -> None:
+    """Identity executor for the earlier synthetic controls and strict supervision only."""
     require(set(args) == {"asset_id", "x", "y", "yaw"} and args["asset_id"] in names
             and all(_number(args[key]) for key in ("x", "y", "yaw")), "placement arguments")
     require(digest(args) == digest(_arguments(actual)), "executor rewrite")
@@ -65,6 +67,8 @@ def _placement(args: dict, actual: str, response: str, names: tuple[str, ...]) -
     values = (position.get("x"), position.get("y"), rotation.get("yaw"))
     require(all(map(_number, values)) and values == (args["x"], args["y"], args["yaw"]),
             "executed pose")
+    for pose, field in ((position, "z"), (rotation, "roll"), (rotation, "pitch")):
+        require(_number(pose.get(field)) and pose[field] == 0, "executor correction")
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,8 @@ class Execution:
         # Only reached after the decoder's full SINGLE_ADD parse and sample receipt.
         fields = re.findall(rb"<parameter=(asset_id|x|y|yaw)>\n([^<>\n]+)\n</parameter>", raw)
         args = {k.decode(): v.decode() if k == b"asset_id" else json.loads(v) for k,v in fields}
-        _placement(args, self.arguments, self.result, names)
+        require(len(fields) == len(args) and "yaw" in args, "missing explicit field")
+        _exact_placement(args, self.arguments, self.result, names)
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,7 @@ class NativeInput:
     images: tuple[str, str]
 
     ledger: VisitLedger | None = None
+    journal: Journal | None = None
 
     def project(self, control: bytes, card: bytes) -> tuple[b.FrozenSource, tuple]:
         """Convert string arguments and image URLs only at the template boundary."""
@@ -109,6 +115,11 @@ class NativeInput:
         else:
             require(ledger.initial_sha == digest(messages[:2]) and len(ledger.events) == count,
                     "history prefix")
+        journal = self.journal
+        replay = None
+        if journal is not None:
+            require(ledger is not None, "missing native ledger")
+            replay = Replay(journal.settings)
         ids = set()
         version = 1
         last_observation = None
@@ -138,6 +149,10 @@ class NativeInput:
             if name == CALLS[0]:
                 require(i == 0 and args == {}, "catalog call")
                 registry = _arguments(content)
+                if replay is not None:
+                    restored = _arguments(replay.tools._list_available_assets_impl())
+                    require(journal.catalog == digest(registry) == digest(restored),
+                            "native catalog")
                 names = tuple(a["id"] for a in registry["assets"])
                 require(registry["success"] is True and type(registry["count"]) is int
                         and registry["count"] == len(names) >= 2 and len(set(names)) == len(names)
@@ -150,7 +165,12 @@ class NativeInput:
                 last_observation = version
             else:
                 require(event is not None and last_observation == version, "unobserved placement")
-                _placement(args, event.arguments, content, names)
+                if replay is None:
+                    _exact_placement(args, event.arguments, content, names)
+                else:
+                    require(replay.index < len(journal.writes), "missing native transition")
+                    replay.verify(journal.writes[replay.index], cid, fn["arguments"],
+                                  event.arguments, content, version + 1)
                 version += 1
             if event:
                 require(event.version == version and event.images == frames, "callback version")
@@ -158,6 +178,8 @@ class NativeInput:
                     require(_arguments(event.arguments) == args, "executor rewrite")
             history.append((digest(call), digest(result), digest(frames)))
             fn["arguments"] = args
+        if replay is not None:
+            require(replay.index == len(journal.writes), "unused native transition")
         require(name == CALLS[1] and frames == self.images, "missing or stale observation")
         parts = messages[-1]["content"]
         require(len(parts) == 2 and all(p["type"] == "image_url" for p in parts), "image order")
@@ -222,6 +244,11 @@ class NativeReply(FullReply):
 
     def pin(self) -> str:
         require(self.capture is not None, "missing wire")
+        if self.capture.journal is not None:
+            require(self.capture.ledger is not None, "missing native ledger")
+            return digest(["synthetic-native-replay-v1", super().pin(), sha(self.capture.wire),
+                           self.capture.schema_sha, self.capture.images, asdict(self.capture.ledger),
+                           self.capture.journal.model_dump()])
         if self.capture.ledger is not None:
             return digest(["synthetic-visit-v2", super().pin(), sha(self.capture.wire),
                            self.capture.schema_sha, self.capture.images, asdict(self.capture.ledger)])
