@@ -12,7 +12,10 @@ from copy import deepcopy
 import pytest
 from scenesmith.scene_expert.qwen4 import observation as v
 from scenesmith.scene_expert.qwen4.contract import ALIAS, sha
-from scenesmith.scene_expert.qwen4.designer_feedback import FeedbackError
+from scenesmith.scene_expert.qwen4.designer_feedback import (
+    DesignerResponseError,
+    FeedbackError,
+)
 from scenesmith.scene_expert import routing_dispatch as rd
 from scenesmith.scene_expert.slow_memory import repair_policy as policy
 
@@ -336,10 +339,19 @@ def test_continuous(tmp_path, monkeypatch, reasoning, mode):
         else:
             from openai import APIConnectionError
 
-            with pytest.raises(APIConnectionError) as blocked:
+            # A complete mocked reply failed local validation after HTTP 200.
+            # The SDK wrapper remains in the chain, never a retryable outcome.
+            with pytest.raises(DesignerResponseError) as blocked:
                 asyncio.run(flow())
-            assert isinstance(blocked.value.__cause__, FeedbackError)
-            assert "history" in str(blocked.value.__cause__)
+            error = blocked.value
+            assert error.category == "history"
+            assert error.position == {"same": 6, "split": 8}[mode]
+            assert isinstance(error.__cause__, APIConnectionError)
+            original = error.__cause__.__cause__
+            assert isinstance(original, DesignerResponseError)
+            assert original.category == error.category
+            assert original.position == error.position
+            assert len(packets) == {"same": 3, "split": 4}[mode]
         assert len(writes) == {"same": 0, "split": 1, "refresh": 2}[mode]
         assert len(list(tmp_path.rglob("*.edit.json"))) == len(writes)
         return
