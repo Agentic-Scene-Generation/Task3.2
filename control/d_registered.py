@@ -298,3 +298,141 @@ class Parent(d_prefix.Parent):
                 competition=effective["competition"],
             )
         return result
+
+
+def difference(before: set[str], after: set[str], consumed: str | None = None) -> dict:
+    """Only a proven persistent addition may discharge a disappearing member."""
+    legal = {consumed} if consumed is not None else set()
+    check(legal <= before - after, "invalid discharge")
+    return {
+        "consumed": sorted(legal),
+        "lost": sorted(before - after - legal),
+        "new": sorted(after - before),
+        "kept": sorted(before & after),
+    }
+
+
+def center_offsets(
+    snapshot: e.Snapshot, boundary: list, seat: str, table: str
+) -> dict | None:
+    """Diagnostic only. Use the rectangular room center and measured asset origins in metres."""
+    sofas = [o for o in snapshot.objects if o.asset == seat]
+    tables = [o for o in snapshot.objects if o.asset == table]
+    if len(sofas) != 2 or len(tables) != 1:
+        return None
+    center = [(max(a) + min(a)) / 2 for a in zip(*boundary, strict=True)]
+    offsets = {}
+    for name, group in (("pair", sofas), ("table", tables), ("group", sofas + tables)):
+        dx, dy = (
+            math.fsum(o.matrix[i] for o in group) / len(group) - c
+            for i, c in zip((3, 7), center, strict=True)
+        )
+        offsets[name] = [dx, dy, math.hypot(dx, dy)]
+    return offsets
+
+
+def member_audit(
+    root: Path, private: Path, data: bytes, window: f.Window
+) -> dict | None:
+    """Read the sealed opportunity and both measured states in the unprojected universe."""
+    obs = f.first(window.observations)
+    if obs is None:
+        return None
+    trace = window.traces[obs.pre.opportunity]
+    if trace.immediate is None or trace.delivery is None:
+        return None
+    # Include measurable failures too. Never skip forward to a successful retry.
+    check(trace.observation == obs.pin, "different decision")
+    use = f.audit_use(window)
+    archive = private / "prefix"
+    request = (private / "continue_request.json").read_bytes()
+    check(
+        (private / "continue_ready.sha256").read_text() == digest(request),
+        "request drift",
+    )
+    material = f._read_json(request)
+    checkpoint = e._pinned(archive / "checkpoint.json", material["checkpoint"])
+    row = f._read_json(checkpoint)["turns"][-1]
+    op = row["opportunity"]
+    record = d_prefix.Blobs(archive / "blobs").json(row["room"])
+    geometry = f._read_json(data)["geometry"]
+    parent = Parent(data, root, geometry["partner"], geometry["table"])
+    draft = parent.local_draft(record, op["partner"], op["table"])
+    full, programs, report = d_prepare.build(draft, root)
+    site = dp.Site.model_validate_json(e._wire(f._read_json(full)["site"]))
+    universe = op["universe"]
+    check(
+        op["status"] == "READY"
+        and digest(draft) == op["draft"]
+        and report["files"] == parent.files
+        and list(programs) == op["readers"]
+        and op["effective_readers"] == material["readers"]
+        and set(site.duty.candidates) == set(universe),
+        "unbound member audit",
+    )
+    readers = [dp.prepared_reader(root, site, k, src) for k, src in programs.items()]
+    scene = dp.restore_room(record["room"], root, record["matrices"])
+    initial = e.Snapshot.read(scene, 0, parent.resolve)
+    recomputed = {
+        key: reader.dispositions(initial.encode())
+        for key, reader in zip(programs, readers, strict=True)
+    }
+    check(
+        initial.pin == site.duty.initial and recomputed == op["dispositions"],
+        "pre-state drift",
+    )
+    valid = set(decide(universe, list(recomputed.values())))
+    check(valid == set(op["options"]) == set(obs.witnesses.members), "changed pre-set")
+    sets = {"before": sorted(valid)}
+    deltas, offsets, proofs = {}, {}, {}
+    previous = valid
+    for phase, sample in (("immediate", trace.immediate), ("delivery", trace.delivery)):
+        check(sample is not None, "missing member frame")
+        raw = (private / f"scene.{sample.version}.json").read_bytes()
+        snap = e.Snapshot.decode(raw)
+        check(
+            snap.version == sample.version
+            and snap.state == sample.state
+            and set(snap.ids) == set(sample.instances),
+            "member frame mismatch",
+        )
+        witnesses = [reader.dispositions(raw) for reader in readers]
+        current = set(decide(universe, witnesses))
+        check(sample.slots(obs) == valid & current, "projected members disagree")
+        sets[phase] = sorted(current)
+        proofs[phase] = {"snapshot": digest(raw), "dispositions": witnesses}
+        offsets[phase] = center_offsets(
+            snap,
+            record["room"]["room_geometry"]["footprint_vertices"],
+            parent.seat,
+            parent.table,
+        )
+        deltas[phase] = difference(
+            previous, current, use.consumed if phase == "delivery" else None
+        )
+        previous = current
+    return {
+        "window": window.pin,
+        "checkpoint": digest(checkpoint),
+        "universe": universe,
+        "before_dispositions": op["dispositions"],
+        "sets": sets,
+        "changes": deltas,
+        "measured": proofs,
+        "offsets_m": offsets,
+        "decision_views": obs.pre.images,
+        "use": use.pin,
+    }
+
+
+def public_counts(audit: dict) -> dict:
+    """Commit to private evidence without exporting any instance, location or image."""
+    return {
+        "sha256": digest(e._wire(audit)),
+        "universe": len(audit["universe"]),
+        "counts": {k: len(v) for k, v in audit["sets"].items()},
+        "changes": {
+            phase: {k: len(v) for k, v in delta.items()}
+            for phase, delta in audit["changes"].items()
+        },
+    }

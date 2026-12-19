@@ -5903,3 +5903,260 @@ def test_prefix_boundary_material(tmp_path, case, ok):
             ValueError, match="missing .* wall|blocked .* opening|unsupported open"
         ):
             d_geometry.entrances(*args)
+
+
+def test_registered_two_intervals_and_center():
+    from control import d_prepare, d_registered
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    assert d_registered.difference({"a", "b"}, {"a", "c"}) == {
+        "lost": ["b"],
+        "new": ["c"],
+        "kept": ["a"],
+        "consumed": [],
+    }
+    assert d_registered.difference({"a", "b"}, {"c"}, "b") == {
+        "lost": ["a"],
+        "new": ["c"],
+        "kept": [],
+        "consumed": ["b"],
+    }
+    with pytest.raises(ValueError):
+        d_registered.difference({"a"}, {"a"}, "a")
+    for y in (0.0, 1.4):
+        poses = tuple(
+            d_prepare.Placement(asset=asset, x=x, y=y, yaw_deg=yaw).instance(i)
+            for i, (asset, x, yaw) in enumerate(
+                (("sofa", -1.5, 90.0), ("sofa", 1.5, -90.0), ("table", 0.0, 0.0))
+            )
+        )
+        scene = e.Snapshot(state=h("test"), version=1, objects=poses)
+        boundary = [[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]]
+        offsets = d_registered.center_offsets(scene, boundary, "sofa", "table")
+        assert offsets["group"] == pytest.approx([0.0, y, y])
+        assert d_registered.center_offsets(scene, boundary, "missing", "table") is None
+
+
+def _c_plan_cpu():
+    import time
+
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    # Register the synthetic display rule on the donor before generating its event.
+    donor_obs = observation("D")
+    donor_obs = edit(
+        donor_obs,
+        pre=edit(
+            donor_obs.pre, context=edit(donor_obs.pre.context, applicability=co.RULE)
+        ),
+    )
+    w = f.Window(
+        source=f.component(assignment("D"), "synthetic"),
+        observations=(donor_obs,),
+        traces=(trace(donor_obs, slots="ab"),),
+        completed=10,
+        parent_u=h("base"),
+    )
+    rev = review(w, h("parent"))
+    bank = f.snapshot(w, rev, rev.pin)
+    source = f.component(assignment("C"), "synthetic")
+    issued = time.time_ns()
+    return co.Plan(
+        mode="scenersi.f2.c.offline.1",
+        jobs=tuple(job(k) for k in c.ARMS),
+        seed=17,
+        bank=bank,
+        registration=co.register(bank, source, 17, issued),
+        expires_ns=issued + 300 * 10**9,
+        implementation=co.implementation(),
+    )
+
+
+def test_c_offline_public_scope():
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    plan = _c_plan_cpu()
+    reg = plan.registration
+    w = donor()
+    rev = review(w, h("parent"))
+    wrong = f.snapshot(w, rev, rev.pin)
+    assert co.register(wrong, reg.source, plan.seed, reg.issued) is None
+    assert (
+        c.coverage(
+            plan.bank, reg.source, (edit(reg.observations[0], program_equivalent=True),)
+        )
+        == "REDUNDANT"
+    )
+    assert (
+        c.coverage(
+            plan.bank,
+            reg.source,
+            (edit(reg.observations[0], required_observation=True),),
+        )
+        == "NO_OPPORTUNITY"
+    )
+    for point in co.GRID:
+        kept = co.feasible(point, False)
+        assert kept == co.feasible(point, True) and len(kept) == 2
+    assert co.feasible(co.GRID[0], False) != co.feasible(co.GRID[1], False)
+    for poly in (False, True):
+        assert not co._fits(co.GRID[0], ((125, 0), (125, 0)), poly)
+        assert not co._fits(co.GRID[0], ((125, 0), (125, 190)), poly)
+        assert co._fits(co.GRID[0], ((125, 0), (255, 140)), poly)
+    assert not co._supports((4, 32, 24))
+
+
+def test_c_independent_cpu_entry(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    plan = _c_plan_cpu()
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    (tmp_path / "c_fixture_ed25519.pub").write_bytes(public)
+    repo = Path(co.__file__).resolve().parents[4]
+    # No socket connects in any of the four fresh interpreters.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys,os\ndef guard(event,args):\n    if event in ('socket.connect','socket.sendto','socket.getaddrinfo'): os._exit(91)\nsys.addaudithook(guard)\n"
+    )
+
+    def prepare(i, content=plan):
+        label = c.ARMS[i]
+        kind = "f1_c_" + label.lower()
+        ident = content.jobs[i]
+        tree = tmp_path / ident.run
+        ctrl = tree / "control"
+        ctrl.mkdir(parents=True, exist_ok=True)
+        allocation = co.Allocation(mode="synthetic_cpu", job=ident, gpu=0, stage=label)
+        grant = co.Approval(
+            order="SR-20261217-BF16-F2",
+            purpose=kind,
+            plan=content.pin,
+            allocation=allocation.pin,
+            signature_hex="0" * 128,
+        )
+        grant = edit(grant, signature_hex=key.sign(grant.message()).hex())
+        env = {
+            "RELEASE_TREE": str(tree),
+            "C_TEST_KEY_SHA": digest(public),
+            "SCENERSI_C_MODE": "synthetic_cpu",
+            "CUDA_VISIBLE_DEVICES": "",
+            "ACP_JOB_UID": ident.job,
+            "ACP_WORKER_UID": ident.worker,
+        }
+        files = []
+        for name, item in (
+            ("PLAN", content),
+            ("APPROVAL", grant),
+            ("ALLOCATION", allocation),
+        ):
+            rel = f"control/{name}.json"
+            files.append(rel)
+            (tree / rel).write_bytes(item.encode())
+            env[f"C_{name}_SHA"] = item.pin
+        return tree, [kind, ident.run, *files], env
+
+    def denied(i=0, kind=None, content=plan, forged=False, **extra):
+        tree, args, env = prepare(i, content)
+        if forged:
+            path = tree / "control/APPROVAL.json"
+            item = edit(co.Approval.decode(path.read_bytes()), signature_hex="0" * 128)
+            path.write_bytes(item.encode())
+            env["C_APPROVAL_SHA"] = item.pin
+        with monkeypatch.context() as mp:
+            mp.chdir(tree)
+            for k, v in {**env, **extra}.items():
+                mp.setenv(k, v)
+            if kind:
+                args[0] = kind
+            mp.setattr(sys, "argv", ["entry", *args])
+            mp.setattr(co, "_infer", lambda *_: pytest.fail("premature request"))
+            mp.setattr(e, "run_cold", lambda *_: pytest.fail("entered D"))
+            assert e.main() == 2
+
+    denied(1)
+    denied(kind="f1_c_m")
+    denied(kind="f1_update")
+    denied(ACP_JOB_UID="wrong")
+    denied(C_PLAN_SHA=h("drift"))
+    denied(C_TEST_KEY_SHA=h("other"))
+    denied(forged=True)
+    denied(SCENERSI_C_MODE="live")
+    denied(CUDA_VISIBLE_DEVICES="0")
+    denied(content=edit(plan, expires_ns=1))
+    denied(content=edit(plan, seed=18))
+    denied(content=edit(plan, registration=edit(plan.registration, original=b"wrong")))
+    denied(content=edit(plan, jobs=(plan.jobs[0], *plan.jobs[:3])))
+    assert not (tmp_path / "c_fixture_ledger").exists()
+    cohort = tmp_path / "c_fixture_ledger" / plan.registration.pin
+    for i, label in enumerate(c.ARMS):
+        tree, args, env = prepare(i)
+        (tree / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+        child_env = {
+            k: os.environ[k]
+            for k in (
+                "PATH",
+                "HOME",
+                "LANG",
+                "PYTHONPATH",
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+            )
+            if k in os.environ
+        }
+        child_env.update(env)
+        child_env.update(
+            PYTHONPATH=os.pathsep.join(
+                [str(tmp_path), str(repo), child_env.get("PYTHONPATH", "")]
+            ),
+            PYTHONNOUSERSITE="1",
+            OPENAI_AGENTS_DISABLE_TRACING="1",
+        )
+        proc = subprocess.run(
+            ["bash", str(repo / "control/entry.sh"), *args],
+            cwd=tree,
+            env=child_env,
+            timeout=60,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode()[-1200:]
+        assert (
+            digest((cohort / label / "request.bin").read_bytes())
+            == plan.registration.sent[i]
+        )
+        denied(i)
+        if i == 0:
+            result = cohort / label / "result.json"
+            saved = result.read_bytes()
+            result.write_bytes(edit(c.Arm.decode(saved), session=h("foreign")).encode())
+            denied(1)
+            result.write_bytes(saved)
+            assert not (cohort / "P").exists()
+    records = tuple(
+        c.Arm.decode((cohort / k / "result.json").read_bytes()) for k in c.ARMS
+    )
+    verdict = c.Qualification.decode((cohort / "qualification.json").read_bytes())
+    assert verdict.immediate == verdict.delivery == "1111" and not verdict.issues
+    assert verdict.verdict.status == "FAST_ONLY" and not verdict.verdict.authorized
+    assert verdict == c.qualify(
+        c.Calibration(
+            registration=plan.registration, arms=records, completed=records[-1].end
+        ),
+        plan.bank,
+        co.encode,
+    )
+    assert len(set(plan.registration.sent)) == 4 and len({a.pre for a in records}) == 1
+    assert all(
+        a.trace.immediate == a.trace.delivery
+        and a.trace.action(plan.registration.observations[0])
+        for a in records
+    )

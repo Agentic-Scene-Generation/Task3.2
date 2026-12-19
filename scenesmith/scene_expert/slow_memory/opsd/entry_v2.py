@@ -1483,6 +1483,7 @@ def _d_review(
             if getattr(capture, "use", None)
             else None,
             "use_sha256": capture.use.pin if getattr(capture, "use", None) else None,
+            "members": getattr(capture, "member_summary", None),
         },
         "trace.json": {
             "rejected": result.rejected if result else None,
@@ -1588,6 +1589,22 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
             result = f.extract(window)
             capture.use = f.audit_use(window)
             capture._save("experience_use.json", capture.use.encode())
+            if release.schema_id == "scenersi.f2.cold.3":
+                from control import d_registered
+
+                # Never label a partial or inconsistent post-run recomputation complete.
+                candidate, result = result, None
+                audit = d_registered.member_audit(
+                    tree / "private", private, data, window
+                )
+                check(
+                    audit is not None or candidate.event is None,
+                    "missing member accounting",
+                )
+                if audit is not None:
+                    capture._save("members.json", _wire(audit))
+                    capture.member_summary = d_registered.public_counts(audit)
+                result = candidate
         else:
             result = f.Extraction(
                 status="STOP_HARM" if capture.halted else "UNKNOWN",
@@ -1603,7 +1620,7 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
 
 
 def main() -> int:
-    """Refuse other stages and any invocation outside a verified cold release."""
+    """Route authorized cold D and isolated synthetic C through independent gates."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("kind", "run_id", "plan", "approval", "allocation"):
         parser.add_argument(name)
@@ -1612,7 +1629,12 @@ def main() -> int:
         from ...qwen4.readonly_entry import main as read_only
 
         return read_only(args.run_id, args.plan, args.approval, args.allocation)
-    if args.kind != "f1_d" or (args.plan, args.approval, args.allocation) != (
+    offline_c = args.kind in {f"f1_c_{k.lower()}" for k in c.ARMS}
+    if (args.kind != "f1_d" and not offline_c) or (
+        args.plan,
+        args.approval,
+        args.allocation,
+    ) != (
         "control/PLAN.json",
         "control/APPROVAL.json",
         "control/ALLOCATION.json",
@@ -1624,10 +1646,15 @@ def main() -> int:
             job=os.environ["ACP_JOB_UID"],
             worker=os.environ["ACP_WORKER_UID"],
         )
+        if offline_c:
+            from . import c_offline
+
+            c_offline.run(Path.cwd().resolve(), args.kind, job)
+            return 0
         result = run_cold(Path.cwd().resolve(), job)
         return 0 if result.event else 3
     except (ValueError, KeyError, OSError, ImportError) as exc:
-        _LOG.error("D unavailable (%s)", type(exc).__name__)
+        _LOG.error("Stage unavailable (%s)", type(exc).__name__)
         return 2
 
 
