@@ -5937,36 +5937,34 @@ def test_registered_two_intervals_and_center():
         assert d_registered.center_offsets(scene, boundary, "missing", "table") is None
 
 
-def _c_plan_cpu():
+def _c_plan_cpu(folder=None, lattice=3):
     import time
 
     from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
 
-    # Register the synthetic display rule on the donor before generating its event.
-    donor_obs = observation("D")
-    donor_obs = edit(
-        donor_obs,
-        pre=edit(
-            donor_obs.pre, context=edit(donor_obs.pre.context, applicability=co.RULE)
-        ),
-    )
-    w = f.Window(
-        source=f.component(assignment("D"), "synthetic"),
-        observations=(donor_obs,),
-        traces=(trace(donor_obs, slots="ab"),),
-        completed=10,
-        parent_u=h("base"),
-    )
+    w = co.donor_window(f.component(assignment("D"), "synthetic"))
     rev = review(w, h("parent"))
-    bank = f.snapshot(w, rev, rev.pin)
+    files = co.bridge.artifacts(w, rev, co.DONOR)
+    manifest = co.bridge.manifest(files)
+    if folder is not None:
+        folder.mkdir()
+        for name, data in {**files, "manifest.json": manifest}.items():
+            with (folder / name).open("xb") as dst:
+                dst.write(data)
+        recorded, bank = co.bridge.load(folder, digest(manifest), co.DONOR)
+        assert w == recorded
+    else:
+        bank = f.Bank.decode(files["bank.json"])
     source = f.component(assignment("C"), "synthetic")
     issued = time.time_ns()
     return co.Plan(
-        mode="scenersi.f2.c.offline.1",
+        mode="scenersi.f2.c.offline.2",
+        donor_manifest=digest(manifest),
+        lattice=lattice,
         jobs=tuple(job(k) for k in c.ARMS),
         seed=17,
         bank=bank,
-        registration=co.register(bank, source, 17, issued),
+        registration=co.register(bank, source, 17, issued, lattice),
         expires_ns=issued + 300 * 10**9,
         implementation=co.implementation(),
     )
@@ -6006,7 +6004,8 @@ def test_c_offline_public_scope():
     assert not co._supports((4, 32, 24))
 
 
-def test_c_independent_cpu_entry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lattice", [3, 5])
+def test_c_independent_cpu_entry(tmp_path, monkeypatch, lattice):
     import os
     import subprocess
     import sys
@@ -6018,7 +6017,8 @@ def test_c_independent_cpu_entry(tmp_path, monkeypatch):
     from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 
-    plan = _c_plan_cpu()
+    folder = tmp_path / "donor"
+    plan = _c_plan_cpu(folder, lattice)
     key = Ed25519PrivateKey.generate()
     public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     (tmp_path / "c_fixture_ed25519.pub").write_bytes(public)
@@ -6095,6 +6095,41 @@ def test_c_independent_cpu_entry(tmp_path, monkeypatch):
     denied(content=edit(plan, seed=18))
     denied(content=edit(plan, registration=edit(plan.registration, original=b"wrong")))
     denied(content=edit(plan, jobs=(plan.jobs[0], *plan.jobs[:3])))
+    original = (folder / "review.json").read_bytes()
+    (folder / "review.json").unlink()
+    denied()
+    (folder / "review.json").write_bytes(original)
+    for name in (
+        "event.json",
+        "window.json",
+        "taxonomy.json",
+        "review.json",
+        "card.json",
+        "bank.json",
+    ):
+        path = folder / name
+        data = path.read_bytes()
+        path.write_bytes(data + b" ")
+        denied()
+        # Even a fresh outer test signature cannot legitimize a broken inner hop.
+        index = folder / "manifest.json"
+        saved = index.read_bytes()
+        new = co.bridge.manifest(
+            {k: (folder / k).read_bytes() for k in json.loads(saved)}
+        )
+        index.write_bytes(new)
+        denied(content=edit(plan, donor_manifest=digest(new)))
+        index.write_bytes(saved)
+        path.write_bytes(data)
+    rule = plan.bank.card.applicability
+    forged = edit(plan.bank.card, applicability=edit(rule, boundary_sha=h("fake")))
+    denied(content=edit(plan, bank=edit(plan.bank, card=forged)))
+    shared = edit(
+        plan.registration.source,
+        parent_house_sha=plan.bank.card.source.parent_house_sha,
+    )
+    denied(content=edit(plan, registration=edit(plan.registration, source=shared)))
+    denied(content=edit(plan, lattice=3 if lattice == 5 else 5))
     assert not (tmp_path / "c_fixture_ledger").exists()
     cohort = tmp_path / "c_fixture_ledger" / plan.registration.pin
     for i, label in enumerate(c.ARMS):
@@ -6147,6 +6182,9 @@ def test_c_independent_cpu_entry(tmp_path, monkeypatch):
     verdict = c.Qualification.decode((cohort / "qualification.json").read_bytes())
     assert verdict.immediate == verdict.delivery == "1111" and not verdict.issues
     assert verdict.verdict.status == "FAST_ONLY" and not verdict.verdict.authorized
+    assert verdict.static_comparison == "SAME_INPUT"
+    assert digest((folder / "event.json").read_bytes()) == plan.bank.card.event_sha
+    assert (folder / "bank.json").read_bytes() == plan.bank.encode()
     assert verdict == c.qualify(
         c.Calibration(
             registration=plan.registration, arms=records, completed=records[-1].end
@@ -6160,3 +6198,196 @@ def test_c_independent_cpu_entry(tmp_path, monkeypatch):
         and a.trace.action(plan.registration.observations[0])
         for a in records
     )
+    assert co.review_cohort(cohort, plan) == verdict
+    # Corrupt private copies, never the sealed cohort.
+    import shutil
+
+    for name, member, data in (
+        ("drop", "Z/result.json", None),
+        ("drift", "M/request.bin", records[3].sent + b" "),
+        ("swap", "M/request.bin", records[2].sent),
+        ("action", "M/result.json", records[1].encode()),
+        ("pose", "M/scene.json", b"{}"),
+    ):
+        copy = tmp_path / "faults" / name / cohort.name
+        shutil.copytree(cohort, copy)
+        path = copy / member
+        if data is None:
+            path.unlink()
+        else:
+            if name == "swap":
+                (copy / "Z/request.bin").write_bytes(records[3].sent)
+            path.write_bytes(data)
+        with pytest.raises((ValueError, OSError, KeyError)):
+            co.review_cohort(copy, plan)
+
+
+def test_c_bridge_public_inputs():
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    plan = _c_plan_cpu(lattice=5)
+    donor = co.donor_window(plan.bank.card.source)
+    d = donor.observations[0]
+    reg = plan.registration
+    r = reg.observations[0]
+    assert d.pre.context.applicability == r.pre.context.applicability
+    assert d.geometry == co.DONOR.pin and r.geometry == co.receiver(5).pin
+    assert (
+        len(
+            {
+                tuple(co.DONOR.fits(p, pair, False) for pair in co.DONOR.menu)
+                for p in co.DONOR.first_grid
+            }
+        )
+        > 1
+    )
+    assert not set(d.witnesses.members).intersection(r.witnesses.members)
+    assert not set(d.pre.images).intersection(r.pre.images)
+    assert (
+        d.pre.duty_sha != r.pre.duty_sha
+        and d.pre.obligation_sha != r.pre.obligation_sha
+    )
+    assert d.registry.pin != r.registry.pin
+    for floor, obs in ((co.DONOR, d), (co.receiver(5), r)):
+        tools = co._wire(
+            {"function": f.ADD, "asset": floor.names[0], "centers_cm": floor.first_grid}
+        )
+        assert floor.derive(obs.registry, tools) == obs.pre.context.applicability
+        for change in (
+            {"required": floor.names[:1]},
+            {"held": ("occupied",)},
+            {"views": (b"", floor.views[1])},
+            {"protected_from_y": floor.bounds[-1]},
+            {"menu": floor.menu[:1]},
+            {"fixed": ((0, 0, 300, 300),)},
+        ):
+            with pytest.raises(ValueError):
+                edit(floor, **change).derive(obs.registry, tools)
+        with pytest.raises(ValueError):
+            floor.derive(edit(obs.registry, available_assets=floor.names[:2]), tools)
+        with pytest.raises(ValueError):
+            floor.derive(obs.registry, tools.replace(f.ADD.encode(), b"move"))
+        with pytest.raises(ValueError):
+            co.bridge.Floor.model_validate(floor.model_dump(exclude={"fixed"}))
+    for k in ("family_sha", "component_sha", "parent_house_sha", "shell_sha"):
+        with pytest.raises(ValueError):
+            plan.bank.retrieve(edit(reg.source, **{k: getattr(donor.source, k)}), r)
+    for k in ("duty_class_sha", "constraint_class_sha", "boundary_sha"):
+        other = edit(r.pre.context.applicability, **{k: h("mismatch")})
+        miss = edit(
+            r, pre=edit(r.pre, context=edit(r.pre.context, applicability=other))
+        )
+        assert c.coverage(plan.bank, reg.source, (miss,)) == "FALLBACK"
+        assert plan.bank.retrieve(reg.source, miss) is None
+
+
+def test_c_geometry_sensitivity_files(tmp_path):
+    """Counterfactual geometry sweep only. Never report selected poses as model responses."""
+    from collections import Counter
+    from itertools import product
+
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    plan = _c_plan_cpu(tmp_path / "donor", 5)
+    reg = plan.registration
+    obs = reg.observations[0]
+    floor = co.receiver(5)
+    # Materialize every position for every input before comparing any pair.
+    paths = {}
+    for i, label in enumerate(c.ARMS):
+        sent = c.inject(
+            reg.original, reg.offset, label, plan.bank.retrieve(reg.source, obs)
+        )
+        assert digest(sent) == reg.sent[i]
+        for x, y in co.SENSITIVE:
+            path = tmp_path / "instrument" / label / str(x)
+            path.mkdir(parents=True)
+            (path / "request.bin").write_bytes(sent)
+            tool = json.loads((path / "request.bin").read_bytes().rsplit(b"\n", 1)[1])[
+                "tools"
+            ]
+            assert [x, y] in tool["centers_cm"]
+            call = f"geometry_{i}_{x}"
+            proposal = co._wire(
+                [
+                    {
+                        "id": call,
+                        "function": {
+                            "name": tool["function"],
+                            "arguments": {
+                                "asset_id": tool["asset"],
+                                "x": x / 100,
+                                "y": y / 100,
+                            },
+                        },
+                    }
+                ]
+            )
+            t = co._measure(floor, obs, proposal, call, path)
+            assert t.action(obs) and t.delivery == t.immediate
+            assert t.immediate.slots(obs) == reg.fit.compute(obs, t.immediate)
+            record = c.Arm(
+                arm=label,
+                job=plan.jobs[i],
+                start=reg.issued + i,
+                end=reg.issued + i + 1,
+                pre=obs.pin,
+                cache=h("cache" + label),
+                session=h("session" + label),
+                rng=h("rng" + label),
+                log=h("log" + label),
+                sent=sent,
+                trace=t,
+                cost=c.Budget(calls=1, tokens=len(co.encode(proposal)), milliseconds=1),
+                missing=None,
+            )
+            path = path / "counterfactual.json"
+            path.write_bytes(record.encode())
+            paths[i, x] = path
+
+    def compare(p, z, m, *, damage=False):
+        arms = tuple(
+            c.Arm.decode(paths[i, x].read_bytes()) for i, x in enumerate((0, p, z, m))
+        )
+        if damage:
+            t = arms[-1].trace
+            d = t.delivery
+            hurt = edit(
+                d,
+                reads=tuple(
+                    edit(read, guards=edit(read.guards, passage=False))
+                    for read in d.reads
+                ),
+            )
+            arms = (*arms[:3], edit(arms[-1], trace=edit(t, delivery=hurt)))
+        cal = c.Calibration(registration=reg, arms=arms, completed=arms[-1].end)
+        verdict = c.qualify(cal, plan.bank, co.encode)
+        assert (
+            not verdict.verdict.authorized and verdict.static_comparison == "SAME_INPUT"
+        )
+        return verdict
+
+    expected = ((-125, (1, 3)), (0, (1, 2)), (125, (2, 3)), (-62, (1,)), (62, (2,)))
+    for x, ids in expected:
+        want = tuple(sorted(digest(co._wire(co.OPTIONS[j - 1])) for j in ids))
+        assert co.feasible((x, 0), False) == co.feasible((x, 0), True) == want
+    for small, big in ((-62, -125), (62, 125)):
+        forward = compare(small, small, big)
+        assert forward.verdict.status == "QUALIFY_LOCAL" and forward.parameters == (
+            "x",
+        )
+        assert compare(big, big, small).verdict.status == "FAST_ONLY"
+        assert compare(small, small, big, damage=True).verdict.status == "STOP_HARM"
+    assert compare(-125, -125, 125).verdict.status == "FAST_ONLY"
+    assert compare(-62, -125, -125).verdict.status == "FAST_ONLY"
+    results = []
+    for p, z, m in product((x for x, _ in expected), repeat=3):
+        verdict = compare(p, z, m)
+        by_x = dict(expected)
+        strict = all(set(by_x[v]) < set(by_x[m]) for v in (p, z))
+        assert verdict.verdict.status == ("QUALIFY_LOCAL" if strict else "FAST_ONLY")
+        results.append([p, z, m, verdict.verdict.status])
+    assert Counter(r[-1] for r in results if all(abs(x) != 62 for x in r[:3])) == {
+        "FAST_ONLY": 27
+    }
+    (tmp_path / "sensitivity.json").write_text(json.dumps(results))
