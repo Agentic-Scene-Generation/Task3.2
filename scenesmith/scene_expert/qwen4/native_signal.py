@@ -285,15 +285,8 @@ def _measure(
     }
 
 
-def probe(
-    action: Action,
-    root: Path,
-    plan: ReadPlan,
-    source: b.FrozenSource,
-    *,
-    domain: str,
-) -> dict:
-    """Measure the frozen synthetic intervention only after independent action attribution."""
+def check_action(action: Action, *, domain: str) -> dict:
+    """Replay the isolated SDK call without loading a reader or asserting delivery safety."""
     require(domain == DOMAIN, "synthetic diagnostics only")
     witness = attr.audit(
         action.capture, action.sample, action.receipt, action.transition, action.recorder_pin
@@ -316,8 +309,23 @@ def probe(
         or not witness.candidates
     ):
         return {**report, "status": "BLOCKED"}
-    if plan is None or source is None:
+    return {**report, "status": "ATTRIBUTED"}
+
+
+def probe(
+    action: Action,
+    root: Path,
+    plan: ReadPlan,
+    source: b.FrozenSource,
+    *,
+    domain: str,
+) -> dict:
+    """Measure the frozen synthetic intervention only after independent action attribution."""
+    report = check_action(action, domain=domain)
+    if report["status"] != "ATTRIBUTED":
         return report
+    if plan is None or source is None:
+        return {**report, "status": "UNKNOWN"}
     branches, batches = _inputs(root, action, plan, source)
     results = _measure(action.sample, plan.grant.receiver.runtime, branches, batches)
     return {**report, **results, "status": "DIAGNOSTIC_ONLY"}
