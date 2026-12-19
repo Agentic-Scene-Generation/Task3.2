@@ -767,6 +767,10 @@ def approve_v2(
             o.pin == item.observation and plan.bank.retrieve(r, o) is not None,
             "unobservable R class",
         )
+    # Keep reporting independent. Only a fully revalidated Trial can teach.
+    from .c_members import check_native_choices
+
+    check_native_choices(cal, q)
     return q
 
 

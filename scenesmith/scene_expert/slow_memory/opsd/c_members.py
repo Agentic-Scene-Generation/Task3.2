@@ -111,6 +111,26 @@ def _retention(a: c.Arm, obs: f.Observation, native: bool) -> Retention:
     )
 
 
+def check_native_choices(cal: c.Calibration, q: c.Qualification) -> None:
+    """Veto teaching after qualify, without requiring P and Z to succeed."""
+    check(all(q.native), "non-native calibration")
+    obs = cal.registration.observations[-1]
+    n = _retention(cal.arms[0], obs, q.native[0])
+    m = _retention(cal.arms[3], obs, q.native[3])
+    trace = cal.arms[0].trace
+    for out, before, after in (
+        (trace.immediate, n.instant, m.instant),
+        (trace.delivery, n.delivery, m.delivery),
+    ):
+        if out.y == "0":
+            # Failed N has no retained target. Its geometry, already verified by
+            # _check_effects, can still veto a rescue but cannot prove retention.
+            slots = out.slots(obs)
+            before = tuple(slots) if slots is not None else None
+        check(before is not None and after is not None, "unverified native choices")
+        check(not change(before, after).lost, "native choice loss")
+
+
 def compare(cal: c.Calibration, bank: f.Bank, encode: c.Encoder) -> MemberReport:
     """Recheck both endpoints against the original N, including unknowns."""
     q = c.qualify(cal, bank, encode)

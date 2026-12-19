@@ -304,6 +304,12 @@ def trial(
             "b": ((0.5, 1.5, 1.5, 2.5),),
             "c": ((1.5, 1.5, 2.5, 2.5),),
         }
+    elif pattern in (("ac", "a", "a", "ab"), ("abc", "a", "a", "ab")):
+        # N is at x=-1. M moves to x=2 and loses c, even if counts tie.
+        native_cell = ((-1.4, 1.5, -0.6, 2.5),)
+        areas["c"] = native_cell
+        if "b" in pattern[0]:
+            areas["b"] += native_cell
     elif pattern == ("", "", "", ""):
         areas = {k: () for k in "abc"}
     fit = c.Feasibility(
@@ -467,6 +473,41 @@ def test_bound_cases(y, pattern, changed, harm, status) -> None:
     else:
         with pytest.raises(ValueError, match="advantage"):
             c.approve_v2(plan, plan.pin, encode)
+
+
+@pytest.mark.parametrize(
+    "outcomes,original,legacy,report",
+    [
+        ("1111", "ac", "QUALIFY_LOCAL", "TRADEOFF"),
+        ("1111", "abc", "QUALIFY_LOCAL", "TRADEOFF"),
+        ("1011", "ac", "QUALIFY_LOCAL", "UNKNOWN"),
+        ("1001", "ac", "QUALIFY_RESCUE", "UNKNOWN"),
+        ("0001", "ac", "QUALIFY_RESCUE", "UNKNOWN"),
+    ],
+)
+def test_teaching_rejects_loss_of_original_choices(
+    outcomes: str, original: str, legacy: str, report: str
+) -> None:
+    from scenesmith.scene_expert.slow_memory.opsd import c_members
+
+    plan = trial(outcomes, (original, "a", "a", "ab"))
+    audit = c_members.compare(plan.calibration, plan.bank, encode)
+    assert plan.qualification.verdict.status == audit.legacy == legacy
+    assert audit.member_status == report
+    with pytest.raises(ValueError, match="native choice loss"):
+        c.approve_v2(plan, plan.pin, encode)
+
+
+def test_teaching_requires_a_native_baseline() -> None:
+    plan = trial()
+    first, *others = plan.calibration.arms
+    first = edit(first, trace=edit(first.trace, origin="controller"))
+    cal = edit(plan.calibration, arms=(first, *others))
+    q = c.qualify(cal, plan.bank, encode)
+    assert q.verdict.status == "QUALIFY_LOCAL"
+    modified = edit(plan, calibration=cal, qualification=q)
+    with pytest.raises(ValueError, match="non-native calibration"):
+        c.approve_v2(modified, modified.pin, encode)
 
 
 def test_admission_and_sources(monkeypatch, tmp_path) -> None:
