@@ -645,6 +645,23 @@ explicitly requested branch change. Stage only the intended task changes. Verify
 the push result and report any failure rather than claiming synchronization.
 This convention does not authorize force-pushing or overwriting unrelated work.
 
+### GitHub delivery from Mira
+
+For this workspace, the session's shell may rewrite GitHub URLs to a relay
+that can read a public branch but returns HTTP 403 on push. Use the current
+turn's selected GitHub connection. When Mira workspace operations are available,
+prefer its Source Control `gitMutate` operation with `op=push` and the repository
+root as `path`. Let the host supply authentication. Check the branch, upstream,
+intended HEAD and all outgoing commits first, since this pushes the branch.
+Do not change identities, inject tokens or disable session configuration.
+
+Check the `gitMutated` result and independently compare `git ls-remote origin
+refs/heads/dev_lwz_maintain` with the intended commit. An empty push, read access
+or a local tracking ref alone cannot verify publication. If HEAD changed during
+delivery, inspect the intervening commits before retrying. For an unavailable
+or denied write route, retain the commit and report the actual remote ref.
+Use the verified upstream ref for offline CCI synchronization below.
+
 ACP experiment commands must contain no Git operations; collection must work
 without Git access or `.git` metadata. Use source-content fingerprints for runtime
 reproducibility instead of requiring a clean Git checkout.
