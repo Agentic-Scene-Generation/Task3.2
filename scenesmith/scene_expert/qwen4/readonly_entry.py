@@ -15,9 +15,9 @@ from ..slow_memory.opsd.schema import Hash, Job, Nat, Record, read
 from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
 from .decision_spans import segment_reply
-from .designer_reply import ADD, TERMINAL
-from .native_history import Execution, NativeInput, NativeReply, VisitLedger
-from .native_replay import Journal, Replay
+from .designer_reply import TERMINAL
+from .native_history import NativeExecution, NativeInput, NativeReply, VisitLedger
+from .native_replay import Journal
 
 
 class ReadPlan(Record):
@@ -157,24 +157,10 @@ def load_input(tree: Path, plan: ReadPlan) -> tuple[NativeInput, b.FrozenSource]
     return cap, source
 
 
-def dispatch(capture: NativeInput, draw: ro.Draw, output: Path) -> Execution:
+def dispatch(capture: NativeInput, draw: ro.Draw, output: Path) -> NativeExecution:
     """Invoke one original ADD against the verified prefix on a disposable scene."""
     journal = capture.journal
-    room = Replay(journal.settings)
-    messages = json.loads(capture.wire)["messages"]
-    callbacks = iter(journal.writes)
-    for i in range(2, len(messages) - 1, 2):
-        (call,) = messages[i]["tool_calls"]
-        if call["function"]["name"] == ADD:
-            previous = next(callbacks)
-            room.verify(
-                previous,
-                call["id"],
-                call["function"]["arguments"],
-                previous.dispatched,
-                messages[i + 1]["content"],
-                room.index + 2,
-            )
+    room = capture.restore()
     raw = draw.raw
     parts = segment_reply(
         raw,
@@ -197,9 +183,10 @@ def dispatch(capture: NativeInput, draw: ro.Draw, output: Path) -> Execution:
             args[part.kind] = json.loads(value)
     invoked = json.dumps(args)
     result, step = room.invoke(draw.request, invoked)
+    payload = step.model_dump_json().encode()
     with (output / "transition.json").open("xb") as stream:
-        stream.write(step.model_dump_json().encode())
-    return Execution(draw.pin(), invoked, result)
+        stream.write(payload)
+    return NativeExecution(draw.pin(), invoked, result, step.call_id, sha(payload))
 
 
 def run_readonly(tree: Path, job: Job) -> dict:

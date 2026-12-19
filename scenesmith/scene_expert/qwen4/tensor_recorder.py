@@ -172,6 +172,14 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                     body = [asdict(receipt), executed]
                     with db:
                         save(drawn.request + "-execution", "execution", digest(body), json.dumps(body))
+                        if slot.capture.journal is not None:
+                            from .native_attribution import Sample, record
+
+                            sample = Sample(drawn.request, drawn.pin(), drawn.raw, trace, indices)
+                            link = record(path.with_name("transition.json"), slot.capture,
+                                          sample, receipt)
+                            save(drawn.request + "-attribution", "attribution",
+                                 digest(link), json.dumps(link))
                 pipe.send(True)
                 continue
             require(not needs_execution or executed, "missing executed action")

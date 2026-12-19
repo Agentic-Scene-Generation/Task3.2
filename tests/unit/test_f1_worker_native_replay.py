@@ -9,12 +9,14 @@ from pathlib import Path
 import pytest
 
 from scenesmith.scene_expert.qwen4 import binding_v2 as b, native_history as nh
+from scenesmith.scene_expert.qwen4 import native_attribution as side
 from scenesmith.scene_expert.qwen4.contract import digest, sha
 from scenesmith.scene_expert.qwen4.native_replay import (
     Asset,
     Journal,
     Replay,
     Settings,
+    Transition,
     implementation,
 )
 from tests.unit.test_f1_worker import processor_root
@@ -227,9 +229,26 @@ def test_replay(processor_root: Path, tmp_path: Path) -> None:
     _save(tmp_path / "report.json", report)
 
 
+def _prefix(cfg: Settings) -> nh.NativeInput:
+    visit = Visit()
+    roster = Replay(cfg).tools._list_available_assets_impl()
+    visit.messages[3]["content"] = roster
+    visit.events[0] = replace(visit.events[0], result_sha=digest(visit.messages[3]))
+    journal = Journal(settings=cfg, catalog=digest(json.loads(roster)), writes=())
+    return replace(visit.snapshot(), journal=journal)
+
+
+def _fixture(request: str, proposal: str) -> side.Sample:
+    # A nonempty sentinel distinguishes rejection from vacuous empty-mask success.
+    # These are unit vectors, never measured student positions.
+    raw = _reply(proposal)
+    return side.Sample(request, digest([request, sha(raw)]), raw, ((0, 19, "x", 2),), (0,))
+
+
 def test_boundary_fallback(tmp_path: Path) -> None:
     """A full bounding box or an open passage can veto a noisy transform."""
     from pydrake.all import RigidTransform
+
     from scenesmith.agent_utils.placement_noise import apply_placement_noise
 
     cfg = settings()
@@ -251,20 +270,106 @@ def test_boundary_fallback(tmp_path: Path) -> None:
                 break
         else:
             pytest.fail("no deterministic fallback found")
-        args = json.dumps(dict(asset_id="desk", x=x, y=y, yaw=0))
+        args = json.dumps({"asset_id": "desk", "x": x, "y": y, "yaw": 0})
         result, step = room.invoke("boundary", args)
         Replay(cfg).verify(step, "boundary", args, args, result, 2)
         assert step.after[0].matrix == tuple(base.GetAsMatrix4().flat)
         with pytest.raises(ValueError, match="executor correction"):
             nh.Execution("probe", args, result).check("probe", _reply(args), ("desk",))
+        cap = _prefix(cfg)
+        sample = _fixture("boundary", args)
+        data = step.model_dump_json().encode()
+        receipt = nh.NativeExecution(sample.draw_pin, args, result, "boundary", sha(data))
+        seal = digest(side.binding(cap, sample, receipt, data))
+        check = side.audit(cap, sample, receipt, data, seal)
+        assert check.unchanged and check.replayed and check.delivery_safe is None
+        assert check.fallback == ("wall" if kind == "wall" else "opening")
+        assert not check.candidates
         records.append(
-            dict(
-                kind=kind,
-                attempt=j,
-                proposal=args,
-                noisy=noisy.GetAsMatrix4().tolist(),
-                step=step.model_dump(),
-                result=result,
-            )
+            {
+                "kind": kind,
+                "diagnostic": asdict(check),
+                "attempt": j,
+                "proposal": args,
+                "noisy": noisy.GetAsMatrix4().tolist(),
+                "step": step.model_dump(),
+                "result": result,
+            }
         )
     _save(tmp_path / "boundary.json", records)
+
+
+def test_attribution(tmp_path: Path) -> None:
+    """Challenge a nonempty mask, including changes made before the recorder seals it."""
+    cap = _prefix(settings())
+    original = json.dumps({"asset_id": "chair", "x": 4, "y": 9.2, "yaw": 5.5})
+    sample = _fixture("sampler-id", original)
+    result, step = cap.restore().invoke(sample.request, original)
+    data = step.model_dump_json().encode()
+    receipt = nh.NativeExecution(sample.draw_pin, original, result, sample.request, sha(data))
+    seal = digest(side.binding(cap, sample, receipt, data))
+    clean = side.audit(cap, sample, receipt, data, seal)
+    assert clean.candidates == (0,) and clean.replayed and clean.unchanged
+    assert clean.delivery_safe is None and clean.fallback == "none" and clean.lift == (0.4, 0.0)
+    assert side.audit(cap, sample, receipt, None, seal) == side.Audit()
+    assert side.audit(cap, sample, receipt, data, None) == side.Audit()
+    missing = side.record(tmp_path / "absent", cap, sample, receipt)
+    assert "unknown" in missing
+    reasons = {}
+
+    def reject(label: str, edited: Transition, callback: nh.NativeExecution, error: str) -> None:
+        raw = edited.model_dump_json().encode()
+        callback = replace(callback, transition_sha=sha(raw))
+        # Even if a faulty callback sends a matching checksum, the sampler, ledger,
+        # original serialization and exact native replay remain independent.
+        try:
+            pin = digest(side.binding(cap, sample, callback, raw))
+        except ValueError:
+            pin = seal
+        verdict = side.audit(cap, sample, callback, raw, pin)
+        assert not verdict.candidates and not verdict.replayed and verdict.reason == error
+        reasons[label] = error
+
+    changed = json.dumps({"asset_id": "chair", "x": 4.5, "y": 9.2, "yaw": 5.5})
+    reject(
+        "proposal",
+        step.model_copy(update={"original": changed}),
+        receipt,
+        "original proposal",
+    )
+    reject(
+        "dispatch",
+        step.model_copy(update={"dispatched": changed}),
+        receipt,
+        "dispatch bytes",
+    )
+    shifted = json.loads(result)
+    shifted["position"]["x"] += 1e-10
+    reject("receipt", step, replace(receipt, result=json.dumps(shifted)), "receipt bytes")
+    (obj,) = step.after
+    mat = list(obj.matrix)
+    mat[3] += 1e-10
+    altered = obj.model_copy(update={"matrix": tuple(mat)})
+    reject(
+        "matrix",
+        step.model_copy(update={"after": (altered,)}),
+        receipt,
+        "snapshot replay",
+    )
+    reject("version", step.model_copy(update={"version": 3}), receipt, "current version")
+    reject(
+        "id",
+        step.model_copy(update={"call_id": "other"}),
+        replace(receipt, call_id="other"),
+        "call id",
+    )
+
+    # A self-consistent rewrite can replay exactly. It still gets no credit.
+    res, rewritten = cap.restore().invoke(sample.request, changed)
+    payload = rewritten.model_copy(update={"original": original}).model_dump_json().encode()
+    actual = nh.NativeExecution(sample.draw_pin, changed, res, sample.request, sha(payload))
+    pin = digest(side.binding(cap, sample, actual, payload))
+    check = side.audit(cap, sample, actual, payload, pin)
+    assert check.replayed and check.rewrite and not check.unchanged and not check.candidates
+    assert side.audit(cap, sample, actual, payload, seal).reason == "recorder seal"
+    _save(tmp_path / "audit.json", {"negative": reasons, "rewrite": asdict(check)})

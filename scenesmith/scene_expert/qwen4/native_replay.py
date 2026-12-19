@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -103,7 +103,7 @@ class Registry:
 class Replay:
     """Run the installed tool on a fresh in-memory scene. Never mutate a recorded scene."""
 
-    def __init__(self, cfg: Settings) -> None:
+    def __init__(self, cfg: Settings, *, observe: bool = False) -> None:
         import numpy as np
         from omegaconf import OmegaConf
         from pydrake.all import RigidTransform
@@ -144,7 +144,35 @@ class Replay:
                 furniture_safety_controller=dict(room_bounds_tolerance_m=cfg.wall_tolerance),
             )
         )
-        self.tools = FurnitureTools(self.scene, Registry(assets), config)
+        # Only the isolated second pass observes decisions. Keep the original tool,
+        # noise generator, thresholds and return values intact.
+        self.checks: list[tuple[str, float | bool]] = []
+        checks = self.checks
+
+        class ObservedTools(FurnitureTools):
+            def _ground_transform_to_floor_if_needed(
+                self, scene_obj: SceneObject, transform: RigidTransform
+            ) -> tuple[Any, float]:
+                result = super()._ground_transform_to_floor_if_needed(scene_obj, transform)
+                checks.append(("lift", float(result[1])))
+                return result
+
+            def _check_object_bounds_for_transform(
+                self, scene_obj: SceneObject, transform: RigidTransform
+            ) -> tuple[bool, str]:
+                result = super()._check_object_bounds_for_transform(scene_obj, transform)
+                checks.append(("wall", bool(result[0])))
+                return result
+
+            def _check_opening_clearance_for_transform(
+                self, scene_obj: SceneObject, transform: RigidTransform
+            ) -> tuple[bool, str]:
+                result = super()._check_opening_clearance_for_transform(scene_obj, transform)
+                checks.append(("opening", bool(result[0])))
+                return result
+
+        factory = ObservedTools if observe else FurnitureTools
+        self.tools = factory(self.scene, Registry(assets), config)
         self.index = 0
 
     def snapshot(self) -> tuple[Instance, ...]:
@@ -161,17 +189,18 @@ class Replay:
 
     def invoke(self, call_id: str, raw: str) -> tuple[str, Transition]:
         """Capture a synthetic SDK ADD and its state transition without filling the proposal."""
-        from agents import RunContextWrapper
+        from agents.tool_context import ToolContext
 
         before = self.snapshot()
         tool = self.tools.tools[ADD]
-        result = asyncio.run(tool.on_invoke_tool(RunContextWrapper(context=None), raw))
+        context = ToolContext(context=None, tool_name=ADD, tool_call_id=call_id, tool_arguments=raw)
+        result = asyncio.run(tool.on_invoke_tool(context, context.tool_arguments))
         require(json.loads(result).get("success") is True, "native placement failed")
         self.index += 1
         return result, Transition(
-            call_id=call_id,
+            call_id=context.tool_call_id,
             original=raw,
-            dispatched=raw,
+            dispatched=context.tool_arguments,
             default_yaw="yaw" not in json.loads(raw),
             before=before,
             after=self.snapshot(),

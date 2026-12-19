@@ -88,6 +88,14 @@ class Execution:
 
 
 @dataclass(frozen=True)
+class NativeExecution(Execution):
+    """Extra callback evidence for journal-backed draws only."""
+
+    call_id: str
+    transition_sha: str
+
+
+@dataclass(frozen=True)
 class NativeInput:
     """Immutable wire capture, independently pinned SDK schemas and observation image pair."""
 
@@ -100,6 +108,17 @@ class NativeInput:
 
     def project(self, control: bytes, card: bytes) -> tuple[b.FrozenSource, tuple]:
         """Convert string arguments and image URLs only at the template boundary."""
+        source, history, _ = self._project(control, card)
+        return source, history
+
+    def restore(self, *, observe: bool = False) -> Replay:
+        """Recreate the validated SDK prefix on an isolated scene."""
+        _, _, room = self._project(b"", b"", observe=observe)
+        require(room is not None, "missing journal")
+        return room
+
+    def _project(self, control: bytes, card: bytes, *, observe: bool = False
+                 ) -> tuple[b.FrozenSource, tuple, Replay | None]:
         body = json.loads(self.wire, object_pairs_hook=_unique)
         tools, messages = body["tools"], body["messages"]
         encoded_tools = json.dumps(tools, ensure_ascii=False).encode()
@@ -119,7 +138,7 @@ class NativeInput:
         replay = None
         if journal is not None:
             require(ledger is not None, "missing native ledger")
-            replay = Replay(journal.settings)
+            replay = Replay(journal.settings, observe=observe)
         ids = set()
         version = 1
         last_observation = None
@@ -196,7 +215,7 @@ class NativeInput:
         roster = dict(protocol="scenersi.f1.v2", version=version, status="success", available_assets=names)
         return (b.FrozenSource(json.dumps(messages).encode(), encoded_tools, tuple(images),
                                json.dumps(roster, separators=(",", ":")).encode(),
-                               control, card, b""), tuple(history))
+                               control, card, b""), tuple(history), replay)
 
 
 def receipt_ranges(vocab: b.FrozenVocabulary, view: b.Expansion, source: b.FrozenSource) -> list:
