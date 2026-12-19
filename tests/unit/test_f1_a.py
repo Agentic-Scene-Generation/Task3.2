@@ -6345,7 +6345,11 @@ def test_c_geometry_sensitivity_files(tmp_path):
             path.write_bytes(record.encode())
             paths[i, x] = path
 
-    def compare(p, z, m, *, damage=False):
+    from scenesmith.scene_expert.slow_memory.opsd import c_members
+
+    side = {}
+
+    def compare(p, z, m, *, damage=False, missing=False):
         arms = tuple(
             c.Arm.decode(paths[i, x].read_bytes()) for i, x in enumerate((0, p, z, m))
         )
@@ -6360,8 +6364,25 @@ def test_c_geometry_sensitivity_files(tmp_path):
                 ),
             )
             arms = (*arms[:3], edit(arms[-1], trace=edit(t, delivery=hurt)))
+        if missing:
+            t = arms[0].trace
+            d = t.delivery
+            changed = edit(d, reads=(edit(d.reads[0], survivors=None), d.reads[1]))
+            arms = (edit(arms[0], trace=edit(t, delivery=changed)), *arms[1:])
         cal = c.Calibration(registration=reg, arms=arms, completed=arms[-1].end)
         verdict = c.qualify(cal, plan.bank, co.encode)
+        audit = c_members.compare(cal, plan.bank, co.encode)
+        assert (
+            audit.legacy == verdict.verdict.status
+            and audit.qualification == verdict.pin
+        )
+        assert audit.p_equals_m is False and audit.fixed_equals_m == "SAME_INPUT"
+        if missing:
+            assert audit.member_status == "UNKNOWN" and audit.delivery is None
+        elif damage:
+            assert audit.member_status == "STOP_HARM"
+        else:
+            side[p, z, m] = audit
         assert (
             not verdict.verdict.authorized and verdict.static_comparison == "SAME_INPUT"
         )
@@ -6380,6 +6401,7 @@ def test_c_geometry_sensitivity_files(tmp_path):
         assert compare(small, small, big, damage=True).verdict.status == "STOP_HARM"
     assert compare(-125, -125, 125).verdict.status == "FAST_ONLY"
     assert compare(-62, -125, -125).verdict.status == "FAST_ONLY"
+    compare(-62, -62, -125, missing=True)
     results = []
     for p, z, m in product((x for x, _ in expected), repeat=3):
         verdict = compare(p, z, m)
@@ -6391,3 +6413,405 @@ def test_c_geometry_sensitivity_files(tmp_path):
         "FAST_ONLY": 27
     }
     (tmp_path / "sensitivity.json").write_text(json.dumps(results))
+    assert len(side) == 125
+    local = {k: r for k, r in side.items() if r.legacy == "QUALIFY_LOCAL"}
+    assert Counter(r.member_status for r in local.values()) == {
+        "STRICT_LOCAL": 4,
+        "TRADEOFF": 2,
+    }
+    assert {k for k, r in local.items() if r.member_status == "TRADEOFF"} == {
+        (-62, -62, -125),
+        (62, 62, 125),
+    }
+    assert all(
+        (r.member_status == "STRICT_LOCAL") == (r.instant.strict and r.delivery.strict)
+        for r in side.values()
+    )
+    assert (
+        sum(
+            r.member_status == "STRICT_LOCAL"
+            for k, r in side.items()
+            if all(abs(x) != 62 for x in k)
+        )
+        == 0
+    )
+
+
+def test_member_loss_is_not_offset():
+    from scenesmith.scene_expert.slow_memory.opsd.c_members import change
+
+    a, b, d = map(h, "abd")
+    delta = change((a, b), (d,), (a,))
+    assert delta.consumed == (a,) and delta.lost == (b,) and delta.gained == (d,)
+    with pytest.raises(ValueError):
+        change((a, b), (b,), (b,))
+
+
+def _receiver_prefix():
+    import base64
+    import io
+    from pathlib import Path
+
+    from PIL import Image
+
+    pytest.importorskip("pydrake")
+    pytest.importorskip("tokenizers")
+    from control import c_receiver as rx
+    from scenesmith.scene_expert.qwen4.designer_intent import (
+        chat_template_kwargs_from_effort,
+    )
+
+    root = Path("tmp/local_only/qwen4-transfer/Qwen4-35B-A3B-FP8").resolve()
+    if not (root / "tokenizer-compat/tokenizer.json").is_file():
+        pytest.skip("no pinned local Qwen4 vocabulary")
+    renderer = rx.Renderer(root)
+    old, _, kw = synthetic_geometry(shell=True)
+    frame = edit(kw["binding"], boundary=h(rx.Taxonomy().boundary))
+    layout = edit(kw["layout"], frame_sha=frame.pin)
+    state = edit(kw["pre"], version=0)
+    catalog = [
+        {
+            "id": part.asset,
+            "name": part.asset,
+            "type": "FURNITURE",
+            "scale_factor": 1.0,
+            "dimensions": {"width": part.size[0], "depth": part.size[1], "height": 1.0},
+        }
+        for part in (layout.target, layout.required[0])
+    ]
+    prompt = "Arrange a seat and two lamps."
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": n, "parameters": {"type": "object", "properties": {}}},
+        }
+        for n in ("list_available_assets", "observe_scene", f.ADD)
+    ]
+    tools[-1]["function"]["parameters"] = {
+        "type": "object",
+        "properties": {
+            k: {"type": "string" if k == "asset_id" else "number"}
+            for k in ("asset_id", "x", "y", "yaw")
+        },
+        "required": ["asset_id", "x", "y"],
+    }
+    urls = []
+    for colour in ("black", "white"):
+        buf = io.BytesIO()
+        Image.new("RGB", (1536, 1536), colour).save(buf, format="PNG")
+        urls.append(rx.vision.PNG + base64.b64encode(buf.getvalue()).decode())
+    views = rx.vision.media(urls)
+    items = [{"role": "user", "content": prompt}]
+    text = "Observed."
+    for i, (name, result) in enumerate(
+        (
+            (
+                "list_available_assets",
+                raw({"success": True, "count": 2, "assets": catalog}).decode(),
+            ),
+            (
+                "observe_scene",
+                [
+                    *[{"type": "input_image", "image_url": u} for u in urls],
+                    {"type": "input_text", "text": text},
+                ],
+            ),
+        )
+    ):
+        items.extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": str(i),
+                    "name": name,
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": str(i), "output": result},
+            ]
+        )
+    records = {"1": {"views": views, "confirmation_sha256": digest(raw(text))}}
+    messages = rx.sdk.initial_messages(
+        "Designer", rx.vision.normalized(items, records, "1"), require_user=False
+    )
+    messages.append(rx.vision.carrier(urls))
+    settings = chat_template_kwargs_from_effort(
+        rx.contract.effort("furniture", "designer"), rx.contract.ALIAS
+    )
+    pending = rx._raw(
+        dict(model=rx.contract.ALIAS, messages=messages, tools=tools, **settings)
+    )
+    p = rx.Prefix(
+        prompt=prompt,
+        instructions="Designer",
+        items=raw(items),
+        tools=raw(tools),
+        pending=pending,
+        rendered_sha=digest(renderer.render(pending)),
+        catalog=raw(catalog),
+        state=state,
+        layout=layout,
+        frame=frame,
+        duties=("seat", "two lamps", "two lamps"),
+        menu=tuple((x, 2.0, 0.0) for x in (1.0, 3.0, 5.0, 0.9, 1.1)),
+        policy=h("public-policy"),
+        seed=17,
+        remaining=BUDGET,
+        equivalent=False,
+    )
+    return p, renderer, old, {**kw, "binding": frame, "pre": state, "layout": layout}
+
+
+def test_receiver_rehearsal(tmp_path):
+    import asyncio
+
+    from control import c_receiver as rx
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    p, renderer, old, kw = _receiver_prefix()
+    assert b"Reasoning effort is set to low." in renderer.render(p.pending)
+    wrong = json.loads(p.pending)
+    wrong["chat_template_kwargs"]["reasoning_effort"] = "high"
+    with pytest.raises(ValueError):
+        renderer.render(raw(wrong))
+    rx._corners([[0, 0], [6, 0], [6, 5], [0, 5]], p.layout.room)
+    for vertices in (
+        [[0, 0], [6, 0], [0, 5], [6, 5]],
+        [[0, 0], [6, 0], [6, 4], [0, 4]],
+    ):
+        with pytest.raises(ValueError):
+            rx._corners(vertices, p.layout.room)
+    d, r = assignment("D"), assignment("C")
+    window = co.donor_window(f.component(d, "synthetic"))
+    rev = review(window, h("parent"))
+    issued = rev.published + 1
+    bank = f.snapshot(window, rev, rev.pin)
+
+    def run(start, folder, recipient=r, pin=rev.pin):
+        folder.mkdir()
+        return asyncio.run(
+            rx.rehearse(
+                start, (d, recipient), window, rev, pin, issued, renderer, folder
+            )
+        )
+
+    root = tmp_path / "four"
+    report = run(p, root)
+    (root / "prepared.json").write_bytes(report.encode())
+    assert report.coverage == "HIT" and report.containment == (
+        (0, 1),
+        (2, 1),
+        (3, 1),
+        (4, 1),
+    )
+    assert (
+        report.text_lengths[2]
+        == report.text_lengths[3]
+        > report.text_lengths[1]
+        > report.text_lengths[0]
+    )
+    assert len(report.input_divergence) == 6 and report.sends == 0
+    assert (root / "N/pending.json").read_bytes() == p.pending
+    assert len(list(root.glob("*/session.db"))) == 4
+    reg = c.Registration.decode((root / "registration.json").read_bytes())
+    assert (
+        reg.pin == report.registration
+        and reg.source.domain == "synthetic"
+        and reg.fit is None
+    )
+    for i, k in enumerate(c.ARMS):
+        req = (root / k / "pending.json").read_bytes()
+        assert (
+            digest(req) == report.requests[i]
+            and digest(renderer.render(req)) == reg.sent[i]
+        )
+    assert (
+        run(edit(p, menu=(p.menu[0], p.menu[2])), tmp_path / "trade").containment == ()
+    )
+    redundant = run(edit(p, equivalent=True), tmp_path / "covered")
+    assert redundant.coverage == "REDUNDANT" and not redundant.requests
+    other = donor()
+    other_review = review(other, h("parent"))
+    fallback = asyncio.run(
+        rx.rehearse(
+            p,
+            (d, r),
+            other,
+            other_review,
+            other_review.pin,
+            issued,
+            renderer,
+            tmp_path / "miss",
+        )
+    )
+    assert fallback.coverage == "FALLBACK" and not fallback.requests
+    with pytest.raises(ValueError, match="synthetic donor"):
+        asyncio.run(
+            rx.rehearse(
+                p,
+                (d, r),
+                edit(window, source=f.component(d, "open")),
+                rev,
+                rev.pin,
+                issued,
+                renderer,
+                tmp_path / "forbidden",
+            )
+        )
+    with pytest.raises(FileExistsError):
+        asyncio.run(
+            rx.rehearse(p, (d, r), window, rev, rev.pin, issued, renderer, root)
+        )
+    drift = tmp_path / "drift"
+    drift.mkdir()
+    pins = iter([p.state.pin, h("drift")])
+    with pytest.raises(ValueError, match="inexact fork"):
+        asyncio.run(
+            rx._prepare(
+                p,
+                bank,
+                f.component(r, "synthetic"),
+                issued,
+                renderer,
+                drift,
+                lambda: next(pins),
+            )
+        )
+    assert not (drift / "registration.json").exists() and not (drift / "Z").exists()
+    with pytest.raises(ValueError):
+        run(p, tmp_path / "foreign", pin=h("stale"))
+    for field in ("parent", "component", "shell", "family"):
+        with pytest.raises(ValueError):
+            run(
+                p,
+                tmp_path / field,
+                edit(r, task=edit(r.task, **{field: getattr(d.task, field)})),
+            )
+    for k, bad in enumerate(
+        (
+            edit(p, rendered_sha=h("wrong")),
+            edit(p, duties=("seat",)),
+            edit(p, menu=((9.0, 1.0, 0.0), *p.menu)),
+            edit(p, state=edit(p.state, version=1)),
+            edit(p, frame=edit(p.frame, boundary=h("foreign"))),
+            edit(p, items=raw(json.loads(p.items) + json.loads(p.items)[-2:])),
+        )
+    ):
+        with pytest.raises(ValueError):
+            run(bad, tmp_path / f"bad{k}")
+    items = json.loads(p.items)
+    items[-1]["output"][:2] = reversed(items[-1]["output"][:2])
+    with pytest.raises(ValueError):
+        run(edit(p, items=raw(items)), tmp_path / "images")
+    # Feed synthetic sealed callbacks through the unchanged two-phase comparator.
+    arms = []
+    for i, a in enumerate(old.arms):
+        t = edit(
+            a.trace,
+            observation=reg.observations[0].pin,
+            immediate=edit(a.trace.immediate, version=1),
+            delivery=edit(a.trace.delivery, version=1),
+        )
+        assert t.action(reg.observations[0])
+        recorded = (root / a.arm / "pending.json").read_bytes()
+        arms.append(
+            edit(
+                a,
+                start=issued + i,
+                end=issued + i + 1,
+                pre=t.observation,
+                trace=t,
+                sent=renderer.render(recorded),
+            )
+        )
+    cal = c.Calibration(registration=reg, arms=tuple(arms), completed=issued + 4)
+    kw["records"] = tuple(
+        edit(
+            rec,
+            immediate=edit(rec.immediate, version=1),
+            delivery=edit(rec.delivery, version=1),
+        )
+        for rec in kw["records"]
+    )
+    measured = c.compare_geometry(cal, bank, renderer.encode, **kw)
+    assert (
+        measured.status == "STABLE_LOCAL"
+        and measured.official.verdict.status == "UNKNOWN"
+    )
+    (root / "synthetic_readback.json").write_bytes(measured.encode())
+    attached = rx.readback(report, p, cal, measured)
+    assert attached.strict_testable and attached.on_menu == (True, True, True, True)
+    assert (
+        attached.immediate == attached.delivery == "1111"
+        and attached.first_changed_fields[-1] == ("Z", "M", ("x",))
+    )
+    (root / "effect.json").write_bytes(attached.encode())
+    with pytest.raises(ValueError):
+        rx.readback(report, edit(p, seed=18), cal, measured)
+    with pytest.raises(ValueError):
+        c.compare_geometry(
+            edit(cal, arms=(edit(arms[0], cache=arms[1].cache), *arms[1:])),
+            bank,
+            renderer.encode,
+            **kw,
+        )
+
+
+def test_receiver_separate_permission(tmp_path):
+    """Ephemeral verifier unit vectors only. No files or real approvals are issued."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from control import c_receiver as rx
+
+    d, r = assignment("D"), assignment("C")
+
+    def source(a, case):
+        return edit(a, task=edit(a.task, namespace=rx.NAMESPACE, case=case))
+
+    order = rx.Order(
+        purpose="SR-20261217-BF16-F2/C-prepare-only/1",
+        assignments=(source(d, "108"), source(r, "105")),
+        window=h("test-window"),
+        review=h("test-review"),
+        bank=h("test-bank"),
+        audit=h("test-audit"),
+        prefix=h("test-prefix"),
+        assets=h("test-assets"),
+        files=h("test-files"),
+        room=h("test-room"),
+        issued=2,
+        expires=4,
+    )
+    test = Ed25519PrivateKey.generate()
+    public = test.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    def vector(value):
+        return test.sign(value.purpose.encode() + b"\0" + value.encode())
+
+    sig = vector(order)
+    rx.verify(rx.Order.decode(order.encode()), sig, public, 3)
+    for point in (1, 4, 5):
+        with pytest.raises(ValueError):
+            rx.verify(order, sig, public, point)
+    for name in (
+        "window",
+        "review",
+        "bank",
+        "prefix",
+        "assets",
+        "room",
+        "audit",
+        "files",
+    ):
+        with pytest.raises(ValueError):
+            rx.verify(edit(order, **{name: h("changed")}), sig, public, 3)
+    wrong = edit(order, assignments=(order.assignments[0], source(r, "146")))
+    with pytest.raises(ValueError):
+        rx.verify(wrong, vector(wrong), public, 3)
+    with pytest.raises(ValueError):
+        rx.verify(
+            order, test.sign(b"SceneRSI/cold.3/continue\0" + order.encode()), public, 3
+        )
+    rx.e.claim_once(tmp_path, order.prefix, order.pin)
+    with pytest.raises(FileExistsError):
+        rx.e.claim_once(tmp_path, order.prefix, order.pin)
