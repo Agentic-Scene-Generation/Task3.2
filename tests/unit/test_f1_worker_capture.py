@@ -18,9 +18,15 @@ def wire(value: object) -> bytes:
     return json.dumps(value).encode()
 
 
-def fixtures(fault: str = "") -> tuple:
+def fixtures(
+    fault: str = "",
+    *,
+    reg: gate.Registration | None = None,
+    wires: tuple[bytes, ...] = (),
+    tokenizer: gate.FrozenVocabulary | None = None,
+) -> tuple:
     """Build a new envelope and fresh pins, even for inconsistent independent sources."""
-    reg = registration()
+    reg = reg or registration()
     pre, scope = pin(80), pin(81)
     readers = (pin(82), pin(83))
     items = []
@@ -52,7 +58,11 @@ def fixtures(fault: str = "") -> tuple:
         ).encode()
         if bad("rewrite"):
             args["x"] = 1.8
-        call_id = "N" if bad("reuse") else arm
+        call_id = request
+        if bad("reuse"):
+            call_id = gate.Material.decode(items[0].material).draw.request
+        if bad("unbound_call"):
+            call_id = arm
         calls = [
             {
                 "id": call_id,
@@ -75,7 +85,11 @@ def fixtures(fault: str = "") -> tuple:
             request=pin(99) if bad("request") else request,
             sdk_reply=sdk,
             original=None if bad("null") else raw,
-            token_ids=() if bad("token") else tuple(raw),
+            token_ids=()
+            if bad("token")
+            else tokenizer.encode(raw.decode())
+            if tokenizer
+            else tuple(raw),
             captured_ns=2,
         )
         obj = f.Instance(
@@ -84,7 +98,9 @@ def fixtures(fault: str = "") -> tuple:
             matrix=tuple(float(k % 5 == 0) for k in range(16)),
             scale=1.0,
         )
-        snap = f.Snapshot(version=2, state=pin(89), objects=(obj,))
+        snap = f.Snapshot(
+            version=reg.target.scene_version + 1, state=pin(89), objects=(obj,)
+        )
         guards = f.Guards(
             collision=None, support=None, passage=None, quantity=None, constraints=None
         )
@@ -100,7 +116,11 @@ def fixtures(fault: str = "") -> tuple:
             for r in readers
         )
         outcome = f.Outcome(
-            state=snap.state, version=2, instances=snap.ids, pose=None, reads=readings
+            state=snap.state,
+            version=snap.version,
+            instances=snap.ids,
+            pose=None,
+            reads=readings,
         )
         results = wire(
             [
@@ -159,7 +179,7 @@ def fixtures(fault: str = "") -> tuple:
             session=pin(110 if bad("session") else 110 + i),
             rng=pin(120 + i),
             log=sha(cb.encode()),
-            sent=str(i + 10).encode(),
+            sent=wires[i] if wires else str(i + 10).encode(),
             trace=trace,
             cost=c.Budget(calls=1, tokens=100, milliseconds=2),
             missing=None,
@@ -175,7 +195,7 @@ def fixtures(fault: str = "") -> tuple:
     )
     vocab = Mock()
     vocab.encode.side_effect = lambda s: tuple(s.encode())
-    return manifest, reg, tuple(items), vocab
+    return manifest, reg, tuple(items), tokenizer or vocab
 
 
 def test_material_only() -> None:
@@ -201,6 +221,7 @@ def test_material_only() -> None:
         "null",
         "token",
         "call",
+        "unbound_call",
         "reuse",
         "missing",
         "chain",

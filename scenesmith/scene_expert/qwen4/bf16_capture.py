@@ -95,7 +95,7 @@ def _proposal(draw: Draw, trace: f.Trace, vocab: FrozenVocabulary) -> str:
         and call.get("type", "function") == "function"
         and call["function"]["name"] == f.ADD
         and type(call["id"]) is str
-        and call["id"]
+        and call["id"] == draw.request
         and calls == f._read_json(trace.proposal)
         and trace.proposal == trace.dispatch,
         "SDK dispatch mismatch",
