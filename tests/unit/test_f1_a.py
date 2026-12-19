@@ -420,6 +420,72 @@ def trial(
     )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cold_donor_never_credits_a_mixed_reply(reverse: bool) -> None:
+    """Read the original receipts but keep a mixed edit out of the D bank."""
+    window = donor()
+    tr = window.traces[0]
+    calls = json.loads(tr.proposal)
+    results = json.loads(tr.receipts)
+    calls.append(
+        {"id": "read", "function": {"name": "get_current_scene_state", "arguments": {}}}
+    )
+    results.append({"tool_call_id": "read", "output": "{}"})
+    if reverse:
+        calls.reverse()
+        results.reverse()
+    mixed = edit(tr, proposal=raw(calls), dispatch=raw(calls), receipts=raw(results))
+    assert mixed.action(window.observations[0]) is not None
+    invalid = edit(window, traces=(mixed,))
+    assert f.extract(invalid).rejected == ((0, "unattributed"),)
+    assert f.audit_use(invalid).status == "NO_EVENT"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("list_available_assets", f.ADD),
+        (f.ADD, "get_current_scene_state"),
+        (f.ADD, "move_furniture_tool"),
+    ],
+)
+def test_cold_rejects_mixed_edit_before_any_callback(tmp_path, first, second) -> None:
+    """Keep the first attempt but dispatch no part of an invalid tool batch."""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    from agents import FunctionTool
+
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    async def unexpected(ctx, args):
+        pytest.fail("invalid batch reached a tool")
+
+    plan, _, _ = cold_fixtures()
+    capture = e.ColdCapture(plan, tmp_path, time.time_ns() + 60 * 10**9, rehearsal=True)
+    capture.requests.add("active")
+    capture.active = SimpleNamespace(
+        started={"one", "two"},
+        calls={"one": (first, "{}"), "two": (second, "{}")},
+        previous=h("mixed"),
+    )
+    for cid, name in (("one", first), ("two", second)):
+        tool = FunctionTool(
+            name=name,
+            description="Synthetic callback",
+            params_json_schema={"type": "object", "properties": {}},
+            on_invoke_tool=unexpected,
+        )
+        wrapped = capture.watch(tool)
+        with pytest.raises(ValueError, match="D mutation must be the only call"):
+            asyncio.run(wrapped.on_invoke_tool(SimpleNamespace(tool_call_id=cid), "{}"))
+    assert not capture.calls and not tuple(tmp_path.glob("*.callback"))
+    attempt = json.loads((tmp_path / "attempt.json").read_bytes())
+    assert attempt["turn"] == 0 and attempt["reason"] == "REJECTED"
+    assert attempt["response_sha256"] == h("mixed")
+
+
 def test_donor_credit() -> None:
     w = donor()
     t = w.traces[0]
@@ -4242,7 +4308,7 @@ def interval_matrix(root):
             for k in ("partial", "reordered", "edited", "false_list")
         ),
         ("first_failed", "new_view", "list look fail look add", unknown, unknown),
-        ("mixed", "base", "list look add+list", unknown, unknown),
+        ("mixed", "base", "list look add+list", None, "INCOMPLETE"),
         ("different_view", "new_view", "list look look add", unknown, "CHANGED"),
         ("finish", "base", "list look", unknown, "ENDED"),
         ("exhaust", "base", "list look look look look look", None, "BUDGET"),
@@ -4266,6 +4332,13 @@ def interval_matrix(root):
                 official=None, parallel=interrupted["status"], error=type(err).__name__
             )
             assert not (private / "window.json").exists()
+            if name == "mixed":
+                # The sealed attempt consumes this reply, but neither tool ran.
+                assert "D mutation must be the only call" in str(err)
+                assert interrupted["version"] == 0 and interrupted["callbacks"] == []
+                assert interrupted["attempt"]["turn"] == 2
+                assert interrupted["attempt"]["reason"] == "REJECTED"
+                assert not tuple(private.glob("2.*.callback"))
             if diag == "BLIND_WRITE":
                 assert (
                     interrupted["version"] == 0

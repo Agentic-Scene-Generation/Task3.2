@@ -1182,6 +1182,14 @@ class ColdCapture:
                 self.active is not None and cid in self.active.started,
                 "foreign callback",
             )
+            from ...group_accounting import MUTATIONS
+
+            # Inspect the complete SDK batch before dispatching even its first read.
+            # A rejected write still consumes the first attempt at the D boundary.
+            calls = self.active.calls
+            if len(calls) > 1 and any(name in MUTATIONS for name, _ in calls.values()):
+                self.record_attempt("REJECTED", self.active.previous)
+                raise ValueError("D mutation must be the only call")
             row = {
                 "id": cid,
                 "type": "function",
@@ -1190,7 +1198,6 @@ class ColdCapture:
             self._save(
                 f"{len(self.requests) - 1}.{len(self.calls)}.callback", _wire(row)
             )
-            from ...group_accounting import MUTATIONS
 
             self.calls.append(row)
             if tool.name in MUTATIONS:

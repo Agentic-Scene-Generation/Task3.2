@@ -86,6 +86,24 @@ class ExpandedScope(f.F1):
     pixels_sha: Hash
 
 
+def _native_prefix(p, wire: bytes, tools: Hash, images: tuple[Hash, Hash]) -> codec.FrozenSource:
+    """Retain one history record per original reply on the extended C path only."""
+    from control import c_receiver as rx
+
+    if isinstance(p, rx.ReadPrefix):
+        capture = native_history.InitialInput(
+            wire, tools, images, reads=p.reads, items=p.items, catalog=p.catalog,
+            state=p.state.state, instructions=p.instructions, pending=p.pending,
+        )
+        count = len(p.reads.turns)
+    else:
+        capture = native_history.NativeInput(wire, tools, images)
+        count = 2
+    native, events = capture.project(b"", b"")
+    check(len(events) == count and p.state.version == 0, "native prefix drift")
+    return native
+
+
 def reconstruct(
     root: Path,
     prefix: bytes,
@@ -102,7 +120,7 @@ def reconstruct(
         (root / "tokenizer-compat/chat_template.jinja").read_bytes()
     )
     renderer = rx.Renderer(root)
-    p = rx.Prefix.decode(prefix)
+    p = rx.decode_prefix(prefix)
     items = f._read_json(p.items)
     observed, _ = rx.observe(p, items)
     check(digest(renderer.render(p.pending)) == p.rendered_sha, "history render drift")
@@ -157,14 +175,10 @@ def reconstruct(
     native = None
     initial, registry = p.state, observed.registry
     if len(order) == 13:
-        native, events = native_history.NativeInput(
-            wire=wire, schema_sha=receiver.tools, images=observed.pre.images
-        ).project(b"", b"")
+        native = _native_prefix(p, wire, receiver.tools, observed.pre.images)
         registry = f.Registry.decode(native.registry)
         check(
-            len(events) == 2
-            and p.state.version == 0
-            and registry.version == 1
+            registry.version == 1
             and registry.available_assets == observed.registry.available_assets,
             "native prefix drift",
         )

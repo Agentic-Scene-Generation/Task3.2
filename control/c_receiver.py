@@ -21,6 +21,7 @@ from scenesmith.scene_expert.qwen4 import binding_v2 as codec
 from scenesmith.scene_expert.qwen4 import contract
 from scenesmith.scene_expert.qwen4 import designer_intent as intent
 from scenesmith.scene_expert.qwen4 import designer_session as sdk
+from scenesmith.scene_expert.qwen4 import native_history
 from scenesmith.scene_expert.qwen4 import observation as vision
 from scenesmith.scene_expert.slow_memory.opsd import calibration_v2 as c
 from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
@@ -58,6 +59,18 @@ class Prefix(f.F1):
     seed: Nat
     remaining: c.Budget
     equivalent: bool
+
+
+class ReadPrefix(Prefix):
+    """An initial C prefix with per-answer records under the same external pin."""
+
+    reads: native_history.InitialReads
+
+
+def decode_prefix(raw: bytes) -> Prefix:
+    """Never retry a malformed extended prefix as an ordinary flat history."""
+    kind = ReadPrefix if "reads" in f._read_json(raw) else Prefix
+    return kind.decode(raw)
 
 
 class Order(f.F1):
@@ -105,7 +118,7 @@ def _raw(x: object) -> bytes:
 
 
 def _history(p: Prefix, items: list) -> tuple[list, list]:
-    """Require one live, untrimmed observe callback, after the public catalog."""
+    """Require a live observation and a public catalog at the initial floor."""
     check(
         items
         and items[0].get("role") == "user"
@@ -114,6 +127,12 @@ def _history(p: Prefix, items: list) -> tuple[list, list]:
         and p.prompt in items[0]["content"],
         "unbound task",
     )
+    if isinstance(p, ReadPrefix):
+        check(p.state.version == 0 and p.reads.pending_sha256 == digest(p.pending)
+              and _raw(items) == _raw(f._read_json(p.items)), "different initial state or items")
+        messages, media, _, _ = p.reads.rebuild(p.instructions, p.items, p.catalog, p.state.state)
+        check(_raw(messages) == _raw(f._read_json(p.pending)["messages"]), "visible prefix drift")
+        return messages, media
     calls = {}
     outputs = {}
     # This first version cannot certify an earlier mutation or a skipped observation.
@@ -239,6 +258,29 @@ def duty_table(p: Prefix, catalog: dict) -> tuple[tuple[str, str, int, str], ...
     return tuple(result)
 
 
+def _has_guidance(messages: list[dict], kind: api.Kind) -> bool:
+    """Match whole, literal guidance within each decoded chat text part.
+
+    Tool results, arguments and metadata are data, not prior advice. The
+    separate rendered-wire guard still rejects reserved bytes in any role.
+    """
+    markers = (c.PROGRAM.decode().strip(), api.visible(kind).decode())
+    for message in messages:
+        if message["role"] not in ("system", "user", "assistant"):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            content = [content]
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                part = part.get("text")
+            if isinstance(part, str) and any(marker in part for marker in markers):
+                return True
+    return False
+
+
 def observe(
     p: Prefix, items: list
 ) -> tuple[f.Observation, tuple[tuple[Hash, ...], ...]]:
@@ -353,11 +395,7 @@ def observe(
         pending=True,
         current=s.version,
         required_observation=False,
-        program_equivalent=p.equivalent
-        or any(
-            text.decode().strip() in _raw(messages).decode()
-            for text in (c.PROGRAM, api.visible(rule.kind))
-        ),
+        program_equivalent=p.equivalent or _has_guidance(messages, rule.kind),
     )
     p.frame.verify(layout, obs)
     c._project(s, layout, None, p.frame)
@@ -734,7 +772,7 @@ async def receive(tree: Path, vocabulary: Path) -> Prepared:
     audit.pure(
         {d.task.raw_row, d.task.component, event.pre.policy_sha, event.proposal_sha}
     )
-    p = Prefix.decode(e._pinned(private / "C_PREFIX.json", order.prefix))
+    p = decode_prefix(e._pinned(private / "C_PREFIX.json", order.prefix))
     check(
         digest(prompts[d.pin].encode()) == event.pre.prompt_sha
         and p.prompt == prompts[r.pin]

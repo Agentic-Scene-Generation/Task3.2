@@ -707,6 +707,11 @@ def extract(window: Window) -> Extraction:
         if not obs.eligible or obs != locked:
             rejected.append((k, "ineligible"))
             continue
+        # A historical D packet may contain a real ADD beside a state read.
+        # Preserve its attempted duty, but never credit it as a standalone action.
+        if window.source.purpose == "D" and len(calls) != 1:
+            rejected.append((k, "unattributed"))
+            continue
         action = t.action(obs)
         if action is None:
             rejected.append((k, "unattributed"))

@@ -8,6 +8,9 @@ import json
 import math
 import re
 
+from typing import Literal
+
+from .add_gate import Pin, StrictRecord
 from . import binding_v2 as b
 from .contract import digest, require, sha
 from .designer_reply import ADD, TERMINAL, Choice, FullReply, audit_attempt, choose
@@ -218,6 +221,165 @@ class NativeInput:
                                control, card, b""), tuple(history), replay)
 
 
+@dataclass(frozen=True)
+class ReadTurn:
+    """One independently sealed reply and the next binding's ordered results hash."""
+
+    position: int
+    decision_id: str
+    turn: int
+    request_id: str
+    response_sha256: Pin
+    previous_response_sha256: Pin | None
+    results_sha256: Pin
+    raw: bytes
+
+
+class InitialReads(StrictRecord):
+    """Signed as part of the C prefix. No inference of answer boundaries from SDK rows."""
+
+    protocol: Literal["scenersi.initial-reads.v1"]
+    decision_id: str
+    items_sha256: Pin
+    pending_sha256: Pin
+    turns: tuple[ReadTurn, ...]
+    observation: bytes  # unmodified designer_context.observation
+
+    def rebuild(self, instructions: str, items: bytes, catalog: bytes, state: str) -> tuple:
+        """Reconcile raw answers, SDK callbacks and the observation of the untouched floor."""
+        from . import designer_session as sdk, observation as vision
+        from .designer_feedback import _hash, validated_batch
+
+        require(re.fullmatch("[0-9a-f]{64}", state) and self.decision_id.strip() and 1 <= len(self.turns) <= 2
+                and sha(items) == self.items_sha256, "unbound initial reads")
+        events = json.loads(items, object_pairs_hook=_unique)
+        assets = json.loads(catalog, object_pairs_hook=_unique)
+        require(isinstance(events, list) and events and isinstance(assets, list), "initial inputs")
+        names = tuple(row["id"] for row in assets)
+        require(len(names) == len(set(names)) >= 2
+                and all(isinstance(n, str) and n for n in names), "asset inventory")
+        initial = events[0]
+        require(initial.get("role") == "user" and isinstance(initial["content"], str), "task")
+        expected = sdk.initial_messages(instructions, [initial])
+        observation = json.loads(self.observation, object_pairs_hook=_unique)
+        seen, requests, used = set(), set(), set()
+        previous, live = None, None
+        history = []
+        cursor = 1
+        for turn, ref in enumerate(self.turns):
+            require(ref.decision_id == self.decision_id and ref.turn == turn
+                    and ref.position == len(expected), "foreign answer position")
+            require(re.fullmatch("[0-9a-f]{32}", ref.request_id) and ref.request_id not in requests
+                    and ref.previous_response_sha256 == previous
+                    and sha(ref.raw) == ref.response_sha256, "broken response chain")
+            requests.add(ref.request_id)
+            previous = ref.response_sha256
+            (choice,) = json.loads(ref.raw, object_pairs_hook=_unique)["choices"]
+            msg = choice["message"]
+            require(choice["finish_reason"] == "tool_calls" and "content" in msg
+                    and msg["content"] in (None, "") and "<|" not in json.dumps(msg)
+                    and not set(msg) - {"role", "content", "tool_calls", "reasoning_content"},
+                    "non-tool reply")
+            position = len(expected)
+            calls = validated_batch(msg, set(CALLS), seen, position)
+            order = tuple(name for _, name, _ in calls)
+            require(order in (CALLS, CALLS[::-1], CALLS[:1], CALLS[1:])
+                    and not used.intersection(order) and live is None, "invalid read order")
+            used.update(order)
+            if "reasoning_content" in msg:
+                text = msg["reasoning_content"]
+                require(text and text == text.strip() and cursor < len(events)
+                        and events[cursor].get("type") == "reasoning", "reasoning mismatch")
+                cursor += 1
+            expected.append(vision.echo(msg))
+            require(cursor + 2 * len(calls) <= len(events), "incomplete batch")
+            for cid, name, args in calls:
+                call = events[cursor]
+                require(call["type"] == "function_call" and call["call_id"] == cid
+                        and call["name"] == name and call["arguments"] == args
+                        and _arguments(args) == {}, "call boundary or arguments")
+                cursor += 1
+            outputs = []
+            frames = ()
+            for cid, name, _ in calls:
+                result = events[cursor]
+                cursor += 1
+                require(result["type"] == "function_call_output" and result["call_id"] == cid,
+                        "callback order")
+                value = result["output"]
+                if name == CALLS[0]:
+                    data = _arguments(value)
+                    require(data["success"] is True and type(data["count"]) is int
+                            and data["count"] == len(names) and digest(data["assets"]) == digest(assets),
+                            "wrong catalog")
+                else:
+                    first, second, confirmation = value
+                    urls = [first["image_url"], second["image_url"]]
+                    media = vision.media(urls)
+                    frames = tuple(row["sha256"] for row in media)
+                    value = confirmation["text"]
+                    live = cid
+                    observed = observation["observed_ns"]
+                    require(type(observed) is int and observed > 0 and digest(observation) == digest(dict(
+                        position=position, decision_id=self.decision_id, request_id=ref.request_id,
+                        turn=turn, response_sha256=previous, call_id=cid, observed_ns=observed,
+                        scene_sha256=state, views=media, confirmation_sha256=_hash(value),
+                    )), "foreign or stale observation")
+                require(isinstance(value, str) and value.strip() and "<|" not in value, "result text")
+                outputs.append((cid, value))
+                expected.append(dict(role="tool", tool_call_id=cid, content=value))
+            require(_hash(outputs) == ref.results_sha256, "unbound batch results")
+            history.append((previous, ref.results_sha256, digest(frames)))
+        require(cursor == len(events) and live is not None, "missing observation or extra item")
+        require(CALLS[0] in used or catalog.decode() in initial["content"]
+                or catalog.decode() in instructions, "no inline catalog")
+        normalized = vision.normalized(events, {live: observation}, live, allow_trim=False)
+        actual = sdk.initial_messages(instructions, normalized, require_user=False)
+        require(_hash(expected) == _hash(actual), "SDK projection drift")
+        actual.append(vision.carrier(urls))
+        return actual, media, tuple(history), names
+
+
+@dataclass(frozen=True, kw_only=True)
+class InitialInput(NativeInput):
+    """Opt-in prefix only. History has one entry per answer, never one per tool."""
+
+    reads: InitialReads
+    items: bytes
+    catalog: bytes
+    state: str
+    instructions: str
+    pending: bytes
+
+    def _project(self, control: bytes, card: bytes, *, observe: bool = False) -> tuple:
+        require(not observe and self.ledger is None and self.journal is None, "mixed history")
+        body = json.loads(self.wire, object_pairs_hook=_unique)
+        tools = json.dumps(body["tools"], ensure_ascii=False).encode()
+        enabled = tuple(t["function"]["name"] for t in body["tools"])
+        require(sha(tools) == self.schema_sha and len(enabled) == len(set(enabled)) == 13
+                and {ADD, *CALLS} <= set(enabled), "schema drift")
+        messages, media, history, names = self.reads.rebuild(
+            self.instructions, self.items, self.catalog, self.state
+        )
+        pending = json.loads(self.pending, object_pairs_hook=_unique)
+        require(sha(self.pending) == self.reads.pending_sha256
+                and json.dumps(pending["messages"]) == json.dumps(messages)
+                and json.dumps(pending["tools"], ensure_ascii=False).encode() == tools, "pending request drift")
+        require(set(body) == {"messages", "tools"} and json.dumps(body["messages"]) == json.dumps(messages)
+                and tuple(row["sha256"] for row in media) == self.images, "native history drift")
+        for m in messages:
+            for call in m.get("tool_calls", ()):
+                fn = call["function"]
+                fn["arguments"] = _arguments(fn["arguments"])
+        images = tuple(base64.b64decode(part["image_url"]["url"].split(",", 1)[1], validate=True)
+                       for part in messages[-1]["content"])
+        messages[-1]["content"] = [{"type": "text", "text": ""}, {"type": "image"}, {"type": "image"}]
+        roster = dict(protocol="scenersi.f1.v2", version=1, status="success", available_assets=names)
+        source = b.FrozenSource(json.dumps(messages).encode(), tools, images,
+                                json.dumps(roster, separators=(",", ":")).encode(), control, card, b"")
+        return source, history, None
+
+
 def receipt_ranges(vocab: b.FrozenVocabulary, view: b.Expansion, source: b.FrozenSource) -> list:
     """Bind ordered tool results to byte and unpadded token intervals."""
     marker = b"<|im_start|>tool\n"
@@ -263,6 +425,11 @@ class NativeReply(FullReply):
 
     def pin(self) -> str:
         require(self.capture is not None, "missing wire")
+        if isinstance(self.capture, InitialInput):
+            require(self.capture.ledger is None and self.capture.journal is None, "mixed history")
+            return digest([self.capture.reads.protocol, super().pin(), sha(self.capture.wire),
+                           self.capture.schema_sha, self.capture.images, self.capture.state,
+                           sha(self.capture.catalog), sha(self.capture.reads.model_dump_json().encode())])
         if self.capture.journal is not None:
             require(self.capture.ledger is not None, "missing native ledger")
             return digest(["synthetic-native-replay-v1", super().pin(), sha(self.capture.wire),
