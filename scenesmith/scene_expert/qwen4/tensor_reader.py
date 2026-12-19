@@ -16,6 +16,7 @@ from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
 from .tensor_recorder import Recorder, Slot
 from .designer_reply import FullReply
+from .native_history import Execution, NativeReply
 
 
 @dataclass(frozen=True)
@@ -150,7 +151,9 @@ class TensorReader:
     """Single-session synthetic reader. Inject an eval-only module with head and new_cache."""
 
     def __init__(self, root: Path, model: nn.Module, recorder: Recorder,
-                 card: bytes, slot: Slot | FullReply) -> None:
+                 card: bytes, slot: Slot | FullReply, *,
+                 execution: Callable[[ro.Draw], Execution] | None = None) -> None:
+        self.execution = execution
         self.root, self.model, self.recorder = root, model, recorder
         self.card, self.slot = b.card_bytes(card), slot
         self.vocab = b.FrozenVocabulary(root)
@@ -197,7 +200,11 @@ class TensorReader:
         """Use only the registered sampling policy, never fall back to a scaffold."""
         if isinstance(self.slot, FullReply):
             require(sampling == self.slot.pin(), "full sampling policy")
-            return self._complete(prompt, limit)
+            draw = self._complete(prompt, limit)
+            if isinstance(self.slot, NativeReply) and self.slot.capture.ledger is not None:
+                require(self.execution is not None, "missing executed action")
+                self.recorder.executed(self.execution(draw))
+            return draw
         prefix = self.vocab.encode(self.slot.prefix.decode())
         require(sampling == self.slot.pin() and len(prefix) < limit, "sampling policy")
         inputs = materialize(self.root, self.vocab, prompt, b"", prefix, draw=True)

@@ -1,10 +1,11 @@
-"""Offline adapter for one native Designer list/observe turn and a bounded CPU decoder."""
+"""Offline projection and execution checks for a controlled native Designer visit."""
 from __future__ import annotations
 
 import base64
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
+import math
 import re
 
 from . import binding_v2 as b
@@ -21,6 +22,65 @@ def _unique(items: list[tuple]) -> dict:
     require(len(data) == len(items), "duplicate JSON key")
     return data
 
+@dataclass(frozen=True)
+class ToolEvent:
+    """Callback provenance captured outside the next request, including actual arguments."""
+
+    turn_sha: str
+    result_sha: str
+    arguments: str
+    version: int
+    images: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VisitLedger:
+    """The fixed initial messages and append-only events visible at this request."""
+
+    initial_sha: str
+    events: tuple[ToolEvent, ...]
+
+
+def _arguments(raw: str) -> dict:
+    require(isinstance(raw, str), "native arguments")
+    value = json.loads(raw, object_pairs_hook=_unique)
+    require(type(value) is dict, "argument object")
+    return value
+
+
+def _number(value: object) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _placement(args: dict, actual: str, response: str, names: tuple[str, ...]) -> None:
+    """Check the invoked arguments as well as the pose reported by the offline executor."""
+    require(set(args) == {"asset_id", "x", "y", "yaw"} and args["asset_id"] in names
+            and all(_number(args[key]) for key in ("x", "y", "yaw")), "placement arguments")
+    require(digest(args) == digest(_arguments(actual)), "executor rewrite")
+    result = _arguments(response)
+    require(result.get("success") is True and result.get("asset_id") == args["asset_id"]
+            and isinstance(result.get("object_id"), str) and result["object_id"], "placement result")
+    position, rotation = result.get("position"), result.get("rotation")
+    require(isinstance(position, dict) and isinstance(rotation, dict), "executed pose")
+    values = (position.get("x"), position.get("y"), rotation.get("yaw"))
+    require(all(map(_number, values)) and values == (args["x"], args["y"], args["yaw"]),
+            "executed pose")
+
+
+@dataclass(frozen=True)
+class Execution:
+    """Raw offline invocation/result independently tied to one sampled reply."""
+    draw_pin: str
+    arguments: str
+    result: str
+
+    def check(self, pin: str, raw: bytes, names: tuple[str, ...]) -> None:
+        require(self.draw_pin == pin, "execution binding")
+        # Only reached after the decoder's full SINGLE_ADD parse and sample receipt.
+        fields = re.findall(rb"<parameter=(asset_id|x|y|yaw)>\n([^<>\n]+)\n</parameter>", raw)
+        args = {k.decode(): v.decode() if k == b"asset_id" else json.loads(v) for k,v in fields}
+        _placement(args, self.arguments, self.result, names)
+
 
 @dataclass(frozen=True)
 class NativeInput:
@@ -30,38 +90,75 @@ class NativeInput:
     schema_sha: str
     images: tuple[str, str]
 
+    ledger: VisitLedger | None = None
+
     def project(self, control: bytes, card: bytes) -> tuple[b.FrozenSource, tuple]:
         """Convert string arguments and image URLs only at the template boundary."""
         body = json.loads(self.wire, object_pairs_hook=_unique)
         tools, messages = body["tools"], body["messages"]
         encoded_tools = json.dumps(tools, ensure_ascii=False).encode()
         require(sha(encoded_tools) == self.schema_sha and len(tools) == 13, "schema drift")
-        require([m["role"] for m in messages] ==
-                ["system", "user", "assistant", "tool", "assistant", "tool", "user"], "history order")
+        require(len(messages) >= 7 and len(messages) % 2 == 1 and
+                [m.get("role") for m in messages] == ["system", "user"] +
+                ["assistant", "tool"] * ((len(messages)-3)//2) + ["user"], "history order")
         require(all(isinstance(m["content"], str) for m in messages[:2]), "initial messages")
+        ledger = self.ledger
+        count = (len(messages)-3)//2
+        if ledger is None:
+            require(count == 2, "missing visit ledger")
+        else:
+            require(ledger.initial_sha == digest(messages[:2]) and len(ledger.events) == count,
+                    "history prefix")
         ids = set()
+        version = 1
+        last_observation = None
         history = []
-        for i, expected in enumerate(CALLS):
+        names = ()
+        for i in range(count):
             turn, result = messages[2 + 2*i:4 + 2*i]
             require(turn.get("content") in (None, "") and len(turn["tool_calls"]) == 1,
                     "history call")
             call, = turn["tool_calls"]
-            fn = call["function"]
-            cid = call["id"]
-            require(isinstance(cid, str) and cid and cid not in ids
-                    and result["tool_call_id"] == cid and call["type"] == "function"
-                    and fn["name"] == expected, "call linkage")
+            fn, cid = call["function"], call["id"]
+            name = fn["name"]
+            require(isinstance(cid, str) and cid and cid not in ids and result["tool_call_id"] == cid
+                    and call["type"] == "function" and (i != 0 or name == CALLS[0]), "call linkage")
             ids.add(cid)
-            require(isinstance(fn["arguments"], str) and json.loads(fn["arguments"]) == {},
-                    "native arguments")
-            require(isinstance(result["content"], str) and result["content"].strip(), "empty result")
-            history.append((digest(call), digest(result), digest(self.images) if i else digest([])))
-            fn["arguments"] = {}  # Original argument spelling remains in wire and receipt.
-        registry = json.loads(messages[3]["content"], object_pairs_hook=_unique)
-        names = [a["id"] for a in registry["assets"]]
-        require(registry["success"] is True and registry["count"] == len(names) >= 2
-                and len(set(names)) == len(names) and all(isinstance(n, str) and n for n in names),
-                "asset result")
+            require(name in (*CALLS, ADD), "unsupported historical tool")
+            args = _arguments(fn["arguments"])
+            content = result["content"]
+            require(isinstance(content, str) and content.strip(), "empty result")
+            require("<|" not in json.dumps([turn, result], ensure_ascii=False), "reserved marker")
+            frames = ()
+            event = ledger.events[i] if ledger else None
+            if event:
+                require(event.turn_sha == digest(turn) and event.result_sha == digest(result),
+                        "callback binding")
+                require(type(event.version) is int, "callback version")
+            if name == CALLS[0]:
+                require(i == 0 and args == {}, "catalog call")
+                registry = _arguments(content)
+                names = tuple(a["id"] for a in registry["assets"])
+                require(registry["success"] is True and type(registry["count"]) is int
+                        and registry["count"] == len(names) >= 2 and len(set(names)) == len(names)
+                        and all(isinstance(n, str) and n for n in names), "asset result")
+            elif name == CALLS[1]:
+                require(args == {} and names, "observe call")
+                frames = event.images if event else self.images
+                require(len(frames) == 2 and len(set(frames)) == 2
+                        and all(re.fullmatch("[0-9a-f]{64}", h) for h in frames), "frame pair")
+                last_observation = version
+            else:
+                require(event is not None and last_observation == version, "unobserved placement")
+                _placement(args, event.arguments, content, names)
+                version += 1
+            if event:
+                require(event.version == version and event.images == frames, "callback version")
+                if name != ADD:
+                    require(_arguments(event.arguments) == args, "executor rewrite")
+            history.append((digest(call), digest(result), digest(frames)))
+            fn["arguments"] = args
+        require(name == CALLS[1] and frames == self.images, "missing or stale observation")
         parts = messages[-1]["content"]
         require(len(parts) == 2 and all(p["type"] == "image_url" for p in parts), "image order")
         images = []
@@ -74,28 +171,29 @@ class NativeInput:
         require(tuple(map(sha, images)) == self.images and len(set(self.images)) == 2, "image drift")
         messages[-1]["content"] = [{"type": "text", "text": ""}, {"type": "image"}, {"type": "image"}]
         # The old observation type needs a sidecar. Never substitute it for either visible receipt.
-        roster = dict(protocol="scenersi.f1.v2", version=1, status="success", available_assets=names)
+        roster = dict(protocol="scenersi.f1.v2", version=version, status="success", available_assets=names)
         return (b.FrozenSource(json.dumps(messages).encode(), encoded_tools, tuple(images),
                                json.dumps(roster, separators=(",", ":")).encode(),
                                control, card, b""), tuple(history))
 
 
 def receipt_ranges(vocab: b.FrozenVocabulary, view: b.Expansion, source: b.FrozenSource) -> list:
-    """Map both visible tool result byte intervals to actual prompt token intervals."""
-    messages = json.loads(source.messages)
+    """Bind ordered tool results to byte and unpadded token intervals."""
+    marker = b"<|im_start|>tool\n"
+    starts = [m.end() for m in re.finditer(re.escape(marker), view.wire)]
+    returns = [m for m in json.loads(source.messages) if m["role"] == "tool"]
+    require(len(starts) == len(returns), "tool segment count")
     results = []
-    for pos in (3, 5):
-        value = messages[pos]["content"].encode()
-        marker = b"<|im_start|>tool\n"
-        needle = marker + value + b"\n<|im_end|>"
-        require(view.wire.count(needle) == 1, "result visibility")
-        left = view.wire.index(needle) + len(marker)
+    for left, reply in zip(starts, returns, strict=True):
+        value = reply["content"].encode()
         end = left + len(value)
+        require(view.wire[left:].startswith(value + b"\n<|im_end|>"), "result visibility")
         prefix = vocab.encode(view.wire[:left].decode())
         ids = vocab.encode(value.decode())
-        require(prefix + ids + vocab.encode(view.wire[end:].decode()) == vocab.encode(view.wire.decode())
-                and len(prefix) + len(ids) < view.views[0].start, "result token boundary")
-        results.append((messages[pos]["tool_call_id"], left, end, len(prefix), len(prefix) + len(ids)))
+        right = len(prefix) + len(ids)
+        require(view.prompt[:right] == prefix + ids and right < view.views[0].start
+                and vocab.decode(view.prompt[len(prefix):right]) == value, "result token boundary")
+        results.append((reply["tool_call_id"], left, end, len(prefix), right))
     return results
 
 
@@ -124,6 +222,9 @@ class NativeReply(FullReply):
 
     def pin(self) -> str:
         require(self.capture is not None, "missing wire")
+        if self.capture.ledger is not None:
+            return digest(["synthetic-visit-v2", super().pin(), sha(self.capture.wire),
+                           self.capture.schema_sha, self.capture.images, asdict(self.capture.ledger)])
         return digest(["synthetic-native-v1", super().pin(), sha(self.capture.wire),
                        self.capture.schema_sha, self.capture.images])
 

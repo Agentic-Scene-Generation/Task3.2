@@ -9,7 +9,7 @@ import os
 import random
 import sqlite3
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ import numpy as np
 from . import bf16_readonly as ro, bf16_runtime as rt, binding_v2 as b
 from .contract import digest, require, sha
 from .designer_reply import Decoder, FullReply
-from .native_history import NativeReply
+from .native_history import Execution, NativeReply
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,8 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                "kind TEXT, pin TEXT, raw TEXT, pid INTEGER)")
     key = plan.key()
     owner = False
+    needs_execution = isinstance(slot, NativeReply) and slot.capture is not None and slot.capture.ledger is not None
+    executed = False
     drawn = None
     decoder = None
     caches: set[str] = set()
@@ -159,6 +161,20 @@ def _serve(pipe: Connection, path: Path, root: Path, plan: ro.Reservation,
                     save(read.sample, "sample", read.pin(), sha(raw))
                 pipe.send(drawn)
                 continue
+            if op == "executed":
+                receipt, = args
+                require(needs_execution and not executed and drawn is not None
+                        and isinstance(receipt, Execution), "unexpected execution")
+                try:
+                    receipt.check(drawn.pin(), drawn.raw, names)
+                    executed = True
+                finally:
+                    body = [asdict(receipt), executed]
+                    with db:
+                        save(drawn.request + "-execution", "execution", digest(body), json.dumps(body))
+                pipe.send(True)
+                continue
+            require(not needs_execution or executed, "missing executed action")
             require(op == "score" and drawn is not None and step < len(modes), "unexpected tap")
             meta, blobs = args
             arm, mode = modes[step]
@@ -232,6 +248,10 @@ class Recorder:
              prefix: tuple[int, ...], blobs: tuple[bytes, ...]) -> ro.Draw:
         """Sample only after receiving the unmodified head output."""
         return self._rpc("draw", prompt, view, cache, prefix, blobs)
+
+    def executed(self, receipt: Execution) -> None:
+        """Verify one callback against the recorded, unchanged single ADD before scoring."""
+        require(self._rpc("executed", receipt) is True, "execution receipt")
 
     def score(self, meta: ro.Reading, blobs: tuple[bytes, ...]) -> None:
         """Wait for durable raw evidence before returning from the output hook."""
