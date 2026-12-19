@@ -63,7 +63,7 @@ class Duty(f.F1):
         )
 
 
-class Site(f.F1):
+class SiteBase(f.F1):
     """The outer input pin commits to this record before a model sees any request."""
 
     purpose: Literal["D_candidate_only"]
@@ -81,7 +81,6 @@ class Site(f.F1):
     room: dict
     room_matrices: dict[str, list[float]] | None = None
     config: dict
-    duty: Duty
     preview: dict | None = None
 
     def valid_ports(self) -> bool:
@@ -93,6 +92,14 @@ class Site(f.F1):
             and 1024 <= self.service_port <= 65535
             and self.service_port != int(match[1])
         )
+
+
+class Site(SiteBase):
+    duty: Duty
+
+
+class OriginSite(SiteBase):
+    duty: dict
 
 
 def poses(raw: bytes) -> dict[str, f.Measured]:
@@ -139,14 +146,32 @@ def validate_site(plan: e.ColdPlan, description: str, data: bytes) -> Site:
     )
     payload = f._read_json(data)
     raw = payload["visit"].encode()
+    origin = plan.schema_id == "scenersi.f2.cold.3"
     check(
-        set(payload) == {"site", "visit", "policy"} and digest(raw) == plan.visit,
+        set(payload)
+        == (
+            {
+                "site",
+                "visit",
+                "policy",
+                "geometry",
+                "roster",
+                "menus",
+                "origin_review",
+                "seed",
+            }
+            if origin
+            else {"site", "visit", "policy"}
+        )
+        and digest(raw) == plan.visit,
         "visit bytes",
     )
     spec = f._read_json(raw)
     policy = payload["policy"]
     visit.validate_binding(spec, policy)
-    site = Site.model_validate_json(e._wire(payload["site"]))
+    site = (OriginSite if origin else Site).model_validate_json(
+        e._wire(payload["site"])
+    )
     target = spec["target"]
     task = plan.assignment.task
     check(
@@ -184,7 +209,8 @@ def validate_site(plan: e.ColdPlan, description: str, data: bytes) -> Site:
         and all(row["object_id"] == k for k, row in site.assets.items()),
         "foreign or impure D site",
     )
-    site.duty.validate_for(description, site.visible)
+    if not origin:
+        site.duty.validate_for(description, site.visible)
     return site
 
 
@@ -268,20 +294,27 @@ class Provider:
         check(
             f.unique(names)
             and {f.ADD, "observe_scene", "list_available_assets"} <= set(names)
-            and set(readers) == set(plan.readers)
-            and len(readers) == 2
+            and (
+                (isinstance(site, OriginSite) and not readers)
+                or (set(readers) == set(plan.readers) and len(readers) == 2)
+            )
             and digest(scene.text_description.encode()) == plan.prompt,
             "site bindings",
         )
         self.readers = MappingProxyType(dict(readers))
-        self.required_asset = site.duty.required_asset
+        self.required_asset = (
+            site.duty["required_asset"]
+            if isinstance(site, OriginSite)
+            else site.duty.required_asset
+        )
         self.inventory = asset_rows(assets)
         check(
             tuple(row["id"] for row in self.inventory) == site.visible, "catalog order"
         )
         self.asset = catalog(assets, site.visible)
         self.start = e.Snapshot.read(scene, 0, self.asset)
-        check(self.start.pin == site.duty.initial, "foreign initial scene")
+        if isinstance(site, Site):
+            check(self.start.pin == site.duty.initial, "foreign initial scene")
         intent = designer_intent.freeze_sdk_turn(
             designer_session.initial_messages(
                 site.instructions, [{"role": "user", "content": site.prompt}]
@@ -366,7 +399,7 @@ class Provider:
         )
         images = tuple(v["sha256"] for v in live["views"])
         pin = f.view_pin(snap.ids, snap.state, snap.version, reg.pin, images, snap.pin)
-        initial = snap.pin == d.initial
+        initial = snap.pin == getattr(self, "decision_start", d.initial)
         w = api.WitnessPlan.from_verified(
             list(d.candidates) if initial else [],
             generator_sha=d.generator,
@@ -478,7 +511,8 @@ def restore(site: Site, root: Path) -> tuple[Any, list]:
     )
     resolve = catalog(assets, site.visible)
     check(
-        e.Snapshot.read(scene, 0, resolve).pin == site.duty.initial,
+        isinstance(site, OriginSite)
+        or e.Snapshot.read(scene, 0, resolve).pin == site.duty.initial,
         "initial state drift",
     )
     return scene, assets
@@ -545,6 +579,8 @@ def prepared_reader(assets: Path, site: Site, pin: str, source: bytes) -> Callab
             return None
         return f.Reading(reader=pin, **result)
 
+    if hasattr(module, "dispositions"):
+        read.dispositions = module.dispositions
     return read
 
 
@@ -591,7 +627,9 @@ def open_visit(private: Path, description: str, data: bytes) -> Provider:
     e._pinned(ctrl / "d_provider.py", plan.provider)
     site = validate_site(plan, description, data)
     scene, assets = restore(site, root / "private")
-    readers = load_readers(root, site, plan.readers)
+    readers = (
+        {} if isinstance(site, OriginSite) else load_readers(root, site, plan.readers)
+    )
     from omegaconf import OmegaConf
 
     from scenesmith.furniture_agents.stateful_furniture_agent import (

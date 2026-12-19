@@ -112,6 +112,12 @@ def _facing(existing: dict, new: dict, table: dict) -> bool | None:
     )
 
 
+def dispositions(raw: bytes) -> dict:
+    """Certify each registered alternative against the current physical state."""
+    live = [o for o in json.loads(raw)["objects"] if o["asset"] in SPEC["boxes"]]
+    return {k: _checks(live + group) for k, group in SPEC["options"].items()}
+
+
 def read(raw: bytes, phase: str) -> dict | None:
     """Recompute the hard constraints and every mutually exclusive alternative."""
     frame = json.loads(raw)

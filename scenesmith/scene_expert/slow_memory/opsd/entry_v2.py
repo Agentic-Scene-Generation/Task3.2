@@ -594,7 +594,7 @@ class Validation(f.F1):
 class ColdPlan(f.F1):
     """PI release for one initial Q8 D. No bank, adapter or command override."""
 
-    schema_id: Literal["scenersi.f2.cold.2"]
+    schema_id: Literal["scenersi.f2.cold.2", "scenersi.f2.cold.3"]
     visit: Hash
     channel: Literal["base"]
     prompt: Hash
@@ -792,6 +792,8 @@ class ColdCapture:
     ):
         self.rehearsal = rehearsal
         self.plan = plan
+        self.reader_pins = plan.readers
+        self.prefix_only = False
         self.private = private
         self.deadline = deadline
         self.observations: list[f.Observation] = []
@@ -1131,7 +1133,7 @@ class ColdCapture:
         self.pending = obs
         self.bound = None
         if obs is None:
-            check(not session.live, "unrecorded live observation")
+            check(self.prefix_only or not session.live, "unrecorded live observation")
             self._save(f"{k}.ineligible", b"no current observation")
         else:
             p = obs.pre
@@ -1198,10 +1200,11 @@ class ColdCapture:
                     or self.pending.current != self.pending.pre.scene_version
                     or self.disclosure is None
                 )
-                self.record_attempt(
-                    "BLIND_WRITE" if blind else "ATTEMPT", self.active.previous
-                )
-                check(not blind, "unobserved mutation")
+                if not self.prefix_only:
+                    self.record_attempt(
+                        "BLIND_WRITE" if blind else "ATTEMPT", self.active.previous
+                    )
+                    check(not blind, "unobserved mutation")
             before = self.snapshot()
             try:
                 result = await tool.on_invoke_tool(ctx, arguments)
@@ -1221,7 +1224,7 @@ class ColdCapture:
     def _read(self, snapshot: f.Outcome | None) -> None:
         if snapshot:
             check(
-                {r.reader for r in snapshot.reads} == set(self.plan.readers),
+                {r.reader for r in snapshot.reads} == set(self.reader_pins),
                 "unassigned reader",
             )
             if snapshot.harm:
@@ -1521,7 +1524,8 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
     allocation = Allocation.decode(
         _pinned(root / "ALLOCATION.json", os.environ["PI_ALLOCATION_SHA"])
     )
-    grant.verify((tree.parent / "pi_f2_ed25519.pub").read_bytes())
+    public_key = (tree.parent / "pi_f2_ed25519.pub").read_bytes()
+    grant.verify(public_key)
     cold_gate(release, grant, allocation, job, time.time_ns())
     check(
         release.entry == os.environ["PI_ENTRY_SHA"]
@@ -1555,12 +1559,18 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
     check(Path(d_native.__file__).resolve() == root / "d_native.py", "driver path")
     from control import d_render
 
-    d_render.before_claim(tree, release, prompts[release.assignment.pin], data)
+    if release.schema_id == "scenersi.f2.cold.3":
+        from control import d_cold_visit
+
+        d_cold_visit.origin(tree, release, prompts[release.assignment.pin], data)
+    else:
+        d_render.before_claim(tree, release, prompts[release.assignment.pin], data)
     deadline = cold_gate(release, grant, allocation, job, time.time_ns())
     claim_once(tree.parent / "opsd_ledger" / "cold", job.run, release.pin)
     private = output / "private"
     private.mkdir(parents=True, mode=0o700)
     capture = ColdCapture(release, private, deadline)
+    capture.prefix_authority = (grant.pin, allocation.pin, public_key)
     result = None
 
     def stop(*_: object) -> None:
@@ -1572,7 +1582,7 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
         check(remaining > 0, "expired after claim")
         signal.setitimer(signal.ITIMER_REAL, remaining)
         deliveries = d_native.run(capture, prompts[release.assignment.pin], data)
-        window = capture.finish(deliveries)
+        window = capture.finish(deliveries) if not capture.incomplete else None
         if window is not None:
             capture._save("window.json", window.encode())
             result = f.extract(window)

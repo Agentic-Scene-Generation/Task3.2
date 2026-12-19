@@ -1040,6 +1040,7 @@ def sdk_visit(
     release=False,
     asset_root=None,
     prefix=None,
+    original="A seat near a table.",
 ):
     """A three-turn real SDK rehearsal. All world and model inputs are synthetic."""
     import asyncio
@@ -1069,7 +1070,7 @@ def sdk_visit(
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 
     plan, _, _ = cold_fixtures()
-    original = "A seat near a table."
+
     instructions = "Use the public furniture tools."
     text = "Design the room. " + original
     inventory = ({"id": "seat", "name": "fixture"},)
@@ -1297,6 +1298,11 @@ def sdk_visit(
                         f.ADD,
                         {"asset_id": "seat", "x": -1.3, "y": 2.0, "yaw": 180.0},
                         "first_seat",
+                    ),
+                    "lamp": (
+                        f.ADD,
+                        {"asset_id": "lamp", "x": 0, "y": -2},
+                        "placed_lamp",
                     ),
                     "table0": (
                         f.ADD,
@@ -3566,7 +3572,7 @@ def test_f2_receipt_precedes_delivery_in_funnel():
     assert rows["rows"][4]["denominator"] is None
 
 
-def _offline_slot(mp, runtime, sent, fault):
+def _offline_slot(mp, runtime, sent, fault, seed=None):
     """Run the real owner and HTTP handler with synthetic process facts and in-memory I/O."""
     import io
     import sys
@@ -3612,7 +3618,9 @@ def _offline_slot(mp, runtime, sent, fault):
 
     def spawn(argv, **kwargs):
         assert (
-            len(bound) == 2 and not started and argv == svc.service_command(spec, port)
+            len(bound) == 2
+            and not started
+            and argv == svc.service_command(spec, port, seed)
         )
         started.append(argv)
         return NS(
@@ -3726,7 +3734,18 @@ def _offline_slot(mp, runtime, sent, fault):
     return ports, httpx.MockTransport(forward), started, ended
 
 
-def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
+def _release_fixture(
+    tree,
+    plan,
+    original,
+    data,
+    runtime,
+    sent,
+    *,
+    fault=None,
+    registered=False,
+    early=None,
+):
     """Offline Python release rehearsal. No real credentials, sockets or service constructors."""
     import importlib.util
     import sys
@@ -3743,7 +3762,7 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
     from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
 
     _native_tools()
-    assert plan.job == job("fake") and original == "A seat near a table."
+    assert plan.job == job("fake") and original == runtime.scene.text_description
     ctrl = tree / "control"
     ctrl.mkdir(parents=True)
     src = Path(__file__).resolve().parents[2] / "control"
@@ -3776,31 +3795,40 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
     from control import d_render
 
     assert draft["site"].pop("preview", None) is None
-    parent_example(draft, tree / "private")
-    blob = e._wire(draft)
+    if registered:
+        data, pins = _origin_fixture(tree, draft, runtime)
+        plan = edit(plan, inputs=digest(data), schema_id="scenersi.f2.cold.3")
+        report = {"fixture": "registered origin"}
+    else:
+        parent_example(draft, tree / "private")
+        blob = e._wire(draft)
 
-    def offline(site, scene, assets):
-        renderer = SimpleNamespace(render_scene=lambda *args, **kwargs: tree / "pixels")
-        tools = d_prepare.native_tools(scene, assets, site.config, renderer=renderer)
-        return tools, d_render.observe_tools(tree, tools)
+        def offline(site, scene, assets):
+            renderer = SimpleNamespace(
+                render_scene=lambda *args, **kwargs: tree / "pixels"
+            )
+            tools = d_prepare.native_tools(
+                scene, assets, site.config, renderer=renderer
+            )
+            return tools, d_render.observe_tools(tree, tools)
 
-    with patch.object(d_render, "native", offline):
-        report = d_prepare.prepare(tree, blob, digest(blob))
-    with pytest.raises(ValueError, match="already prepared"):
-        d_prepare.prepare(tree, blob, digest(blob))
-    pins = report["readers"]
-    data = (tree / "private" / "inputs.json").read_bytes()
-    assert (
-        digest(data) == report["inputs"]
-        and report["tools"] == plan.tools
-        and report["rendered"] == plan.rendered
-    )
-    plan = edit(plan, inputs=digest(data))
-    unverified = json.loads(data)
-    del unverified["site"]["preview"]
-    raw = e._wire(unverified)
-    with pytest.raises(ValueError, match="unverified native preflight"):
-        d_render.before_claim(tree, edit(plan, inputs=digest(raw)), original, raw)
+        with patch.object(d_render, "native", offline):
+            report = d_prepare.prepare(tree, blob, digest(blob))
+        with pytest.raises(ValueError, match="already prepared"):
+            d_prepare.prepare(tree, blob, digest(blob))
+        pins = report["readers"]
+        data = (tree / "private" / "inputs.json").read_bytes()
+        assert (
+            digest(data) == report["inputs"]
+            and report["tools"] == plan.tools
+            and report["rendered"] == plan.rendered
+        )
+        plan = edit(plan, inputs=digest(data))
+        unverified = json.loads(data)
+        del unverified["site"]["preview"]
+        raw = e._wire(unverified)
+        with pytest.raises(ValueError, match="unverified native preflight"):
+            d_render.before_claim(tree, edit(plan, inputs=digest(raw)), original, raw)
     assert not (tree.parent / "opsd_ledger" / "cold" / plan.job.run).exists()
     (ctrl / "source.sha256").write_bytes(b"synthetic release only\n")
     audit = sources.Audit(
@@ -3867,7 +3895,9 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
 
         def _create_designer_tools(self):
             renderer = SimpleNamespace(
-                render_scene=lambda *args, **kwargs: tree / "pixels"
+                render_scene=prefix_render(tree)
+                if registered
+                else lambda *args, **kwargs: tree / "pixels"
             )
             return d_prepare.native_tools(
                 self.scene,
@@ -3889,6 +3919,57 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
     original_component = f.component
     with pytest.MonkeyPatch.context() as mp:
         mp.chdir(tree)
+        if registered:
+            original_run = e.run_cold
+
+            def checked_run(*args):
+                try:
+                    return original_run(*args)
+                except Exception as error:
+                    if not (
+                        tree
+                        / "outputs/scenersi"
+                        / plan.job.run
+                        / "private"
+                        / "extraction.json"
+                    ).exists():
+                        raise AssertionError("offline signed entry rejected") from error
+                    raise
+
+            mp.setattr(e, "run_cold", checked_run)
+            expected_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            # Stand-in for the independent PI signer. Only the receiver holds the ephemeral test key.
+            original_save = e.ColdCapture._save
+
+            def notify(cap, name, content):
+                original_save(cap, name, content)
+                if name == "continue_ready.sha256":
+                    material = json.loads(
+                        (cap.private / "continue_request.json").read_bytes()
+                    )
+                    assert len(sent) == material["k0"] and material["request"] not in {
+                        digest(x) for x in sent
+                    }
+                    assert (
+                        tree.parent / "pi_f2_ed25519.pub"
+                    ).read_bytes() == expected_key
+                    signature = key.sign(
+                        b"SceneRSI/cold.3/continue\0" + e._wire(material)
+                    )
+                    with (
+                        tree.parent
+                        / "opsd_ledger"
+                        / "cold"
+                        / plan.job.run
+                        / "CONTINUE.json"
+                    ).open("xb") as out:
+                        out.write(
+                            e._wire(
+                                {"material": material, "signature_hex": signature.hex()}
+                            )
+                        )
+
+            mp.setattr(e.ColdCapture, "_save", notify)
         for name, obj in (("PLAN", plan), ("APPROVAL", g), ("ALLOCATION", a)):
             (ctrl / (name + ".json")).write_bytes(obj.encode())
             mp.setenv("PI_" + name + "_SHA", obj.pin)
@@ -3933,7 +4014,9 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
             mp.setitem(sys.modules, spec.name, module)
             mp.setattr(control, name, module, raising=False)
             spec.loader.exec_module(module)
-        ports, via_gateway, started, ended = _offline_slot(mp, runtime, sent, fault)
+        ports, via_gateway, started, ended = _offline_slot(
+            mp, runtime, sent, fault, 23 if registered else None
+        )
         mp.setattr(control.d_native, "socket", ports)
         if fault:
             from agents.exceptions import AgentsException
@@ -3964,14 +4047,34 @@ def _release_fixture(tree, plan, original, data, runtime, sent, *, fault=None):
             }
         first = e.main()
         assert len(started) == len(ended) == 1
+        if early:
+            private = tree / "outputs/scenersi" / plan.job.run / "private"
+            assert (
+                first == 3
+                and len(sent) == 5
+                and not (private / "continue_request.json").exists()
+            )
+            assert e.main() == 2 and len(sent) == 5
+            return json.loads((private / "prefix/terminal.json").read_bytes())
         assert first == 0, (first, stages)
-        assert len(sent) == 4 and stages == ["test_actor", "cleanup"]
-        assert e.main() == 2 and len(sent) == 4 and stages == ["test_actor", "cleanup"]
+        expected = 8 if registered else 4
+        assert len(sent) == expected and stages == ["test_actor", "cleanup"]
+        assert (
+            e.main() == 2
+            and len(sent) == expected
+            and stages == ["test_actor", "cleanup"]
+        )
     out = tree / "outputs" / "scenersi" / plan.job.run
     win = f.Window.decode((out / "private" / "window.json").read_bytes())
     audit_out = json.loads((out / "review" / "audit.json").read_bytes())
     assert win.source.domain == "synthetic" and audit_out["bank_writes"] == 0
-    assert {r.reader for r in win.traces[-1].delivery.reads} == set(pins)
+    if registered:
+        pins = json.loads((out / "private" / "continue_request.json").read_bytes())[
+            "readers"
+        ]
+    assert {
+        r.reader for r in win.traces[0 if registered else -1].delivery.reads
+    } == set(pins)
     return {
         "synthetic": True,
         "preflight": report,
@@ -5032,6 +5135,316 @@ def test_first_placement_to_geometry_probe(tmp_path):
     cold, _, row = linked_geometry_probe(tmp_path / "synthetic")
     assert cold["duplicate"] == 2 and cold["requests"] == 4
     assert row.status == "TEST_CANDIDATE" and row.legacy_status == "UNKNOWN"
+
+
+def _origin_fixture(tree, draft, runtime):
+    import shutil
+
+    from control import d_registered, d_render
+    from scenesmith.scene_expert.qwen4 import observation as vision
+
+    root = tree / "private"
+    args = draft["geometry"]
+    args.update(partner="seat", table="table")
+    args["options"] = [
+        [{"asset": "lamp", "x": x, "y": y, "yaw_deg": 0.0}]
+        for x, y in ((0.0, -2.0), (1.0, 2.0), (10.0, 2.0))
+    ]
+    # Frozen synthetic obligation. Real assets, regions and original-language spans are PI supplied.
+    draft.update(
+        seed=23,
+        roster=[
+            {
+                "name": "next",
+                "assets": ["lamp"],
+                "count": 1,
+                "span": "one lamp",
+                "region": [-11.0, -4.0, 11.0, 4.0],
+                "z": [-0.01, 0.01],
+                "yaw": [0.0, 360.0],
+                "upright_deg": 1.0,
+            }
+        ],
+        menus={"1": args["options"]},
+    )
+    parent = d_registered.Parent(raw(draft), root, "seat", "table")
+    shutil.copytree(tree / "pixels", root / "origin_views")
+    draft["origin_review"] = {
+        "files": parent.files,
+        "parent": digest(parent.initial_bytes),
+        "inventory": d_render._inventory(parent.initial),
+        "registry": digest(d_render.e._wire(runtime.inventory)),
+        "views": vision.media(vision.render_urls(root / "origin_views")),
+        "assets_required_for_protection": ["seat", "table", "lamp"],
+        "review_reserve_ms": 1000,
+    }
+    data = raw(draft)
+    (root / "inputs.json").write_bytes(data)
+    from pathlib import Path
+
+    ctrl = tree / "control"
+    pins = []
+    for name in ("d_read_sat.py", "d_read_poly.py"):
+        data_src = (Path(__file__).resolve().parents[2] / "control" / name).read_bytes()
+        (ctrl / name).write_bytes(data_src)
+        pins.append(digest(data_src))
+    return data, pins
+
+
+def registered_visit(tree, early=None):
+    original = (
+        "A seat near a table. Place a second facing seat. Leave space for one lamp."
+    )
+
+    def capture(cap, runtime, data, sent):
+        return _release_fixture(
+            tree, cap.plan, original, data, runtime, sent, registered=True, early=early
+        )
+
+    return sdk_visit(
+        tree,
+        "base",
+        native=True,
+        sequence=("list", "look", "seat0", "look", early, "table0", "look")
+        if early
+        else ("list", "look", "seat0", "look", "table0", "look", "add"),
+        release=True,
+        asset_root=tree / "private",
+        prefix=capture,
+        original=original,
+    )
+
+
+@pytest.fixture(scope="module")
+def registered_sample(tmp_path_factory):
+    pytest.importorskip("pydrake")
+    tree = tmp_path_factory.mktemp("signed_origin") / "release"
+    return tree, registered_visit(tree)
+
+
+@pytest.mark.parametrize(
+    "action,expected", [("add", "ALREADY_PLACED"), ("fail", "PRIOR_TARGET_ATTEMPT")]
+)
+def test_registered_earlier_target_stops_before_forward(tmp_path, action, expected):
+    pytest.importorskip("pydrake")
+    tree = tmp_path / "release"
+    terminal = registered_visit(tree, early=action)
+    assert terminal["reason"] == expected and terminal["checkpoint"] is None
+    assert terminal["turns"][-2]["callbacks"][0]["role"] == "second_sofa"
+    assert "reply" not in terminal["turns"][-1]
+
+
+def test_registered_origin_to_signed_delivery(registered_sample):
+    tree, report = registered_sample
+    assert report["official"] == "first_placement" and report["writes"] == 0
+    private = tree / "outputs/scenersi/runfake/private"
+    view = json.loads((private / "local_view.json").read_bytes())
+    intent = json.loads((private / "continue_request.json").read_bytes())
+    assert view["k0"] == intent["k0"] == 6 and view["requests"] == 8
+    assert view["request_map"][6]["request"] == intent["request"]
+    assert view["events"][0]["instant"] and view["events"][0]["delivery"]
+    checkpoint = json.loads((private / "prefix/checkpoint.json").read_bytes())
+    row = checkpoint["turns"][-1]["opportunity"]
+    assert (
+        len(row["universe"]) == 3
+        and len(row["options"]) == 2
+        and row["roles"]["remaining"] == {"next": 1}
+    )
+    assert [
+        c["role"] for t in view["request_map"] for c in t["callbacks"] if c["role"]
+    ] == ["first_sofa", "table", "second_sofa"]
+    assert report["duplicate"] == 2 and intent["remaining"]["calls"] == 6
+    assert (private / "prefix/continuation.intent").is_file()
+
+
+@pytest.mark.parametrize(
+    "case", ["three", "one", "tampered_exclusion", "earlier_second"]
+)
+def test_registered_real_readers_on_captured_frame(registered_sample, case, tmp_path):
+    from control import d_prefix, d_registered
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    tree, _ = registered_sample
+    root = tree / "private"
+    source = json.loads((root / "inputs.json").read_bytes())
+    archive = tree / "outputs/scenersi/runfake/private/prefix"
+    seal = json.loads((archive / "checkpoint.json").read_bytes())
+    row = seal["turns"][-1]
+    frame = d_prefix.Blobs(archive / "blobs").json(row["room"])
+    if case in {"three", "one"}:
+        alternatives = source["geometry"]["options"]
+        alternatives[-1][0].update(x=2.5 if case == "three" else 10.5, y=-2.0)
+        if case == "one":
+            alternatives[1][0]["x"] = 10.0
+        source["menus"]["1"] = alternatives
+        fresh = d_registered.Parent(raw(source), root, "seat", "table")
+        result = fresh.assess(frame, listed=True, viewed=True, missed=False)
+        assert len(result["options"]) == (3 if case == "three" else 1), result
+        assert result["status"] == ("READY" if case == "three" else "NO_SPACE")
+    else:
+        parent = d_registered.Parent(
+            (root / "inputs.json").read_bytes(), root, "seat", "table"
+        )
+        if case == "earlier_second":
+            # Same registered target is identified even when the actual native ADD was refused.
+            prior = d_prefix._frame(
+                d_prefix.Blobs(archive / "blobs"), row["room"], parent, seal["writes"]
+            )
+            call = {
+                "function": {
+                    "name": f.ADD,
+                    "arguments": json.dumps({"asset_id": "seat"}),
+                }
+            }
+            assert parent.execution_role(prior, call) == "second_sofa"
+            assert (
+                parent.assess(frame, listed=True, viewed=True, missed=True)["status"]
+                == "ALREADY_PLACED"
+            )
+            return
+        import shutil
+
+        clone = tmp_path / "changed"
+        shutil.copytree(archive, clone)
+        outcome = row["opportunity"]
+        rejected = next(k for k in outcome["universe"] if k not in outcome["options"])
+        witness = next(iter(outcome["dispositions"].values()))
+        flags = witness[rejected]
+        flags[next(k for k, v in flags.items() if v is False)] = True
+        altered = e._wire(seal)
+        (clone / "checkpoint.json").write_bytes(altered)
+        with pytest.raises(ValueError, match="unreproducible opportunity"):
+            d_prefix.restore(
+                clone,
+                digest(altered),
+                json.loads((clone / "scope.json").read_bytes()),
+                parent,
+            )
+
+
+@pytest.mark.parametrize(
+    "total,positions,overlap,status,remaining",
+    [
+        (1, [], False, "OUTSTANDING", 1),
+        (1, [0.0], False, "FULFILLED", 0),
+        (2, [0.0], False, "OUTSTANDING", 1),
+        (1, [2.0], False, "NEEDS_REPAIR", 1),
+        (1, [0.0], True, "AMBIGUOUS", 1),
+        (1, [0.0, 0.5], False, "EXCESS", -1),
+    ],
+)
+def test_registered_role_counts(total, positions, overlap, status, remaining):
+    from control.d_registered import Role, account
+
+    role = Role(
+        name="lamp",
+        count=total,
+        assets=("test",),
+        span="lamp",
+        region=(-1.0, -1.0, 1.0, 1.0),
+        z=(0.0, 0.1),
+        yaw=(0.0, 360.0),
+        upright_deg=1.0,
+    )
+    roster = [role, edit(role, name="desk")] if overlap else [role]
+    poses = {
+        str(i): f.Measured(
+            asset_id="test", x=x, y=0.0, z=0.0, yaw=0.0, roll=0.0, pitch=0.0
+        )
+        for i, x in enumerate(positions)
+    }
+    result = account(roster, poses)
+    assert result["status"] == status and result["remaining"]["lamp"] == remaining
+    assigned = [obj for rows in result["satisfied"].values() for obj in rows]
+    assert len(assigned) == len(set(assigned))
+
+
+@pytest.mark.parametrize(
+    "safe,expected", [(3, ["c", "a", "b"]), (2, ["c", "a"]), (1, ["c"])]
+)
+def test_registered_member_projection(safe, expected):
+    from control.d_registered import decide
+
+    ids = ["c", "a", "b"]
+    witnesses = [
+        {
+            k: {
+                "support": True,
+                "collision": i < safe,
+                "passage": True,
+                "constraints": True,
+            }
+            for i, k in enumerate(ids)
+        }
+        for _ in range(2)
+    ]
+    assert decide(ids, witnesses) == expected
+
+
+@pytest.mark.parametrize("fault", ["unknown", "dissent", "missing"])
+def test_registered_member_stop(fault):
+    from control.d_registered import decide
+
+    rows = [
+        {
+            "x": {
+                "support": True,
+                "collision": True,
+                "passage": True,
+                "constraints": True,
+            }
+        }
+        for _ in range(2)
+    ]
+    if fault == "missing":
+        rows[0].clear()
+    else:
+        rows[0]["x"]["support"] = None if fault == "unknown" else False
+    with pytest.raises(ValueError):
+        decide(["x"], rows)
+
+
+@pytest.mark.parametrize(
+    "fault", ["request", "prefix", "scope", "key", "expiry", "domain"]
+)
+def test_registered_distinct_signed_continuation(fault):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from control.d_cold_visit import verify_continuation
+    from scenesmith.scene_expert.slow_memory.opsd import entry_v2 as e
+
+    key = Ed25519PrivateKey.generate()
+    material = {
+        "scope": h("original"),
+        "request": h("pending"),
+        "prefix": h("prefix"),
+        "deadline_ns": 20,
+    }
+    encoded = e._wire(material)
+    domain = b"SceneRSI/cold.3/continue\0"
+
+    def proof(prefix):
+        return e._wire(
+            {"material": material, "signature_hex": key.sign(prefix + encoded).hex()}
+        )
+
+    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    assert verify_continuation(proof(domain), material, public, 19) is None
+    wire = proof(b"prefix/" if fault == "domain" else domain)
+    if fault == "key":
+        public = (
+            Ed25519PrivateKey.generate()
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
+    expected = (
+        {**material, fault: h("foreign")}
+        if fault in {"scope", "request", "prefix"}
+        else material
+    )
+    with pytest.raises(ValueError):
+        verify_continuation(wire, expected, public, 20 if fault == "expiry" else 19)
 
 
 def prefix_render(root):

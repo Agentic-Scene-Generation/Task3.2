@@ -271,7 +271,7 @@ def _added(before: e.Snapshot, after: e.Snapshot, call: dict, result: str) -> No
     )
 
 
-def _program() -> dict[str, str]:
+def _program(*, signed: bool = False) -> dict[str, str]:
     """Fingerprint the prefix, native visit, observation and geometry implementations."""
     from . import d_native, d_read_poly, d_read_sat, d_shell
 
@@ -304,6 +304,11 @@ def _program() -> dict[str, str]:
             "furniture_agents/tools/vision_tools.py",
         )
     )
+    if signed:
+        files.extend(
+            Path(__file__).with_name(n) for n in ("d_cold_visit.py", "d_registered.py")
+        )
+        files.append(scene_root / "scene_expert/qwen4/service.py")
     return {path.name: digest(path.read_bytes()) for path in files}
 
 
@@ -389,7 +394,7 @@ def restore(
         and all(
             digest((parent.root / k).read_bytes()) == v for k, v in parent.files.items()
         )
-        and scope["program"] == _program(),
+        and scope["program"] == _program(signed=scope["type"] == "signed-cold-v3"),
         "stale prefix source",
     )
     e._pinned(directory / "scope.json", digest(e._wire(scope)))
@@ -557,6 +562,12 @@ def restore(
                 "wrong callback or predecessor",
             )
             prior = _frame(blobs, frame, parent, epoch)
+            if scope["type"] == "signed-cold-v3":
+                role = parent.execution_role(prior, call)
+                check(
+                    event["role"] == role and role != "second_sofa",
+                    "unaccounted earlier target attempt",
+                )
             if name in MUTATIONS:
                 epoch += 1
                 live = None
@@ -651,8 +662,26 @@ class FirstOpportunity:
         if phase == "runner" and self.session is not None:
             self._returned(self.session)
             self.closed = True
+            if self.scope["type"] == "signed-cold-v3" and not self.first:
+                end = self.parent.roster(self.blobs.json(self.frame))["status"]
+                self.stopped = (
+                    "ALREADY_PLACED"
+                    if self.missed
+                    else "PRIOR_TARGET_ATTEMPT"
+                    if getattr(self, "prior_target", None)
+                    else end
+                    if end != "OUTSTANDING"
+                    else "NO_OPPORTUNITY"
+                )
             final = {
-                "status": "RESUMED_SYNTHETIC" if self.first else "NO_OPPORTUNITY",
+                "status": (
+                    "RESUMED_SYNTHETIC"
+                    if self.scope["type"] == "synthetic-prefix-v1"
+                    else "SIGNED_CONTINUATION_RETURNED"
+                )
+                if self.first
+                else "NO_OPPORTUNITY",
+                **({"reason": self.stopped} if self.stopped else {}),
                 "visit": self.scope["visit"],
                 "scope": digest(e._wire(self.scope)),
                 "checkpoint": self.first,
@@ -722,6 +751,11 @@ class FirstOpportunity:
             if self.first is None
             else {"status": "AFTER_CHECKPOINT"}
         )
+        if self.first is None and getattr(self, "prior_target", None):
+            opportunity.update(
+                status="ALREADY_PLACED" if self.missed else "PRIOR_TARGET_ATTEMPT",
+                original=self.prior_target,
+            )
         row = {
             "request": self.blobs.put(raw),
             "dispatch": self.blobs.put(doc),
@@ -735,6 +769,12 @@ class FirstOpportunity:
             "ALREADY_PLACED",
             "MISSING_ASSET",
             "UNSAFE_PARENT",
+            "NEEDS_REPAIR",
+            "AMBIGUOUS",
+            "FULFILLED",
+            "EXCESS",
+            "PRIOR_TARGET_ATTEMPT",
+            "UNKNOWN",
         }:
             self.stopped = opportunity["status"]
             raise EndOfPrefix(self.stopped)
@@ -782,13 +822,21 @@ class FirstOpportunity:
             )
             old = self.frame
             before = e.Snapshot.read(session.scene, self.epoch, self.parent.resolve)
-            result = await tool.on_invoke_tool(ctx, args)
             call = {
                 "id": cid,
                 "type": "function",
                 "function": {"name": name, "arguments": args},
             }
             event = {"call": call, "before": old}
+            if self.scope["type"] == "signed-cold-v3":
+                event["role"] = self.parent.execution_role(before, call)
+                if self.first is None and event["role"] == "second_sofa":
+                    self.prior_target = {
+                        "turn": len(self.turns) - 1,
+                        "call": cid,
+                        "before": old,
+                    }
+            result = await tool.on_invoke_tool(ctx, args)
             if name == "observe_scene":
                 urls, output = vision.callback_parts(result)
                 event.update(
@@ -813,6 +861,10 @@ class FirstOpportunity:
         return replace(tool, on_invoke_tool=invoke)
 
     def resume_rehearsal(self, request: Any, pin: str) -> None:
+        check(self.scope["type"] == "synthetic-prefix-v1", "not a rehearsal")
+        self._consume(request, pin)
+
+    def _consume(self, request: Any, pin: str) -> None:
         """Verify in RAM against the still-pending SDK request. Never opens a new connection or session."""
         session = sdk.ACTIVE.get()
         check(
@@ -872,8 +924,6 @@ async def rehearse(
     """Exercise the Q8 visit and its pause hook offline. Takes no real stage credential."""
     import httpx
 
-    from control import d_native
-
     check(
         cap.rehearsal
         and budget == cap.plan.budget
@@ -896,10 +946,40 @@ async def rehearse(
     launch["endpoint"] = runtime.endpoint
     with (cap.private / "policy_run_receipt.json").open("xb") as out:
         out.write(e._wire(launch))
+    return await drive(runtime, parent, cap, budget, seed, session, on_ready, launch)
+
+
+async def drive(
+    runtime,
+    parent,
+    cap,
+    budget,
+    seed,
+    session,
+    on_ready,
+    launch,
+    *,
+    bridge=None,
+    activate=None,
+):
+    """Observe one Runner throughout; a signed continuation shares the original dispatch and budget."""
+    from control import d_native
+
+    check(
+        (bridge is not None and activate is not None) or cap.rehearsal,
+        "missing signed visit context",
+    )
     deadline = min(cap.deadline, time.time_ns() + budget.milliseconds * 10**6)
     scope = _scope(
         parent, launch, list(runtime.tools), budget, seed, deadline, session.session_id
     )
+    if bridge is not None:
+        scope.update(
+            type="signed-cold-v3",
+            release=cap.plan.pin,
+            process=__import__("os").getpid(),
+            program=_program(signed=True),
+        )
     journal = FirstOpportunity(cap.private / "prefix", parent, scope, launch)
     journal._exclusive("scope.json", e._wire(scope))
 
@@ -916,23 +996,43 @@ async def rehearse(
                 and e._wire(await session.get_items()) == original_items,
                 "session was replaced or edited",
             )
-            journal.resume_rehearsal(request, pin)
+            if bridge is None:
+                journal.resume_rehearsal(request, pin)
+            else:
+                journal._consume(request, pin)
             journal.pending = None
 
     with d_native._roots(cap.private):
-        observer = routing.REPAIR_OBSERVER.set(journal)
+
+        class Both:
+            def request(self, row, raw):
+                journal.request(row, raw)
+                if journal.locked_turn == journal.session.turn:
+                    activate(journal)
+                bridge.request(row, raw)
+
+            def boundary(self, phase, identity):
+                journal.boundary(phase, identity)
+                bridge.boundary(phase, identity)
+
+        observer = routing.REPAIR_OBSERVER.set(journal if bridge is None else Both())
         try:
             hooks = routing.async_dispatch_hooks()
             hooks["request"].append(hold)
             async with runtime.designer(parent.text, hooks) as (config, kwargs):
                 agent = kwargs["starting_agent"]
+                tools = [
+                    journal.watch(cap.watch(t) if bridge is not None else t)
+                    for t in agent.tools
+                ]
+                if bridge is not None:
+                    check(not kwargs.get("hooks"), "conflicting hooks")
+                    kwargs = {**kwargs, "hooks": bridge.hooks()}
                 kwargs = {
                     **kwargs,
                     "session": session,
                     "max_turns": budget.calls,
-                    "starting_agent": agent.clone(
-                        tools=[journal.watch(t) for t in agent.tools]
-                    ),
+                    "starting_agent": agent.clone(tools=tools),
                 }
                 with routing.routed_invocation(
                     cap.private / launch["native_scene"],

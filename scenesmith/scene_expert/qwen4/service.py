@@ -135,7 +135,7 @@ def _json(client: httpx.Client, route: str):
     return response.json()
 
 
-def service_command(spec: dict, port: int) -> list[str]:
+def service_command(spec: dict, port: int, seed: int | None = None) -> list[str]:
     """The launch and the offline reader must agree on the exact Q8 invocation."""
     return [
         str(SERVER),
@@ -150,10 +150,13 @@ def service_command(spec: dict, port: int) -> list[str]:
         "--port",
         str(port),
         *ARGS,
+        *([] if seed is None else ["--seed", str(seed)]),
     ]
 
 
-def validate_receipt(receipt: dict, session: dict, port: int) -> None:
+def validate_receipt(
+    receipt: dict, session: dict, port: int, *, seed: int | None = None
+) -> None:
     """Check the sealed observations of the owned process without restarting it."""
     spec = bundle()
     stamps = receipt["stamps"]
@@ -164,7 +167,7 @@ def validate_receipt(receipt: dict, session: dict, port: int) -> None:
         and receipt["pid"] > 0
         and receipt["created"] > 0
         and receipt["cold_seconds"] >= 0
-        and receipt["argv"] == service_command(spec, port)
+        and receipt["argv"] == service_command(spec, port, seed)
         and str(SERVER) in stamps
         and all(
             len(stamps[path]) == 5 and stamps[path][2] == size
@@ -178,7 +181,7 @@ def validate_receipt(receipt: dict, session: dict, port: int) -> None:
 
 @contextmanager
 def owned_service(
-    log: Path, port: int, session: dict
+    log: Path, port: int, session: dict, *, seed: int | None = None
 ) -> Iterator[tuple[httpx.Client, Callable]]:
     """The process remains bound to the launch, listener, files and live profile."""
     import psutil
@@ -187,7 +190,7 @@ def owned_service(
     files = check_files(ROOT, spec)
     libraries = dependencies()
     stamps = {**files, **libraries}
-    argv = service_command(spec, port)
+    argv = service_command(spec, port, seed)
     started = time.monotonic()
     with (
         (log / "model.log").open("xb") as out,

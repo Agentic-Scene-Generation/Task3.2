@@ -133,7 +133,7 @@ class Bridge:
         )
         cap.disclosure = cap.visible_catalog(raw)
         obs = None
-        if session.live:
+        if session.live and not cap.prefix_only:
             snap = cap.snapshot()
             obs = self.runtime.observe(
                 snap,
@@ -159,7 +159,7 @@ class Bridge:
         raw = (self.root / f"scene.{snap.version}.json").read_bytes()
         check(digest(raw) == snap.pin, "snapshot drift")
         readings = []
-        for key in cap.plan.readers:
+        for key in cap.reader_pins:
             item = self.runtime.readers[key](raw, phase)
             if item is None:
                 continue
@@ -246,7 +246,11 @@ class Bridge:
             "foreign response",
         )
         instant = None
-        if not terminal and any(x[0] == f.ADD for x in session.calls.values()):
+        if (
+            not terminal
+            and not cap.prefix_only
+            and any(x[0] == f.ADD for x in session.calls.values())
+        ):
             instant = self.read(len(cap.traces), "instant")
         cap.returned(session, raw, instant)
         self.completed.add(rid)
@@ -402,9 +406,19 @@ def _owned_visit(
     receipt = launch(cap, description, data, runtime)
     identity = receipt["identity"]
     path = cap.private / "service.json"
-    with service.owned_service(cap.private, port, identity) as (client, verify):
+    registered = cap.plan.schema_id == "scenersi.f2.cold.3"
+    if registered:
+        from control import d_cold_visit
+
+        tree = cap.private.parents[3]
+        parent = d_cold_visit.origin(tree, cap.plan, description, data)
+    settings = {"seed": parent.seed} if registered else {}
+    with service.owned_service(cap.private, port, identity, **settings) as (
+        client,
+        verify,
+    ):
         raw = cap.native(path)
-        service.validate_receipt(f._read_json(raw), identity, port)
+        service.validate_receipt(f._read_json(raw), identity, port, **settings)
         pin = digest(raw)
 
         def bound() -> str:
@@ -421,11 +435,39 @@ def _owned_visit(
             port=gateway_port,
         ) as endpoint:
             check(endpoint == runtime.endpoint, "unfrozen gateway")
-            deliveries = asyncio.run(
-                exercise(cap, description, data, runtime, receipt=receipt)
-            )
+            if registered:
+                inbox = (
+                    tree.parent
+                    / "opsd_ledger"
+                    / "cold"
+                    / cap.plan.job.run
+                    / "CONTINUE.json"
+                )
+                deliveries = asyncio.run(
+                    d_cold_visit.signed_session(
+                        cap,
+                        description,
+                        data,
+                        runtime,
+                        parent,
+                        receipt,
+                        cap.prefix_authority[2],
+                        inbox,
+                        bound,
+                    )
+                )
+            else:
+                deliveries = asyncio.run(
+                    exercise(cap, description, data, runtime, receipt=receipt)
+                )
         bound()
-        _join(cap, identity, pin)
+        if cap.requests or not registered:
+            _join(cap, identity, pin)
+        else:
+            check(
+                cap.incomplete and not list((cap.private / "q8_private").glob("*")),
+                "unexpected gateway attempt",
+            )
     return deliveries
 
 

@@ -99,6 +99,19 @@ def _pair(a: tuple, b: tuple, t: tuple) -> bool | None:
     return False if False in values else None if None in values else True
 
 
+def dispositions(raw: bytes) -> dict:
+    """Certify each registered alternative against the current physical state."""
+    live = [
+        _box(o)
+        for o in json.loads(raw)["objects"]
+        if o["asset"] not in ("wall", "floor")
+    ]
+    return {
+        k: _safety(live + [_box(v) for v in group])
+        for k, group in SPEC["options"].items()
+    }
+
+
 def read(raw: bytes, phase: str) -> dict | None:
     """Read geometry only. Each witness is a complete alternative, never one object."""
     snap = json.loads(raw)
