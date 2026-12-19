@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
+from collections import Counter
 from collections.abc import Callable
 from itertools import combinations
 from pathlib import Path
@@ -177,6 +179,66 @@ def _history(p: Prefix, items: list) -> tuple[list, list]:
     return messages, media
 
 
+def duty_table(p: Prefix, catalog: dict) -> tuple[tuple[str, str, int, str], ...]:
+    """Resolve each instance key to a unique public role, count and verbatim span.
+
+    Only the literal catalog-name grammar is decidable here. Synonyms and
+    ambiguous counts need a reviewed roster before any draw.
+    """
+    parts = (p.layout.target, *p.layout.required)
+    counts = Counter(part.asset for part in parts)
+    by_asset = {}
+    owners = {}
+    result = []
+    numbers = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+    ]
+    for part, span in zip(parts, p.duties, strict=True):
+        asset = part.asset
+        name = catalog.get(asset, {}).get("name")
+        check(isinstance(name, str) and len(name.strip()) > 1, "unbound role")
+        count = counts[asset]
+        forms = {str(count)}
+        if count < len(numbers):
+            forms.add(numbers[count])
+        if count == 1:
+            forms.update(("a", "an"))
+        noun = name.strip().casefold()
+        if count > 1:
+            noun += "s"
+        allowed = {f"{num} {noun}" for num in forms}
+        if count == 1:
+            allowed.add(noun)
+        matches = list(re.finditer(r"(?<!\w)" + re.escape(span) + r"(?!\w)", p.prompt))
+        check(
+            len(matches) == 1
+            and span.casefold() in allowed
+            and by_asset.setdefault(asset, span) == span
+            and owners.setdefault(span, asset) == asset,
+            "unbound role or count",
+        )
+        if span.casefold() == noun:
+            prefix = p.prompt[: matches[0].start()].casefold().split()
+            check(
+                not prefix or prefix[-1] not in numbers and not prefix[-1].isdigit(),
+                "detached quantity",
+            )
+        result.append((part.key, asset, count, span))
+    return tuple(result)
+
+
 def observe(
     p: Prefix, items: list
 ) -> tuple[f.Observation, tuple[tuple[Hash, ...], ...]]:
@@ -217,11 +279,11 @@ def observe(
         and len(by_id) == len(catalog)
         and {x.asset for x in p.frame.shell} == {"wall", "floor"}
         and len(parts) == len(p.duties)
-        and all(x.strip() and x in p.prompt for x in p.duties)
         and f.unique(tuple((x, y, yaw % 360) for x, y, yaw in p.menu))
         and min(p.remaining.model_dump().values()) > 0,
         "incomplete floor or duty",
     )
+    duty_table(p, by_id)
     for part in parts:
         row = by_id.get(part.asset)
         check(

@@ -3169,7 +3169,13 @@ def test_f2_translation_reversal(positions, joint, reason):
 
 
 def synthetic_geometry(
-    trial_data=None, *, shell=False, native_loss=None, preregister=None, tie=False
+    trial_data=None,
+    *,
+    shell=False,
+    native_loss=None,
+    preregister=None,
+    tie=False,
+    scope_only=False,
 ):
     """Build signed-format inputs from private synthetic ADDs and a two-part obligation."""
     from control.d_provider import poses
@@ -3268,6 +3274,18 @@ def synthetic_geometry(
         ),
     )
     reg = edit(reg, observations=(obs,), fit=None)
+    if scope_only:
+        return (
+            None,
+            trial_data.bank,
+            {
+                "layout": layout,
+                "binding": binding,
+                "pre": pre,
+                "readers": (h("one"), h("two")),
+                "profile": "natural",
+            },
+        )
     if preregister is not None:
         preregister(
             reg,
@@ -3515,6 +3533,43 @@ def test_f2_c_seals_refuse_synthetic_even_with_matching_test_signatures(
         monkeypatch.setenv("PI_C_SEAL_SHA", updated.pin)
         with pytest.raises(ValueError, match=reason):
             c.review_c(tree, encode)
+    # A separate scope and archive, even if signed with the test key, must not
+    # enter the real BF16 processor or the diagnostic via a domain switch.
+    captured = c.CapturedCPlan(
+        **bounded.model_dump(),
+        protocol="C-captured-v1",
+        scope=h("scope"),
+        basis=h("basis"),
+        text_scope=h("text"),
+        expansion=h("expanded"),
+        q8_tools=h("tools"),
+    )
+    framed = c.CapturedCArchive(
+        **archive.model_dump(),
+        binding=synthetic_geometry(shell=True)[2]["binding"],
+        prefix=b"synthetic",
+        range_basis=b"basis",
+        materials=(b"N", b"P", b"Z", b"M"),
+    )
+    prefix = f"{captured.order}/{captured.purpose}/{captured.pin}"
+    sealed = edit(
+        seal,
+        plan=captured.pin,
+        evidence=framed.pin,
+        before_hex=key.sign(prefix.encode()).hex(),
+        after_hex=key.sign(f"{prefix}/{framed.pin}/50".encode()).hex(),
+    )
+    (ctrl / "C_PLAN.json").write_bytes(captured.encode())
+    (ctrl / "C_SEAL.json").write_bytes(sealed.encode())
+    (tree / "private/C_ARCHIVE.json").write_bytes(framed.encode())
+    monkeypatch.setenv("PI_C_SEAL_SHA", sealed.pin)
+    with pytest.raises(ValueError, match="unapproved C scope"):
+        c.review_c(tree, encode)
+    (ctrl / "C_PLAN.json").write_bytes(
+        edit(captured, readers=captured.readers[::-1]).encode()
+    )
+    with pytest.raises(ValueError, match="release drift"):
+        c.review_c(tree, encode)
     monkeypatch.setenv("PI_C_SEAL_SHA", h("drift"))
     with pytest.raises(ValueError, match="release drift"):
         c.review_c(tree, encode)
@@ -6447,7 +6502,7 @@ def test_member_loss_is_not_offset():
         change((a, b), (b,), (b,))
 
 
-def _receiver_prefix():
+def _receiver_prefix(*, scope_only=False, extra_tools=()):
     import base64
     import io
     from pathlib import Path
@@ -6465,7 +6520,7 @@ def _receiver_prefix():
     if not (root / "tokenizer-compat/tokenizer.json").is_file():
         pytest.skip("no pinned local Qwen4 vocabulary")
     renderer = rx.Renderer(root)
-    old, _, kw = synthetic_geometry(shell=True)
+    old, _, kw = synthetic_geometry(shell=True, scope_only=scope_only)
     frame = edit(kw["binding"], boundary=h(rx.Taxonomy().boundary))
     layout = edit(kw["layout"], frame_sha=frame.pin)
     state = edit(kw["pre"], version=0)
@@ -6485,7 +6540,7 @@ def _receiver_prefix():
             "type": "function",
             "function": {"name": n, "parameters": {"type": "object", "properties": {}}},
         }
-        for n in ("list_available_assets", "observe_scene", f.ADD)
+        for n in ("list_available_assets", "observe_scene", *extra_tools, f.ADD)
     ]
     tools[-1]["function"]["parameters"] = {
         "type": "object",
@@ -6567,7 +6622,7 @@ def test_receiver_rehearsal(tmp_path):
     from control import c_receiver as rx
     from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
 
-    p, renderer, old, kw = _receiver_prefix()
+    p, renderer, _, kw = _receiver_prefix(scope_only=True)
     assert b"Reasoning effort is set to low." in renderer.render(p.pending)
     wrong = json.loads(p.pending)
     wrong["chat_template_kwargs"]["reasoning_effort"] = "high"
@@ -6702,7 +6757,64 @@ def test_receiver_rehearsal(tmp_path):
     items[-1]["output"][:2] = reversed(items[-1]["output"][:2])
     with pytest.raises(ValueError):
         run(edit(p, items=raw(items)), tmp_path / "images")
-    # Feed synthetic sealed callbacks through the unchanged two-phase comparator.
+    from scenesmith.scene_expert.slow_memory.opsd import c_capture as cap
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as cp
+
+    # Commit the two independent hypotheses before creating a single placement.
+    plans = []
+    for v in ((0.09, 0.09, 3.0), (0.0, 0.0, 0.0)):
+        bounds = c.geometry.ResidualBox(
+            layout_sha=p.layout.pin,
+            lower=tuple(-x for x in v),
+            upper=v,
+            pivot="footprint_center",
+        )
+        plan = cp.freeze(
+            reg, bank, jobs=tuple(job(k) for k in c.ARMS), bounds=bounds, **kw
+        )
+        (root / (plan.pin + ".json")).write_bytes(plan.encode())
+        plans.append((plan, plan.pin))
+    scope = plans[0][1]
+    draws = []
+    for i, (arm, x) in enumerate(zip(c.ARMS, (0.9, 1.0, 1.1, 3.0), strict=True)):
+        key = cap.request_pin(
+            scope, arm, job(arm), reg.observations[0].pin, reg.sent[i]
+        )
+        cap.claim(root, key)
+        with pytest.raises(FileExistsError):
+            cap.claim(root, key)
+        calls = [
+            {
+                "id": "call" + arm,
+                "function": {
+                    "name": f.ADD,
+                    "arguments": {"asset_id": "seat", "x": x, "y": 2},
+                },
+            }
+        ]
+        sdk_reply = raw(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "tool_calls": calls},
+                    }
+                ]
+            }
+        )
+        draws.append(
+            cap.Draw(
+                arm=arm,
+                request=key,
+                captured_ns=issued + i,
+                sdk_reply=sdk_reply,
+                original=None,
+            )
+        )
+        (root / arm / "draw.json").write_bytes(draws[-1].encode())
+    # Only now generate the four effects. Never recover a proposal from a pose.
+    old, _, effects = synthetic_geometry(shell=True)
+    kw["records"] = effects["records"]
     arms = []
     for i, a in enumerate(old.arms):
         t = edit(
@@ -6745,6 +6857,7 @@ def test_receiver_rehearsal(tmp_path):
         and attached.first_changed_fields[-1] == ("Z", "M", ("x",))
     )
     (root / "effect.json").write_bytes(attached.encode())
+    _verify_receiver_evidence(root, cal, bank, kw, renderer.encode, draws, plans)
     with pytest.raises(ValueError):
         rx.readback(report, edit(p, seed=18), cal, measured)
     with pytest.raises(ValueError):
@@ -6754,6 +6867,324 @@ def test_receiver_rehearsal(tmp_path):
             renderer.encode,
             **kw,
         )
+
+
+def _verify_receiver_evidence(root, cal, bank, kw, encode, draws, plans):
+    from scenesmith.scene_expert.qwen4 import bf16_capture as consumer
+    from scenesmith.scene_expert.slow_memory.opsd import c_capture as cap
+    from scenesmith.scene_expert.slow_memory.opsd import calibration_probe as cp
+
+    plan, scope = plans[0]
+    records = kw["records"]
+    materials = []
+    arms = []
+    for arm, draw, rec in zip(cal.arms, draws, records, strict=True):
+        cb = cap.Callback.record(draw, arm.trace, rec, arm.end)
+        material = cap.Material(draw=draw, recorder=cb.encode())
+        decoded = consumer.Material.decode(material.encode())
+        assert (
+            decoded.pin == material.pin
+            and consumer.Callback.decode(decoded.recorder).pin == cb.pin
+        )
+        assert decoded.draw.original is None
+        folder = root / arm.arm
+        (folder / "capture.json").write_bytes(material.encode())
+        (folder / "transition.json").write_bytes(rec.encode())
+        (folder / "trace.json").write_bytes(arm.trace.encode())
+        (folder / "recorder.json").write_bytes(cb.encode())
+        arms.append(edit(arm, log=cb.pin))
+        (folder / "arm.json").write_bytes(arms[-1].encode())
+        materials.append(material)
+    recorded = edit(cal, arms=tuple(arms))
+    (root / "calibration.json").write_bytes(recorded.encode())
+    materials = tuple(materials)
+
+    def verify(mats=materials, data=recorded, frames=records, readers=plan.readers):
+        return cap.verify(scope, data, frames, readers, mats, encode)
+
+    assert verify() == tuple(v.pin for v in materials)
+    for bad in (materials[:3], materials[::-1], (materials[1], *materials[1:])):
+        with pytest.raises(ValueError):
+            verify(bad)
+    with pytest.raises(ValueError):
+        verify(readers=plan.readers[::-1])
+    with pytest.raises(ValueError):
+        verify(frames=(edit(records[0], delivery=records[1].delivery), *records[1:]))
+    with pytest.raises(ValueError):
+        verify(frames=(edit(records[0], motion="fallback_bounds"), *records[1:]))
+    with pytest.raises(ValueError):
+        verify(
+            (
+                edit(materials[0], draw=edit(draws[0], sdk_reply=draws[2].sdk_reply)),
+                *materials[1:],
+            )
+        )
+    with pytest.raises(ValueError):
+        draws[0].calls(encode, require_sample=True)
+    for bad in (
+        edit(plan, readers=plan.readers[::-1]),
+        edit(plan, jobs=plan.jobs[::-1]),
+    ):
+        with pytest.raises(ValueError):
+            cp.evaluate(bad, scope, recorded, bank, encode, records)
+    row = cp.evaluate(plan, scope, recorded, bank, encode, records)
+    assert (
+        row.status == "TEST_CANDIDATE" and row.test_field == "x" and row.envelope.strict
+    )
+    assert row.legacy_status == "UNKNOWN" and row.review_field is None
+    assert not row.teachable and row.decision == "NO_UPDATE" and len(row.phases) == 8
+    assert row.contrast.status == "QUALIFY_LOCAL"
+    (root / "comparison.json").write_bytes(row.encode())
+    narrow = cp.evaluate(*plans[1], cal, bank, encode, records)
+    assert narrow.status == "UNPROVED_RANGE" and narrow.test_field is None
+    (root / "zero_range.json").write_bytes(narrow.encode())
+    official = c.qualify(recorded, bank, encode)
+    assert official.static_comparison == "SAME_INPUT"
+    assert len(draws) == len(c.ARMS)
+    (root / "audit.json").write_bytes(
+        raw(
+            {
+                "domain": "synthetic",
+                "sends": 0,
+                "claims": 4,
+                "training": 0,
+                "scope": scope,
+                "zero_range_control": plans[1][1],
+                "captures": verify(),
+                "registration": cal.registration.pin,
+                "arms": c.ARMS,
+                "fixed_same_as_M": official.static_comparison == "SAME_INPUT",
+                "fifth_request": len(draws) > len(c.ARMS),
+            }
+        )
+    )
+
+
+def test_receiver_bf16_contract(tmp_path):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from control import c_receiver as rx
+    from scenesmith.scene_expert.slow_memory.opsd import c_bf16 as b
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    p, renderer, _, _ = _receiver_prefix(scope_only=True)
+    obs = rx.observe(p, json.loads(p.items))[0]
+    for duties in (
+        ("a",) * 3,
+        ("two lamps", "seat", "two lamps"),
+        ("seat", "lamps", "lamps"),
+        ("seat", "two lamps", "lamp"),
+    ):
+        with pytest.raises(ValueError, match="role"):
+            rx.observe(edit(p, duties=duties), json.loads(p.items))
+    d, r = assignment("D"), assignment("C")
+    window = co.donor_window(f.component(d, "synthetic"))
+    rev = review(window, h("parent"))
+    bank = f.snapshot(window, rev, rev.pin)
+    receiver = b.bf.Receiver(
+        precision="BF16",
+        parent=b.bf.INDEX_SHA,
+        adapter=h("adapter"),
+        policy=h("student"),
+        runtime=h("runtime"),
+        processor=b.bf.PROCESSOR_PIN,
+        template=b.contract.EFFECTIVE_SHA,
+        tools=digest(json.dumps(json.loads(p.tools), ensure_ascii=False).encode()),
+    )
+    root = Path("tmp/local_only/qwen4-transfer/Qwen4-35B-A3B-FP8").resolve()
+
+    def build(who=receiver, prefix=p):
+        return b.reconstruct(
+            root,
+            prefix.encode(),
+            bank,
+            f.component(r, "synthetic"),
+            rev.published + 1,
+            who,
+        )
+
+    scope, source = build()
+    reg = scope.registration
+    target = reg.observations[0].pre
+    assert obs.pre.template_sha == scope.templates.file_sha == b.contract.TEMPLATE_SHA
+    assert target.template_sha == receiver.template == scope.templates.effective_sha
+    assert target.policy_sha != p.policy and target.history_sha == digest(
+        source.messages
+    )
+    assert target.images == obs.pre.images and target.tools_sha == receiver.tools
+    assert (
+        b"Reasoning effort is set to high." in reg.original
+        and reg.original != renderer.render(p.pending)
+    )
+    assert len(set(reg.sent)) == 4 and scope.text_lengths[2] == scope.text_lengths[3]
+    assert scope.roles[1][1:] == scope.roles[2][1:] == ("lamp", 2, "two lamps")
+    assert b.TextScope.decode(scope.encode()) == scope
+    (tmp_path / "contract.json").write_bytes(scope.encode())
+    template = (root / "tokenizer-compat/chat_template.jinja").read_bytes()
+    for wrong in (template + b"\n", template[:-1], b"X" + template[1:]):
+        with pytest.raises(ValueError):
+            b.TemplatePair.measure(wrong)
+    with pytest.raises(ValueError):
+        b.TemplatePair(
+            file_sha=receiver.template, effective_sha=b.contract.TEMPLATE_SHA
+        )
+    with pytest.raises(ValueError):
+        b.bf.Receiver(**{**receiver.model_dump(), "template": b.contract.TEMPLATE_SHA})
+    for wrong in (
+        {"processor": h("wrong")},
+        {"tools": h("wrong")},
+        {"policy": p.policy},
+    ):
+        with pytest.raises(ValueError):
+            build(receiver.model_copy(update=wrong))
+    for changed in (
+        replace(source, images=source.images[::-1]),
+        replace(source, images=(source.images[0], source.images[0])),
+        replace(source, messages=source.messages + b" "),
+        replace(source, reply=b"x"),
+        replace(source, tools=raw(json.loads(source.tools)[::-1])),
+    ):
+        with pytest.raises(ValueError, match="scope drift"):
+            b.expand(root, scope, changed, scope.pin)
+    for changed in (
+        {"policy": h("other")},
+        {"runtime": h("other")},
+        {"adapter": h("other")},
+    ):
+        other = edit(scope, receiver=receiver.model_copy(update=changed))
+        with pytest.raises(ValueError, match="scope drift"):
+            b.expand(root, other, source, scope.pin)
+    with pytest.raises(ValueError, match="missing full tools"):
+        b.expand(root, scope, source, scope.pin)
+
+
+def test_receiver_original_reply():
+    """A faithful transcription, a silent modification and a token swap."""
+    from scenesmith.scene_expert.qwen4 import bf16_capture as consumer
+    from scenesmith.scene_expert.slow_memory.opsd import c_capture as cap
+
+    _, renderer, _, _ = _receiver_prefix(scope_only=True)
+
+    args = {"asset_id": "seat", "x": 1.1, "y": 2, "yaw": 0}
+    start = b"</think>\n<tool_call>\n<function=" + f.ADD.encode() + b">\n"
+    values = b"".join(
+        f"<parameter={key}>\n{val}\n</parameter>\n".encode()
+        for key, val in args.items()
+    )
+    original = start + values + b"</function>\n</tool_call><|im_end|>"
+    calls = [{"id": h("draw"), "function": {"name": f.ADD, "arguments": args}}]
+    response = raw(
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "tool_calls": calls},
+                }
+            ]
+        }
+    )
+    draw = cap.Draw(
+        arm="Z",
+        request=h("draw"),
+        sdk_reply=response,
+        original=original,
+        captured_ns=17,
+        token_ids=renderer.encode(original),
+    )
+    assert draw.calls(renderer.encode, require_sample=True) == calls
+    t = trace(observation("C"), x=1.1, call_id=h("draw"))
+    t = edit(t, proposal=raw(calls), dispatch=raw(calls))
+    assert consumer._proposal(
+        consumer.Draw.decode(draw.encode()), t, renderer.vocab
+    ) == h("draw")
+    for bad in (
+        edit(draw, sdk_reply=response.replace(b"1.1", b"1.2")),
+        edit(draw, request=h("another")),
+        edit(draw, token_ids=draw.token_ids[:-1]),
+        edit(draw, original=original.replace(b"1.1", b"1.2")),
+    ):
+        with pytest.raises(ValueError):
+            bad.calls(renderer.encode, require_sample=True)
+
+
+def test_receiver_worker_fields(tmp_path):
+    """Send only public structural assertions through the other side's checked types."""
+    from pathlib import Path
+
+    from control import c_receiver as rx
+    from scenesmith.scene_expert.qwen4 import bf16_ingress as ingress
+    from scenesmith.scene_expert.slow_memory.opsd import c_bf16 as b
+    from scenesmith.scene_expert.slow_memory.opsd import c_offline as co
+
+    # A's two-image example plus ten inert synthetics. No real roster or production credentials.
+    p, _, _, _ = _receiver_prefix(
+        scope_only=True, extra_tools=tuple(f"fixture_{i}" for i in range(10))
+    )
+    obs = rx.observe(p, json.loads(p.items))[0]
+    receiver = b.bf.Receiver(
+        precision="BF16",
+        parent=b.bf.INDEX_SHA,
+        adapter=h("adapter"),
+        policy=h("student"),
+        runtime=h("runtime"),
+        processor=b.bf.PROCESSOR_PIN,
+        template=b.contract.EFFECTIVE_SHA,
+        tools=digest(json.dumps(json.loads(p.tools), ensure_ascii=False).encode()),
+    )
+    root = Path("tmp/local_only/qwen4-transfer/Qwen4-35B-A3B-FP8").resolve()
+    w = co.donor_window(f.component(assignment("D"), "synthetic"))
+    rev = review(w, h("parent"))
+    scope, source = b.reconstruct(
+        root,
+        p.encode(),
+        f.snapshot(w, rev, rev.pin),
+        f.component(assignment("C"), "synthetic"),
+        rev.published + 1,
+        receiver,
+    )
+    target = scope.registration.observations[0].pre
+    shared = ingress.Target.from_bytes(scope.shared_target())
+    assert shared.protocol == target.schema_id
+    templates = ingress.Templates.measure(
+        (root / "tokenizer-compat/chat_template.jinja").read_bytes()
+    )
+    ingress.match_receiver(shared, receiver, templates)
+    native, _ = b.native_history.NativeInput(
+        wire=p.pending, schema_sha=receiver.tools, images=obs.pre.images
+    ).project(source.control, source.card)
+    assert native == source and scope.q8_tools == obs.pre.tools_sha != receiver.tools
+    assert (
+        p.state.version == 0
+        and scope.initial.version == shared.scene_version == target.scene_version == 1
+    )
+    assert (
+        scope.initial.objects == p.state.objects
+        and scope.initial.state == p.state.state
+    )
+    assert scope.initial.pin == scope.registration.observations[0].geometry
+    assert (
+        scope.initial.pin != p.state.pin
+        and shared.instances_sha != target.instances_sha
+    )
+    assert shared == ingress._target(
+        native,
+        receiver,
+        templates,
+        json.loads(native.registry)["version"],
+        b.contract.digest(
+            [
+                b.native_replay.Instance(**x.model_dump()).model_dump()
+                for x in p.state.objects
+            ]
+        ),
+    )
+    assert templates.model_dump() == scope.templates.model_dump()
+    (tmp_path / "target.json").write_bytes(shared.model_dump_json().encode())
+    (tmp_path / "full_text.json").write_bytes(scope.encode())
+    assert digest((root / "config.json").read_bytes()) != b.codec.CONFIG_SHA
+    with pytest.raises(ValueError, match="processor drift"):
+        b.expand(root, scope, source, scope.pin)
 
 
 def test_receiver_separate_permission(tmp_path):

@@ -1457,6 +1457,17 @@ class BoundedCPlan(CPlan):
     bounds: geometry.ResidualBox
 
 
+class CapturedCPlan(BoundedCPlan):
+    """Preregistered BF16 C. Each pin refers to an independently regenerated input."""
+
+    protocol: Literal["C-captured-v1"]
+    q8_tools: Hash
+    scope: Hash
+    basis: Hash
+    text_scope: Hash
+    expansion: Hash
+
+
 class CArchive(f.F1):
     """Independently sealed post-action inputs. No success flags or field labels."""
 
@@ -1473,6 +1484,14 @@ class FramedCArchive(CArchive):
     """The signed layout precommits this descriptor. Legacy archives stay readable."""
 
     binding: SceneFrame
+
+
+class CapturedCArchive(FramedCArchive):
+    """No phase tables or awards. Read original bytes after authenticating both signatures."""
+
+    prefix: bytes
+    range_basis: bytes
+    materials: tuple[bytes, bytes, bytes, bytes]
 
 
 class CSeal(f.F1):
@@ -1519,17 +1538,26 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
     seal = CSeal.decode(_pinned(seal_path, os.environ["PI_C_SEAL_SHA"]))
     seal.verify(_pinned(key, os.environ["PI_C_KEY_SHA"]))
     plan_bytes = _pinned(tree / "control/C_PLAN.json", seal.plan)
-    plan = (BoundedCPlan if "bounds" in f._read_json(plan_bytes) else CPlan).decode(
-        plan_bytes
+    keys = f._read_json(plan_bytes)
+    plan_type = (
+        CapturedCPlan
+        if "protocol" in keys
+        else BoundedCPlan
+        if "bounds" in keys
+        else CPlan
     )
+    plan = plan_type.decode(plan_bytes)
     bounds = plan.bounds if isinstance(plan, BoundedCPlan) else None
     check(bounds is None or bounds.layout_sha == plan.layout, "foreign residual range")
     now = time.time_ns()
     check(plan.signed_ns < seal.seal_ns <= now < plan.expiry_ns, "expired C evidence")
     blob = _pinned(tree / "private/C_ARCHIVE.json", seal.evidence)
-    archive = (FramedCArchive if "binding" in f._read_json(blob) else CArchive).decode(
-        blob
-    )
+    if isinstance(plan, CapturedCPlan):
+        archive = CapturedCArchive.decode(blob)
+    else:
+        archive = (
+            FramedCArchive if "binding" in f._read_json(blob) else CArchive
+        ).decode(blob)
     d, c = plan.roster
     cal = archive.calibration
     reg = cal.registration
@@ -1578,7 +1606,9 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
         and target.prompt_sha == digest(prompts[c.pin].encode())
         and donor.template_sha == contract.TEMPLATE_SHA
         and donor.policy_sha != rx.policy == target.policy_sha
-        and rx.tools == target.tools_sha == donor.tools_sha
+        and rx.tools == target.tools_sha
+        and donor.tools_sha
+        == (plan.q8_tools if isinstance(plan, CapturedCPlan) else rx.tools)
         and rx.template == target.template_sha
         and target.context
         and api.matches(bank.card.applicability, target.context.applicability)
@@ -1587,6 +1617,12 @@ def review_c(tree: Path, encode: Encoder) -> SceneComparison:
         ),
         "donor or receiver drift",
     )
+    if isinstance(plan, CapturedCPlan):
+        from . import calibration_probe as probe
+
+        return probe._review_authenticated(
+            plan, archive, bank, Path(os.environ["C_PROCESSOR_ROOT"])
+        )
     return _compare_geometry(
         cal,
         bank,

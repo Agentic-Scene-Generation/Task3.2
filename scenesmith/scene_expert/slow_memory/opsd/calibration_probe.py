@@ -1,4 +1,4 @@
-"""Synthetic, non-issuing C qualification rehearsal. No job, data or update entry point."""
+"""Read-only paired reconstruction. Public rehearsals remain synthetic only."""
 
 from __future__ import annotations
 
@@ -14,9 +14,11 @@ g = c.geometry
 
 def _program() -> str:
     """Bind the executing geometry, frame decoder, motion and comparator source files."""
-    from control import d_provider
+    from control import c_receiver, d_provider
 
     from ....agent_utils import placement_noise
+    from ...qwen4 import bf16_ingress
+    from . import c_bf16, c_capture
 
     files = (
         __file__,
@@ -25,6 +27,15 @@ def _program() -> str:
         g.__file__,
         c.api.__file__,
         d_provider.__file__,
+        c_receiver.__file__,
+        c_capture.__file__,
+        c_bf16.__file__,
+        c_bf16.codec.__file__,
+        c_bf16.ro.__file__,
+        c_bf16.native_history.__file__,
+        c_bf16.native_replay.__file__,
+        c_capture.attribution.__file__,
+        bf16_ingress.__file__,
         placement_noise.__file__,
     )
     return digest(b"".join(digest(Path(p).read_bytes()).encode() for p in files))
@@ -33,7 +44,7 @@ def _program() -> str:
 class ProbePlan(f.F1):
     """Freeze only inputs known before any proposal. No acceptance flags or outcomes."""
 
-    purpose: Literal["synthetic-C-readonly"] = "synthetic-C-readonly"
+    purpose: Literal["synthetic-C-readonly", "open-C-readonly"] = "synthetic-C-readonly"
     registration: Hash
     bank: Hash
     jobs: tuple[Job, Job, Job, Job]
@@ -58,10 +69,97 @@ class Result(f.F1):
     envelope: c.RangeAudit | None = None
     consumed: tuple[Hash, ...] = ()
     test_field: Literal["x", "y", "yaw"] | None = None
+    review_field: Literal["x", "y", "yaw"] | None = None
+    teachable: Literal[False] = False
     decision: Literal["NO_UPDATE"] = "NO_UPDATE"
 
 
-def freeze(
+class CapturedComparison(c.SceneComparison):
+    """Legacy and reviewed decisions are distinct, with no grant or classifier override."""
+
+    comparison: Result
+    material_pins: tuple[Hash, ...]
+
+
+def _review_authenticated(
+    plan: c.CapturedCPlan, archive: c.CapturedCArchive, bank: f.Bank, root: Path
+) -> CapturedComparison:
+    """Only review_c calls this after verifying the separate plan and archive signatures."""
+    from . import c_bf16 as b
+    from . import c_capture as capture
+
+    cal = archive.calibration
+    reg = cal.registration
+    check(
+        reg.source.domain == bank.card.source.domain == "open"
+        and root.is_absolute()
+        and root.resolve() == root
+        and archive.range_basis.strip()
+        and digest(archive.range_basis) == plan.basis
+        and plan.noise == "natural",
+        "unverified calibration inputs",
+    )
+    args = {
+        "layout": archive.layout,
+        "binding": archive.binding,
+        "pre": archive.pre,
+        "readers": plan.readers,
+        "profile": plan.noise,
+        "bounds": plan.bounds,
+    }
+    scope = _scope(reg, bank, jobs=plan.jobs, **args)
+    check(scope.pin == plan.scope, "pre-action scope drift")
+    text, source = b.reconstruct(
+        root, archive.prefix, bank, reg.source, reg.issued, plan.receiver
+    )
+    check(
+        text.registration == reg
+        and text.pin == plan.text_scope
+        and text.q8_tools == plan.q8_tools
+        and text.initial == archive.pre,
+        "foreign BF16 registration",
+    )
+    expanded = b.expand(root, text, source, plan.text_scope)
+    check(expanded.pin == plan.expansion, "visual evidence drift")
+    vocab = b.codec.FrozenVocabulary(root)
+
+    def encode(raw: bytes) -> tuple[int, ...]:
+        return vocab.encode(raw.decode())
+
+    official = c.qualify(cal, bank, encode)
+    pins = ()
+    # A missing response or a known harm cannot become a positive comparison.
+    if (
+        official.verdict.status != "STOP_HARM"
+        and all(official.native)
+        and official.immediate == official.delivery == "1111"
+    ):
+        pins = capture.verify(
+            plan.pin,
+            cal,
+            archive.records,
+            plan.readers,
+            tuple(capture.Material.decode(v) for v in archive.materials),
+            encode,
+        )
+    result = _reconstruct(scope, plan.scope, cal, bank, encode, archive.records)
+    check(not result.review_field or len(pins) == 4, "unbound candidate")
+    legacy = c._compare_geometry(cal, bank, encode, records=archive.records, **args)
+    return CapturedComparison(
+        **legacy.model_dump(), comparison=result, material_pins=pins
+    )
+
+
+def freeze(reg: c.Registration, bank: f.Bank, **inputs: object) -> ProbePlan:
+    """Freeze a synthetic rehearsal before creating any arms."""
+    check(
+        reg.source.domain == bank.card.source.domain == "synthetic",
+        "synthetic registration required",
+    )
+    return _scope(reg, bank, **inputs)
+
+
+def _scope(
     reg: c.Registration,
     bank: f.Bank,
     *,
@@ -76,11 +174,11 @@ def freeze(
     """Call before creating arms and retain the returned pin independently."""
     obs = reg.observations[-1]
     check(
-        reg.source.domain == bank.card.source.domain == "synthetic"
+        reg.source.domain == bank.card.source.domain
         and reg.fit is None
         and reg.bank == bank.pin
         and reg.source.purpose == "C",
-        "synthetic registration required",
+        "unbound registration",
     )
     check(
         layout.witnesses == obs.witnesses
@@ -114,6 +212,7 @@ def freeze(
         "shared jobs",
     )
     return ProbePlan(
+        purpose=f"{reg.source.domain}-C-readonly",
         registration=reg.pin,
         bank=bank.pin,
         jobs=jobs,
@@ -284,6 +383,18 @@ def evaluate(
         and cal.registration.fit is None,
         "not a synthetic geometry rehearsal",
     )
+    return _reconstruct(plan, expected, cal, bank, encode, records)
+
+
+def _reconstruct(
+    plan: ProbePlan | None,
+    expected: Hash | None,
+    cal: c.Calibration,
+    bank: f.Bank,
+    encode: c.Encoder,
+    records: tuple[c.GeometryRecord, ...],
+) -> Result:
+    """Rebuild both phases from independently captured snapshots, never supplied phase rows."""
     legacy = c.qualify(cal, bank, encode)
 
     def report(status: str, **details: object) -> Result:
@@ -312,7 +423,7 @@ def evaluate(
         "bounds": plan.bounds,
     }
     check(
-        freeze(cal.registration, bank, jobs=tuple(a.job for a in cal.arms), **args)
+        _scope(cal.registration, bank, jobs=tuple(a.job for a in cal.arms), **args)
         == plan,
         "unbound trial",
     )
@@ -348,29 +459,52 @@ def evaluate(
             return report("UNKNOWN")
         status, rows, used = _consumption(plan, cal, records)
         return report(status, phases=tuple(rows), consumed=tuple(used))
-    audit = c.compare_geometry(cal, bank, encode, records=records, **args)
+    audit = c._compare_geometry(cal, bank, encode, records=records, **args)
     rows = audit.phases
     if audit.diagnostic is None:
         return report(audit.status, phases=rows)
     check(
         len(rows) == 8
         and all(
-            row.snapshot == snap.pin and row.status == "MATCHED"
-            for row, snap in zip(
+            row.arm == arm
+            and row.phase == phase
+            and row.snapshot == snap.pin
+            and row.status == "MATCHED"
+            and row.recomputed is not None
+            and row.readers == tuple(v.survivors for v in out.reads)
+            for row, (arm, phase, snap, out) in zip(
                 rows,
-                (s for r in records for s in (r.immediate, r.delivery)),
+                (
+                    (a.arm, phase, getattr(r, name), getattr(a.trace, name))
+                    for a, r in zip(cal.arms, records, strict=True)
+                    for phase, name in (
+                        ("instant", "immediate"),
+                        ("delivery", "delivery"),
+                    )
+                ),
                 strict=True,
             )
         ),
         "unbound phase",
     )
-    result = c._adjudicate(cal, bank, measured_phases=rows)
-    info = {"phases": rows, "contrast": result.verdict, "envelope": audit.range_audit}
-    if result.issues or result.protected is not True:
+    # Derive a separate contrast. The official missing-fit veto and training
+    # comparator are not relaxed, even for a validly signed archive.
+    phases = tuple(
+        c.ReplayRow(offset=None, sets=tuple(row.recomputed for row in rows[i::2]))
+        for i in (0, 1)
+    )
+    poses = [a.trace.action(cal.registration.observations[-1])[0] for a in cal.arms]
+    changed = tuple(bool(c._differences(p, poses[-1])) for p in poses[1:3])
+    verdicts = tuple(
+        c.classify("1111", tuple(map(frozenset, phase.sets[1:])), changed, harm=False)
+        for phase in phases
+    )
+    info = {"phases": rows, "contrast": verdicts[0], "envelope": audit.range_audit}
+    if set(legacy.issues) - {"witness_conflict"} or verdicts[0] != verdicts[1]:
         return report("UNKNOWN", **info)
-    if audit.diagnostic.observed.differences[0].loss != "none":
+    if any(v.differences[0].loss != "none" for v in phases):
         return report("NATIVE_LOSS", **info)
-    if result.verdict.status != "QUALIFY_LOCAL":
+    if verdicts[0].status != "QUALIFY_LOCAL" or not all(v.strict for v in phases):
         return report("FAST_ONLY", **info)
     if audit.range_audit.strict is not True:
         return report("UNPROVED_RANGE", **info)
@@ -382,4 +516,6 @@ def evaluate(
         or not audit.diagnostic.observed.strict
     ):
         return report("UNIDENTIFIED", **info)
+    if plan.purpose == "open-C-readonly":
+        return report("REVIEW_CANDIDATE", review_field=audit.candidate, **info)
     return report("TEST_CANDIDATE", test_field=audit.candidate, **info)
