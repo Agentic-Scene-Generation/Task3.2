@@ -377,16 +377,31 @@ def inspect_fixture(
     plan = ReadPlan.model_validate_json(plan.wire())
     _verify(root, action, plan, source, evidence)
     branches, batches = signal._inputs(root, action, plan, source)
+    complete = replace(source, reply=action.sample.reply)
+    student, _, teacher = b.rebuild_views(root, complete, complete.pin())
+    reply_ids = tuple(row[1] for row in action.sample.trace)
     arms = ("student", "repeat", "applicable")
     positions = {}
     for arm in arms:
         batch = batches[arm]
+        view = teacher if arm == "applicable" else student
         n = len(batch.view.prompt)
         require(
-            len(batch.ids) == len(batch.positions) == n + len(action.sample.trace)
+            batch.view == view
+            and len(batch.ids) == len(batch.positions) == n + len(action.sample.trace)
             and batch.view.layout.attention == (1,) * len(batch.ids)
             and len(action.sample.trace) <= plan.request.max_tokens,
             "effective length",
+        )
+        require(
+            str(batch.ids.dtype) == str(batch.positions.dtype) == "torch.int64"
+            and tuple(batch.ids.tolist())
+            == tuple(248056 if x is None else x for x in view.prompt) + reply_ids
+            and tuple(map(tuple, batch.positions.tolist()))
+            == view.coordinates + view.layout.reply_coordinates
+            and str(batch.pixels.dtype) == "torch.float32"
+            and sha(batch.pixels.numpy().tobytes()) == view.layout.pixels_sha,
+            "materialized tensor drift",
         )
         positions[arm] = tuple(n + br.offset - 1 for br in branches)
     require(clock() < deadline, "expired preflight")
