@@ -179,13 +179,41 @@ def async_dispatch_hooks() -> dict:
     root, launch = capture
 
     async def request(value: Any) -> None:
-        _begin(root, launch, value, _SCOPE.get())
+        scope = _SCOPE.get()
+        try:
+            _begin(root, launch, value, scope)
+        except Exception as exc:
+            # Route checks can fail before _begin has attached any extensions.
+            if "q4_visit" not in launch or scope is None:
+                raise
+            from .slow_memory.repair_policy import designer_route
+            from .qwen4.designer_feedback import DesignerRequestError
+
+            if not designer_route(scope):
+                raise
+            raise DesignerRequestError("dispatch", -1) from exc
 
     async def response(value: Any) -> None:
         from scenesmith.scene_expert.slow_memory.repair_policy import SCHEMA
         if SCHEMA in value.request.extensions or value.request.extensions.get("q8_receipt"):
             await value.aread()
-        _respond(root, value)
+        # Only classify after aread: a broken stream is still a transport failure.
+        try:
+            _respond(root, value)
+        except Exception as exc:
+            session = value.request.extensions.get("designer_session")
+            if session is None:
+                raise
+            from .qwen4.designer_feedback import (
+                DesignerResponseError,
+                DesignerStatusError,
+                FeedbackError,
+            )
+            if value.status_code != 200:
+                raise DesignerStatusError("http", value.status_code) from exc
+            if isinstance(exc, FeedbackError):
+                raise DesignerResponseError(exc.category, exc.position) from exc
+            raise DesignerResponseError("response", session.turn) from exc
 
     return {"request": [request], "response": [response]}
 

@@ -20,7 +20,11 @@ from typing import Any
 
 from .contract import ALIAS, sha
 from .designer_feedback import (
+    DesignerRequestError,
+    DesignerResponseError,
+    DesignerStatusError,
     FeedbackError,
+    VIEW,
     _hash,
     _ordered,
     check_intent,
@@ -194,6 +198,7 @@ class DesignerSession:
         self.urls = []
         self.stale = False
         self.trim_verified = False
+        self.sent_view = self.view_batch = self.pending_view = None
 
     def resume(self, session: Any, scene: Any) -> None:
         """Restore only this session's committed history, never agent-global state."""
@@ -285,13 +290,11 @@ class DesignerSession:
         return items
 
     def visible(self, messages: list) -> list:
-        """Insert at the matching tool result, before any later user text."""
+        """Keep all tool results adjacent, before the image pair and later user text."""
         self.slot = None
         if self.live:
-            self.slot = next(
-                i + 1
-                for i, m in enumerate(messages)
-                if m.get("tool_call_id") == self.live
+            self.slot = vision.result_slot(
+                messages, self.observations[self.live]["position"], self.live
             )
             return (
                 messages[: self.slot]
@@ -324,6 +327,12 @@ class DesignerSession:
 
     def prepare(self, tools: list, choice: str | None) -> None:
         if self.state == "tools":
+            if self.view_batch is not None and (
+                tuple(self.results) != tuple(self.calls) or not self._current()
+            ):
+                self.invalidate()
+                self.state = "blocked"
+                raise FeedbackError("result", len(self.expected) + 1)
             if set(self.results) != set(self.calls):
                 raise FeedbackError("result", len(self.expected) + 1)
             prefix = self.expected
@@ -386,6 +395,7 @@ class DesignerSession:
             slot=self.slot,
             observation=self.observations.get(self.live),
         )
+        self.sent_view = self._version() if self.scene is not None else None
         self.rid = row["request_id"]
         row["designer_intent"] = asdict(self.intent)
         row["designer_binding"] = binding(
@@ -435,11 +445,7 @@ class DesignerSession:
             self.echo = vision.echo(msg)
             self.state = "done"
             return
-        if (
-            choice["finish_reason"] != "tool_calls"
-            or msg.get("content") is not None
-            or set(msg) - {"role", "content", "tool_calls", "reasoning_content"}
-        ):
+        if choice["finish_reason"] != "tool_calls":
             raise FeedbackError("echo", len(self.expected))
         calls = validated_batch(msg, self.enabled, self.seen, len(self.expected))
         self.calls = {cid: (name, args) for cid, name, args in calls}
@@ -449,14 +455,22 @@ class DesignerSession:
         from ..group_accounting import MUTATIONS
 
         names = {name for _, name, _ in calls}
-        if "observe_scene" in names and len(calls) != 1:
-            raise FeedbackError("history", len(self.expected))
+        # validated_batch has checked the whole read-only allowlist before any callback.
+        self.view_batch = None
+        if VIEW in names:
+            if self.scene is None or self.sent_view != self._version():
+                raise FeedbackError("history", len(self.expected))
+            self.invalidate()
+            self.view_batch = self.sent_view
         if names & MUTATIONS:
             self._check_write(len(calls))
         self.echo = vision.echo(msg)
         if marker is not None:
             self.restorable.append(len(self.expected))
         self.state = "tools"
+
+    def _version(self) -> tuple[int, str]:
+        return self.writes.epoch, vision.version(self.scene)
 
     def wrap(self, tool: Any) -> Any:
         async def invoke(ctx: Any, arguments: str) -> Any:
@@ -467,7 +481,34 @@ class DesignerSession:
             async with self.writes.lock:
                 if batch is not self.calls or cid != ctx.tool_call_id:
                     raise FeedbackError("result", len(self.expected))
-                return await locked(ctx, arguments, cid)
+                if self.view_batch is None:
+                    return await locked(ctx, arguments, cid)
+                # The SDK may schedule all functions concurrently. The scene lock
+                # serializes them, but does not by itself prove the issue order.
+                try:
+                    if (
+                        self._version() != self.view_batch
+                        or len(self.results) >= len(batch)
+                        or tuple(batch)[len(self.results)] != cid
+                    ):
+                        raise FeedbackError("result", len(self.expected))
+                    result = await locked(ctx, arguments, cid)
+                    if self._version() != self.view_batch or self.state != "tools":
+                        raise FeedbackError("history", len(self.expected))
+                    if len(self.results) == len(batch):
+                        key, urls, text = self.pending_view
+                        self.observations[key] = vision.observation(
+                            self.refs[-1], key, self.view_batch[1], urls, text
+                        )
+                        self.epoch = self.view_batch[0]
+                        self.live, self.urls, self.stale = key, urls, False
+                        self.pending_view = None
+                    return result
+                except BaseException:
+                    self.pending_view = None
+                    self.invalidate()
+                    self.state = "blocked"
+                    raise
 
         async def locked(ctx: Any, arguments: str, cid: str) -> Any:
             if (
@@ -495,11 +536,7 @@ class DesignerSession:
                 urls, text = vision.callback_parts(output)
                 if originals != urls or not urls or state != vision.version(self.scene):
                     raise FeedbackError("encoding", len(self.expected))
-                self.observations[cid] = vision.observation(
-                    self.refs[-1], cid, state, urls, text
-                )
-                self.epoch = self.writes.epoch
-                self.live, self.urls, self.stale = cid, urls, False
+                self.pending_view = (cid, urls, text)
                 self.results[cid] = text
                 return output
             from ..group_accounting import MUTATIONS
@@ -516,7 +553,9 @@ class DesignerSession:
                 output = await tool.on_invoke_tool(ctx, arguments)
                 if self.live and not self._current():
                     self.invalidate()
-            if not isinstance(output, str):
+            if not isinstance(output, str) or (
+                self.view_batch is not None and not output.strip()
+            ):
                 raise FeedbackError("result", len(self.expected) + 1)
             self.results[cid] = output
             return output
@@ -559,8 +598,21 @@ async def run_designer(
     client = model._client.with_options(max_retries=0)
 
     async def create(**options: Any) -> Any:
+        from openai import APIConnectionError
+
         options["messages"] = guard.project(options["messages"])
-        return await client.chat.completions.create(**options)
+
+        try:
+            return await client.chat.completions.create(**options)
+        except APIConnectionError as exc:
+            # HTTPX hooks run inside the SDK's connection-error boundary.
+            # Preserve unrelated transport exceptions and never retry here.
+            cause = exc.__cause__
+            if isinstance(
+                cause, (DesignerRequestError, DesignerResponseError, DesignerStatusError)
+            ):
+                raise type(cause)(cause.category, cause.position) from exc
+            raise
 
     class Client:
         chat = SimpleNamespace(completions=SimpleNamespace(create=create))

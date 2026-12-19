@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Any
 
 from .contract import sha
-from .designer_feedback import FeedbackError, _hash, _ordered
+from .designer_feedback import FeedbackError, VIEW, _echo, _hash, _ordered
 
 CAPTURE: ContextVar[Callable | None] = ContextVar("q4_observe", default=None)
 PNG = "data:image/png;base64,"
@@ -149,10 +149,39 @@ def normalized(
     return clean
 
 
+def result_slot(messages: list, position: int, cid: str) -> int:
+    """Locate the end of the issuing batch, never split adjacent tool replies."""
+    if type(position) is not int or not 0 <= position < len(messages):
+        raise FeedbackError("history", -1)
+    try:
+        _, calls = _echo(messages[position])
+        ids = [key for key, _, _ in calls]
+        observers = [key for key, name, _ in calls if name == VIEW]
+        if len(set(ids)) != len(ids) or observers != [cid]:
+            raise ValueError("foreign observation")
+        for j, key in enumerate(ids, position + 1):
+            result = messages[j]
+            if (
+                set(result) != {"role", "tool_call_id", "content"}
+                or result["role"] != "tool"
+                or result["tool_call_id"] != key
+                or not isinstance(result["content"], str)
+                or not result["content"].strip()
+            ):
+                raise ValueError("missing or reordered result")
+        end = position + 1 + len(ids)
+        if end < len(messages) and messages[end].get("role") == "tool":
+            raise ValueError("unexpected extra result")
+        return end
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        raise FeedbackError("result", position) from None
+
+
 def echo(msg: dict) -> dict:
     """Canonical assistant envelope of a sealed Chat reply."""
     item = dict(role="assistant")
     if msg.get("tool_calls"):
+        _echo(msg)
         item["tool_calls"] = [
             dict(
                 id=c["id"],
@@ -214,7 +243,12 @@ def check_sources(root: Path, dispatch: dict, messages: list, refs: list) -> set
             root / "repair_wire" / case / f"{rid}.response.json", ref["response_sha256"]
         )
         (choice,) = _read_json(raw)["choices"]
-        if _ordered(echo(choice["message"])) != _ordered(messages[i]):
+        msg = choice["message"]
+        if (
+            choice["finish_reason"] != ("tool_calls" if msg.get("tool_calls") else "stop")
+            or msg.get("role") != "assistant"
+            or _ordered(echo(msg)) != _ordered(messages[i])
+        ):
             raise FeedbackError("echo", i)
         if "reasoning_content" in messages[i]:
             restored.add(i)
@@ -239,20 +273,18 @@ def replay(root: Path, dispatch: dict, messages: list) -> set[int]:
             or media(urls) != frame["views"]
             or not frame["scene_sha256"]
             or frame["observed_ns"] <= 0
-            or items[slot - 1].get("tool_call_id") != frame["call_id"]
-            or _hash(items[slot - 1]["content"]) != frame["confirmation_sha256"]
-            or slot != frame["position"] + 2
+            or slot != result_slot(items, frame["position"], frame["call_id"])
             or not any(
                 all(frame[k] == value for k, value in r.items())
                 for r in context["sources"]
             )
         ):
             raise FeedbackError("encoding", slot)
-        (call,) = items[slot - 2]["tool_calls"]
-        if (
-            call["function"]["name"] != "observe_scene"
-            or call["id"] != frame["call_id"]
-        ):
+        result = next(
+            m for m in items[frame["position"] + 1 : slot]
+            if m["tool_call_id"] == frame["call_id"]
+        )
+        if _hash(result["content"]) != frame["confirmation_sha256"]:
             raise FeedbackError("result", slot)
     elif slot is not None:
         raise FeedbackError("encoding", -1)

@@ -11,6 +11,8 @@ from scenesmith.agent_utils.thinking import chat_template_kwargs_from_effort
 from scenesmith.scene_expert.qwen4.contract import ALIAS
 from scenesmith.scene_expert.qwen4.designer_feedback import (
     FeedbackError,
+    history_ids,
+    validated_batch,
     verify_followup,
     verify_exchange,
 )
@@ -75,6 +77,28 @@ def _turn():
     return prompt, reply, follow, values
 
 
+@pytest.mark.parametrize("index", [0, 1])
+def test_observation_projection_waits_for_all_results(index):
+    from scenesmith.scene_expert.qwen4.observation import result_slot
+
+    prompt, reply, messages, outputs = _turn()
+    calls = reply["tool_calls"]
+    for i, call in enumerate(calls):
+        name = "observe_scene" if i == index else "list_available_assets"
+        call["function"] = dict(name=name, arguments="{}")
+    reply["content"] = ""
+    messages[1]["tool_calls"] = deepcopy(calls)
+    verify_followup(prompt, reply, messages, outputs)
+    cid = calls[index]["id"]
+    assert result_slot(messages, 1, cid) == len(messages)
+    for tail in (messages[2:3], messages[:1:-1], messages[2:] + messages[-1:]):
+        with pytest.raises(FeedbackError):
+            result_slot(messages[:2] + tail, 1, cid)
+    messages[1]["tool_calls"][1 - index]["function"]["name"] = "move_furniture_tool"
+    with pytest.raises(FeedbackError):
+        result_slot(messages, 1, cid)
+
+
 def test_projection_is_read_only():
     p, r, m, v = _turn()
     before = json.dumps([p, r, m, v])
@@ -82,11 +106,13 @@ def test_projection_is_read_only():
     assert output["calls"] == 2 and "kept" not in json.dumps(output)
     assert json.dumps([p, r, m, v]) == before
     m[1]["content"] = ""
-    with pytest.raises(FeedbackError, match="echo at 1"):
-        verify_followup(p, r, m, v)
+    empty = verify_followup(p, r, m, v)
+    assert empty["echo_sha256"] != output["echo_sha256"]
+    assert empty["response_message_sha256"] == output["response_message_sha256"]
     r["content"] = "visible"
     m[1]["content"] = "visible"
-    verify_followup(p, r, m, v)
+    with pytest.raises(FeedbackError, match="echo at 1"):
+        verify_followup(p, r, m, v)
     del m[1]["content"]
     with pytest.raises(FeedbackError, match="echo at 1"):
         verify_followup(p, r, m, v)
@@ -240,3 +266,32 @@ def test_sdk_source_not_the_wire_itself(tmp_path):
     seal()
     with pytest.raises(FeedbackError, match="result"):
         read()
+
+@pytest.mark.parametrize("second", ["observe_scene", "move_furniture_tool"])
+def test_closed_ids_cannot_authorize_an_unsafe_live_batch(second):
+    from scenesmith.scene_expert.qwen4.designer_session import DesignerSession
+
+    events = []
+    for cid, name in (("a", "observe_scene"), ("b", second)):
+        events.append(
+            dict(type="function_call", name=name, call_id=cid, arguments="{}")
+        )
+    events.extend(
+        dict(type="function_call_output", call_id=k, output="ok") for k in ("a", "b")
+    )
+    session = DesignerSession("decision", "test")
+    session.start([*events, dict(role="user", content="next")])
+    assert session.seen == {"a", "b"}
+    assert session.live is None and session.observations == {}
+    batch = next(m for m in session.expected if m.get("tool_calls"))
+    enabled = {"observe_scene", second}
+    seen = set()
+    with pytest.raises(FeedbackError, match="echo"):
+        validated_batch(batch, enabled, seen, 1)
+    assert not seen
+    single = dict(batch, tool_calls=batch["tool_calls"][:1])
+    with pytest.raises(FeedbackError, match="echo"):
+        validated_batch(single, enabled, session.seen, 1)
+    for content in (" ", "unknown", False):
+        with pytest.raises(FeedbackError, match="history"):
+            history_ids([dict(batch, content=content), *session.expected[-3:]])

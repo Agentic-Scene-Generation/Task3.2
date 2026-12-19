@@ -17,6 +17,7 @@ from control import d_provider as dp
 from scenesmith.scene_expert import natural_visit
 from scenesmith.scene_expert import routing_dispatch as routing
 from scenesmith.scene_expert.group_accounting import MUTATIONS
+from scenesmith.scene_expert.qwen4 import designer_feedback as feedback
 from scenesmith.scene_expert.qwen4 import designer_intent as intent
 from scenesmith.scene_expert.qwen4 import designer_session as sdk
 from scenesmith.scene_expert.qwen4 import observation as vision
@@ -286,6 +287,7 @@ def _program(*, signed: bool = False) -> dict[str, str]:
         d_read_sat,
         visit,
         sdk,
+        feedback,
         intent,
         vision,
         routing,
@@ -456,10 +458,8 @@ def restore(
         ids.add(rid)
         projection = list(messages)
         if live is not None:
-            cid, urls, reference = live
-            slot = next(
-                k + 1 for k, m in enumerate(messages) if m.get("tool_call_id") == cid
-            )
+            cid, urls, reference, position, ordinal, response_pin = live
+            slot = vision.result_slot(messages, position, cid)
             projection.insert(slot, vision.carrier(urls))
             obs = req["designer_context"]["observation"]
             check(
@@ -467,6 +467,11 @@ def restore(
                 and obs["scene_sha256"] == _frame(blobs, frame, parent, epoch).state
                 and obs["views"] == vision.media(urls)
                 and obs["request_id"] == reference
+                and obs["position"] == position
+                and obs["turn"] == ordinal
+                and obs["response_sha256"] == response_pin
+                and obs["decision_id"] == checkpoint["decision"]
+                and obs["confirmation_sha256"] == observed[cid]["confirmation_sha256"]
                 and req["designer_context"]["slot"] == slot,
                 "changed view provenance",
             )
@@ -550,7 +555,11 @@ def restore(
         check(
             len(props) == len(calls) and not call_ids.intersection(props), "reused call"
         )
-        call_ids.update(props)
+        feedback.validated_batch(
+            msg, {t["function"]["name"] for t in body["tools"]}, call_ids, len(messages)
+        )
+        if any(a["function"]["name"] == feedback.VIEW for a in calls):
+            check([x["call"] for x in turn["callbacks"]] == calls, "view callback order")
         for event in turn["callbacks"]:
             call = event["call"]
             cid = call["id"]
@@ -584,14 +593,14 @@ def restore(
             if name == "observe_scene":
                 urls = [blobs.get(k).decode() for k in event["views"]]
                 check(
-                    len(calls) == 1 and vision.media(urls) == event["media"],
+                    vision.media(urls) == event["media"],
                     "bad observation callback",
                 )
                 observed[cid] = {
                     "views": event["media"],
                     "confirmation_sha256": digest(e._wire(result)),
                 }
-                live = (cid, urls, rid)
+                live = (cid, urls, rid, len(messages), i, previous)
         check(set(outputs) == set(props), "missing callback")
         messages.append(vision.echo(msg))
         messages.extend(

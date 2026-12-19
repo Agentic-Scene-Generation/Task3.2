@@ -23,6 +23,24 @@ class FeedbackError(ValueError):
         super().__init__(f"{category} at {position}")
 
 
+class DesignerResponseError(FeedbackError):
+    """Local validation failed after the complete HTTP 200 entity was read."""
+
+
+class DesignerRequestError(FeedbackError):
+    """Local dispatch validation failed before transmission."""
+
+
+class DesignerStatusError(FeedbackError):
+    """An HTTP response arrived with a non-success status."""
+
+
+# Native furniture tools with no arguments or scene edits. Never infer
+# read-only status from absence in the mutation registry.
+VIEW = "observe_scene"
+VIEW_READS = frozenset({"list_available_assets", "get_current_scene_state"})
+
+
 def _ordered(value: Any) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
@@ -52,13 +70,13 @@ def _call(call: dict) -> tuple[str, str, str]:
     if not all(isinstance(k, str) and k.strip() for k in (cid, name, raw)):
         raise ValueError("expected verbatim arguments")
     args = json.loads(raw, object_pairs_hook=_unique)
-    if not isinstance(args, dict):
+    if not isinstance(args, dict) or ((name == VIEW or name in VIEW_READS) and args):
         raise ValueError("arguments must be an object")
     _ordered(args)  # Reject nonfinite values, but compare the original spelling below.
     return cid, name, raw
 
 
-def _echo(message: dict) -> tuple[bytes, list]:
+def _envelope(message: dict) -> tuple[bytes, list]:
     if (
         not isinstance(message, dict)
         or message.get("role") != "assistant"
@@ -69,9 +87,9 @@ def _echo(message: dict) -> tuple[bytes, list]:
         or {"reasoning", "reasoning_content"} <= message.keys()
     ):
         raise ValueError("unsupported assistant envelope")
-    if message.get("content") is not None and not isinstance(message["content"], str):
-        raise ValueError("unsupported assistant text")
-    # The SDK omits null content for a tool-only assistant. Keep empty text distinct.
+    if message.get("content") not in (None, ""):
+        raise ValueError("unexpected tool message content")
+    # Project only tool-only assistant text. Never modify the signed wire record.
     # Envelope key order is structural. Tool order and argument bytes are visible.
     fields = {
         key: message[key]
@@ -80,9 +98,16 @@ def _echo(message: dict) -> tuple[bytes, list]:
     }
     if not all(isinstance(v, str) for v in fields.values()):
         raise ValueError("unsupported reasoning field")
-    return _ordered([message.get("content"), fields]), [
-        _call(c) for c in message["tool_calls"]
-    ]
+    calls = [_call(c) for c in message["tool_calls"]]
+    return _ordered([None, fields]), calls
+
+
+def _echo(message: dict) -> tuple[bytes, list]:
+    envelope, calls = _envelope(message)
+    names = [name for _, name, _ in calls]
+    if VIEW in names and (names.count(VIEW) != 1 or set(names) - VIEW_READS - {VIEW}):
+        raise ValueError("unsafe observation batch")
+    return envelope, calls
 
 
 def verify_followup(
@@ -100,9 +125,7 @@ def verify_followup(
                 raise FeedbackError(category, position)
         category, position = "echo", len(prompt)
         original = _echo(assistant)
-        if original != _echo(followup[position]) or (
-            "content" not in assistant and "content" in followup[position]
-        ):
+        if original != _echo(followup[position]):
             raise FeedbackError(category, position)
         ids = [item[0] for item in original[1]]
         if len(set(ids)) != len(ids):
@@ -202,7 +225,9 @@ def history_ids(messages: list[dict]) -> set[str]:
             elif message.get("tool_calls"):
                 if role != "assistant":
                     raise FeedbackError("history", i)
-                ids = [_call(c)[0] for c in message["tool_calls"]]
+                # Already-closed history only reserves IDs, never a live view.
+                # Current replies and their echoes still require a safe batch.
+                ids = [cid for cid, _, _ in _envelope(message)[1]]
                 if len(ids) != len(set(ids)) or seen.intersection(ids):
                     raise FeedbackError("history", i)
                 seen.update(ids)
@@ -219,6 +244,12 @@ def validated_batch(
 ) -> list:
     """Validate the full batch before exposing any single action to a callback."""
     try:
+        marker = reply.get("reasoning_content")
+        if "reasoning" in reply or (
+            "reasoning_content" in reply
+            and (not isinstance(marker, str) or not marker or marker != marker.strip())
+        ):
+            raise ValueError("unsupported reasoning echo")
         _, calls = _echo(reply)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise FeedbackError("echo", position) from None
