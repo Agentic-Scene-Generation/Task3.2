@@ -123,7 +123,7 @@ class Campaign(Frozen):
 
     project: Name
     campaign_id: Name
-    model: Literal["gpt-6.2-astra"]
+    model: Literal["gpt-6.3-astra"]
     returned_model: Name
     prices: Prices | UsageMeter
     available: Capacity

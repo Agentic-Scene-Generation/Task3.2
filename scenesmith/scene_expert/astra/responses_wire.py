@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 BASE = "https://wenzhan.services.ai.azure.com/openai/v1"
-MODEL = "gpt-6.2-astra"
+MODEL = "gpt-6.3-astra"
 INCLUDE = ["reasoning.encrypted_content"]
 
 
