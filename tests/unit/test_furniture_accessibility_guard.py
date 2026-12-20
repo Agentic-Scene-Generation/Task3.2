@@ -243,3 +243,39 @@ def test_degraded_storage_is_only_repaired_when_requested(
 
     assert [fix.subject_id for fix in fixes] == ["storage_piece"]
     assert math.isclose(float(storage.transform.translation()[0]), 0.2, abs_tol=1e-8)
+
+
+def test_storage_front_respects_typed_budget_and_preserves_custom_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A typed zero budget must also work after converting an experiment config."""
+    from scenesmith.scenebenchmark_critic.config import AutoRepairConfig
+
+    scene, _, _, _ = _scene(tmp_path)
+    auto = AutoRepairConfig(storage_accessibility_budget=0)
+    cfg = CriticConfig(enabled=True, auto_repair=auto, extra={"marker": 37})
+    seen: list[CriticConfig] = []
+
+    def capture(_scene: RoomScene, config: CriticConfig) -> dict:
+        seen.append(config)
+        return {}
+
+    monkeypatch.setattr(furniture_accessibility_guard, "_evaluate", capture)
+    assert improve_storage_front_access(scene, config=cfg) == []
+    assert improve_storage_front_access(
+        scene,
+        config={
+            "scenebenchmark_critic": {
+                "enabled": True,
+                "auto_repair": {"storage_accessibility_budget": 0},
+            }
+        },
+    ) == []
+    assert improve_storage_front_access(scene, config=CriticConfig(enabled=False)) == []
+    assert improve_storage_front_access(scene) == []
+    assert seen == []
+    active = CriticConfig(enabled=True, extra={"marker": 37})
+    assert improve_storage_front_access(scene, config=active) == []
+    assert len(seen) == 1 and seen[0].enabled
+    assert seen[0].metrics == ("spatial_accessibility", "functional_dependency")
+    assert seen[0].extra == active.extra and seen[0].extra is not active.extra

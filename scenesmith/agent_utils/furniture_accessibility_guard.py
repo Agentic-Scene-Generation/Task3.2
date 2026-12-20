@@ -124,7 +124,9 @@ def improve_storage_front_access(
     Degraded access remains accepted by default.  Coordinated relation repairs
     can opt in to improving it when moving an anchor creates a new bottleneck.
     """
-    base_config = critic_config_from_any(config) if config is not None else CriticConfig()
+    base_config = (
+        config if isinstance(config, CriticConfig) else critic_config_from_any(config)
+    )
     if not base_config.enabled:
         return []
     if not base_config.auto_repair.should_repair("storage_accessibility"):
@@ -220,8 +222,7 @@ def improve_storage_front_access(
     return fixes
 
 
-def _spatial_config(config: CriticConfig | Any | None) -> CriticConfig:
-    base = critic_config_from_any(config) if config is not None else CriticConfig()
+def _spatial_config(base: CriticConfig) -> CriticConfig:
     return replace(
         base,
         metrics=("spatial_accessibility", "functional_dependency"),
