@@ -91,7 +91,18 @@ def prove(shell: dict, room: dict, rect: tuple, lanes, eps: float) -> list[str]:
         start, end, center = map(
             np.asarray, (o["wall_start"], o["wall_end"], o["center_world"])
         )
+        # The native sweep starts at the leading edge and adds half the width.
+        # Both directed walls and their reversed representations must locate the
+        # exact aperture certified by the visual and collision solids.
+        offset = o["position_along_wall"]
         w = o["width"]
+        check(
+            type(offset) in (int, float)
+            and type(w) in (int, float)
+            and 0 <= offset < float("inf")
+            and 2 * eps < w < float("inf"),
+            "unbound opening",
+        )
         z = o["sill_height"]
         h = o["height"]
         along = (center[u] - w / 2, center[u] + w / 2)
@@ -101,14 +112,14 @@ def prove(shell: dict, room: dict, rect: tuple, lanes, eps: float) -> list[str]:
         check(
             key
             and key not in ids
-            and w > 2 * eps
             and h > 2 * eps
             and 0 <= z < z + h <= height + eps
             and (kind == "window" or z == 0)
             and center.shape == (3,)
             and abs(center[2] - (z + h / 2)) <= eps
             and all(abs(p[axis] - edge) <= eps for p in (start, end, center))
-            and abs(abs(center[u] - start[u]) - o["position_along_wall"]) <= eps
+            and offset + w <= right - left + eps
+            and abs(abs(center[u] - start[u]) - (offset + w / 2)) <= eps
             and rect[u] <= left <= along[0]
             and along[1] <= right <= rect[u + 2]
             and (not normal or (normal[axis] == inward and normal[u] == 0)),

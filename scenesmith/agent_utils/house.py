@@ -202,7 +202,7 @@ class ClearanceOpeningData:
     """Wall end point [x, y] for open connection sweep."""
 
     position_along_wall: float
-    """Distance from wall start to opening center."""
+    """Offset of the leading opening edge measured from wall_start toward wall_end."""
 
     wall_id: str | None = None
     """Stable wall identifier; required to disambiguate polygon edges."""

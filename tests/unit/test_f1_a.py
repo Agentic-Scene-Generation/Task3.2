@@ -4850,7 +4850,7 @@ def parent_example(draft, root):
             "clearance_bbox_max": None,
             "wall_start": [-4.0, -4.0],
             "wall_end": [4.0, -4.0],
-            "position_along_wall": 0.55,
+            "position_along_wall": 0.10,
             "wall_inward_normal": [0.0, 1.0],
         }
     ]
@@ -5925,6 +5925,12 @@ def test_prefix_live_continuation_rejects_replaced_or_spent_request(
         ("control", True),
         ("floor_only", False),
         ("south_gone", False),
+        ("reversed_wall", True),
+        ("reversed_without_mirror", False),
+        ("offset_at_center", False),
+        ("offset_boolean", False),
+        ("offset_negative", False),
+        ("offset_nonfinite", False),
         ("visual_gone", False),
         ("collision_gone", False),
         ("split", True),
@@ -5971,6 +5977,22 @@ def test_prefix_boundary_material(tmp_path, case, ok):
             ).text = " ".join(map(str, size))
 
     lanes = [(-4.0, -4.0, -3.0, -2.0)]
+    opening = geom["openings"][0]
+    if case in ("reversed_wall", "reversed_without_mirror"):
+        opening["wall_start"], opening["wall_end"] = (
+            opening["wall_end"],
+            opening["wall_start"],
+        )
+        if case == "reversed_wall":
+            opening["position_along_wall"] = 7.0  # 8.0 - 0.1 - 0.9
+    invalid = {
+        "offset_at_center": 0.55,
+        "offset_boolean": False,
+        "offset_negative": -0.1,
+        "offset_nonfinite": float("inf"),
+    }
+    if case in invalid:
+        opening["position_along_wall"] = invalid[case]
     north_window = case in ("window", "no_sill", "no_lintel", "blocked_window")
     if north_window:
         geom["openings"].append(
@@ -5983,7 +6005,7 @@ def test_prefix_boundary_material(tmp_path, case, ok):
                 "wall_inward_normal": [0.0, -1.0],
                 "wall_start": [-4.0, 4.0],
                 "wall_end": [4.0, 4.0],
-                "position_along_wall": 4.0,
+                "position_along_wall": 3.0,
                 "width": 2.0,
                 "sill_height": 0.75,
                 "height": 1.0,
@@ -5998,7 +6020,7 @@ def test_prefix_boundary_material(tmp_path, case, ok):
                 "wall_inward_normal": [0.0, -1.0],
                 "wall_start": [-4.0, 4.0],
                 "wall_end": [4.0, 4.0],
-                "position_along_wall": 4.0,
+                "position_along_wall": 0.0,
                 "center_world": [0.0, 4.0, 1.25],
                 "height": 2.5,
                 "width": 8.0,
@@ -6067,6 +6089,9 @@ def test_prefix_boundary_material(tmp_path, case, ok):
     args = (tmp_path, geom, {}, (-4.0, -4.0, 4.0, 4.0), tuple(lanes), 1e-8)
     if ok:
         assert "south_entry" in d_geometry.entrances(*args)
+    elif case in invalid or case == "reversed_without_mirror":
+        with pytest.raises(ValueError, match="unbound opening"):
+            d_geometry.entrances(*args)
     else:
         with pytest.raises(
             ValueError, match="missing .* wall|blocked .* opening|unsupported open"
