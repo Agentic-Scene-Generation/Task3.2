@@ -487,6 +487,44 @@ def _stream(kind: str, ctx: rt.PairIdentity, t: b.Trace | None = None) -> rt.Sco
     return rt.ScoreStream(t, ctx, tuple(rows))
 
 
+def test_f2_forward_kl_near_ties_and_direction() -> None:
+    """A rare-token change must preserve the order of two nearby proposals."""
+    import math
+
+    teacher = np.zeros(n.V, dtype=np.float32)
+    teacher[0] = 10.0
+    q = 1.0 / (n.V - 1 + math.exp(10.0))
+    observed = []
+    for delta in (0.0, 0.0625, 0.125, 0.25):
+        student = teacher.copy()
+        student[1] = delta
+        # Only one unnormalized probability changes, by a factor exp(delta).
+        normalizer = math.log1p(q * math.expm1(delta))
+        expected = normalizer - q * delta
+        loss = rt.forward_kl(student, teacher)
+        assert isinstance(loss, np.float32)
+        assert float(loss) == pytest.approx(expected, rel=2e-6, abs=1e-16)
+        assert rt.forward_kl(student + 32, teacher - 16) == loss
+        reverse = delta * q * math.exp(delta - normalizer) - normalizer
+        assert float(rt.forward_kl(teacher, student)) == pytest.approx(reverse, rel=2e-6, abs=1e-16)
+        observed.append(loss)
+    assert all(x < y for x, y in zip(observed, observed[1:]))
+
+
+def test_f2_forward_kl_far_apart_and_invalid() -> None:
+    """Opposite point masses exercise both tails without exponentiating large ratios."""
+    teacher = np.full(n.V, -2000.0, dtype=np.float32)
+    teacher[1] = 0.0
+    student = teacher[::-1].copy()
+    assert rt.forward_kl(student, teacher) == 2000.0
+    assert rt.forward_kl(teacher, teacher) == 0.0
+    for bad in (teacher[:-1], teacher.astype(np.float64), np.full_like(teacher, np.nan)):
+        with pytest.raises(ValueError, match="logits"):
+            rt.forward_kl(bad, teacher)
+        with pytest.raises(ValueError, match="logits"):
+            rt.forward_kl(teacher, bad)
+
+
 def test_f2_same_prefix_alignment() -> None:
     ctx = _identity(approved=ds.KINDS)
     s, t = _stream("student", ctx), _stream("teacher", ctx)

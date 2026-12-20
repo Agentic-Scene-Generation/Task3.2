@@ -173,16 +173,25 @@ def _checked_rows(
 
 
 def forward_kl(student: np.ndarray, teacher: np.ndarray) -> np.float32:
-    """Single-row diagnostic forward KL, FP32 and full vocabulary, no gradient."""
+    """Compute KL(teacher || student) with a full-vocabulary FP32 input and result."""
     def logp(z: np.ndarray) -> np.ndarray:
         require(z.dtype == np.float32 and z.shape == (V,) and np.isfinite(z).all(), "logits")
-        shifted = z - np.max(z)
-        return shifted - np.log(np.sum(np.exp(shifted), dtype=np.float32))
+        shifted = z.astype(np.float64)
+        shifted -= shifted.max()
+        return shifted - np.log(np.exp(shifted).sum())
 
-    p, q = logp(student), logp(teacher)
-    value = np.sum(np.exp(q) * (q - p), dtype=np.float32)
-    require(bool(np.isfinite(value)), "nonfinite KL")
-    return value
+    log_p, log_q = logp(student), logp(teacher)
+    # Add sum(p - q) = 0. Each term q * (exp(r) - 1 - r) is nonnegative,
+    # avoiding cancellation across tokens for nearly identical score rows.
+    r = log_p - log_q
+    small = r <= 1.0
+    x = r[small]
+    value = np.sum(np.exp(log_q[small]) * (np.expm1(x) - x))
+    # exp(r) can overflow when the student puts mass on a rare teacher token.
+    large = ~small
+    value += np.sum(np.exp(log_p[large]) - np.exp(log_q[large]) * (1.0 + r[large]))
+    require(bool(0.0 <= value <= float(np.finfo(np.float32).max)), "nonfinite KL")
+    return np.float32(value)
 
 
 def validate_targets(
