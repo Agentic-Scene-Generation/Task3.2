@@ -650,13 +650,29 @@ class ColdGrant(f.F1):
             raise ValueError("untrusted approval") from error
 
 
+class RecoveryPlan(ColdPlan):
+    """Same-room D only. Bind the PI-reviewed replay material into the signed plan."""
+
+    schema_id: Literal["scenersi.f2.cold.3"]
+    kind: Literal["f1_d_recover"]
+    recovery: Hash
+
+
+class RecoveryGrant(ColdGrant):
+    """A fresh signature, never interchangeable with a normal first visit."""
+
+    order: Literal["SR-20261220-D108-RESUME"]
+    purpose: Literal["f1_d_recover"]
+
+
 def cold_gate(
     plan: ColdPlan, grant: ColdGrant, allocation: Allocation, job: Job, now: int
 ) -> int:
     """Verify the external bindings again before accessing any source material."""
     a = plan.assignment
     check(
-        grant.plan == plan.pin
+        grant.purpose == plan.kind
+        and grant.plan == plan.pin
         and grant.allocation == allocation.pin
         and job == plan.job == allocation.job
         and f.unique(plan.readers)
@@ -1518,15 +1534,18 @@ def _d_review(
     )
 
 
-def run_cold(tree: Path, job: Job) -> f.Extraction:
+def run_cold(tree: Path, job: Job, *, recover: bool = False) -> f.Extraction:
     """Only the independently signed D release may supply a live scene binding."""
     import signal
 
     from .schema import read
 
     root = tree / "control"
-    release = ColdPlan.decode(_pinned(root / "PLAN.json", os.environ["PI_PLAN_SHA"]))
-    grant = ColdGrant.decode(
+    plan_type, grant_type = (
+        (RecoveryPlan, RecoveryGrant) if recover else (ColdPlan, ColdGrant)
+    )
+    release = plan_type.decode(_pinned(root / "PLAN.json", os.environ["PI_PLAN_SHA"]))
+    grant = grant_type.decode(
         _pinned(root / "APPROVAL.json", os.environ["PI_APPROVAL_SHA"])
     )
     allocation = Allocation.decode(
@@ -1555,6 +1574,10 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
         "D",
         parent_u=release.parent_u,
     )
+    recovery = None
+    if recover:
+        from control import d_resume
+        recovery = d_resume.authorize(tree, release, data, time.time_ns())
     output = tree / "outputs" / "scenersi" / job.run
     check(
         not output.exists()
@@ -1574,11 +1597,16 @@ def run_cold(tree: Path, job: Job) -> f.Extraction:
     else:
         d_render.before_claim(tree, release, prompts[release.assignment.pin], data)
     deadline = cold_gate(release, grant, allocation, job, time.time_ns())
+    if recovery is not None:
+        deadline = min(deadline, recovery.deadline)
+        check(time.time_ns() < deadline, "expired recovery")
     claim_once(tree.parent / "opsd_ledger" / "cold", job.run, release.pin)
     private = output / "private"
     private.mkdir(parents=True, mode=0o700)
     capture = ColdCapture(release, private, deadline)
     capture.prefix_authority = (grant.pin, allocation.pin, public_key)
+    if recovery is not None:
+        capture.recovery = recovery
     result = None
 
     def stop(*_: object) -> None:
@@ -1637,7 +1665,7 @@ def main() -> int:
 
         return read_only(args.run_id, args.plan, args.approval, args.allocation)
     offline_c = args.kind in {f"f1_c_{k.lower()}" for k in c.ARMS}
-    if (args.kind != "f1_d" and not offline_c) or (
+    if (args.kind not in ("f1_d", "f1_d_recover") and not offline_c) or (
         args.plan,
         args.approval,
         args.allocation,
@@ -1658,7 +1686,7 @@ def main() -> int:
 
             c_offline.run(Path.cwd().resolve(), args.kind, job)
             return 0
-        result = run_cold(Path.cwd().resolve(), job)
+        result = run_cold(Path.cwd().resolve(), job, recover=args.kind == "f1_d_recover")
         return 0 if result.event else 3
     except (ValueError, KeyError, OSError, ImportError) as exc:
         _LOG.error("Stage unavailable (%s)", type(exc).__name__)

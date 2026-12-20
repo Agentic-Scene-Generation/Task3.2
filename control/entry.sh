@@ -5,7 +5,7 @@ set -euo pipefail
 : "${ACP_JOB_UID:?}" "${ACP_WORKER_UID:?}"
 case "$1" in
   f1_w_native) module=scenesmith.scene_expert.qwen4.native_score_v2 ;;
-  f1_d)
+  f1_d|f1_d_recover)
     [[ "$3" == control/PLAN.json && "$4" == control/APPROVAL.json && "$5" == control/ALLOCATION.json ]] || exit 2
     [[ "$(pwd -P)" == "${RELEASE_TREE:?}" ]] || exit 2
     umask 077

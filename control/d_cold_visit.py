@@ -107,6 +107,8 @@ async def signed_session(
         and runtime._transport is None,
         "unbound prefix transport",
     )
+    recovery = getattr(cap, "recovery", None)
+    check((cap.plan.kind == "f1_d_recover") == (recovery is not None), "wrong visit purpose")
     bridge = d_native.Bridge(cap, runtime)
     cap.prefix_only = True
     service_pin = ownership()
@@ -166,6 +168,9 @@ async def signed_session(
             "deadline_ns": journal.scope["deadline_ns"],
             "readers": list(cap.reader_pins),
         }
+        if recovery is not None:
+            recovery.pending(request, journal)
+            material["recovery"] = recovery.continuation()
         encoded = e._wire(material)
         # Write complete bytes before publishing the ready marker to the external signer.
         cap._save("continue_request.json", encoded)
@@ -204,6 +209,8 @@ async def signed_session(
 
     try:
         check(not await session.get_items(), "nonempty cold session")
+        if recovery is not None:
+            runtime._transport = recovery.transport(ownership, service_pin)
         journal = await d_prefix.drive(
             runtime,
             parent,
@@ -301,3 +308,5 @@ async def signed_session(
         raise
     finally:
         session.close()
+        if recovery is not None:
+            runtime._transport = None

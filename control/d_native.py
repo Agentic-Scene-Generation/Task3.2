@@ -412,6 +412,9 @@ def _owned_visit(
 
         tree = cap.private.parents[3]
         parent = d_cold_visit.origin(tree, cap.plan, description, data)
+    recovery = getattr(cap, "recovery", None)
+    if recovery is not None:
+        recovery.bind(cap, receipt, parent, runtime)
     settings = {"seed": parent.seed} if registered else {}
     with service.owned_service(cap.private, port, identity, **settings) as (
         client,
@@ -461,7 +464,9 @@ def _owned_visit(
                     exercise(cap, description, data, runtime, receipt=receipt)
                 )
         bound()
-        if cap.requests or not registered:
+        if recovery is not None:
+            recovery.finish(cap, identity, pin)
+        elif cap.requests or not registered:
             _join(cap, identity, pin)
         else:
             check(
@@ -481,7 +486,12 @@ def run(capture: e.ColdCapture, description: str, data: bytes) -> dict:
         == Path(__file__).with_name("d_provider.py").resolve(),
         "wrong runtime provider",
     )
-    runtime = d_provider.open_visit(capture.private, description, data)
+    recover = capture.plan.kind == "f1_d_recover"
+    check(recover == hasattr(capture, "recovery"), "recovery purpose mismatch")
+    if recover:
+        runtime = d_provider.open_visit(capture.private, description, data, recover=True)
+    else:
+        runtime = d_provider.open_visit(capture.private, description, data)
     try:
         return _owned_visit(capture, description, data, runtime)
     except BaseException as exc:

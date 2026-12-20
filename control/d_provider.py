@@ -344,6 +344,11 @@ class Provider:
             and e.Snapshot.read(self.scene, 0, self.asset) == self.start,
             "designer drift",
         )
+        if getattr(getattr(self, "plan", None), "kind", None) == "f1_d_recover":
+            from control.d_resume import ReplayTransport
+            check(isinstance(self._transport, ReplayTransport) and hooks.get("response"),
+                  "missing recovery transport or native receipt")
+            hooks = {**hooks, "response": [*hooks["response"], self._transport.gate.confirm]}
         self.opened = True
         async with httpx.AsyncClient(
             event_hooks=hooks, trust_env=False, transport=self._transport
@@ -590,7 +595,7 @@ def load_readers(root: Path, site: Site, pins: tuple[str, ...]) -> dict:
     return {k: _reader(root, k, site) for k in pins}
 
 
-def open_visit(private: Path, description: str, data: bytes) -> Provider:
+def open_visit(private: Path, description: str, data: bytes, *, recover: bool = False) -> Provider:
     """Load a previously verified, claimed allocation from the D-only release tree."""
     import os
     import time
@@ -602,8 +607,11 @@ def open_visit(private: Path, description: str, data: bytes) -> Provider:
         and private.resolve() == private,
         "foreign root",
     )
-    plan = e.ColdPlan.decode(e._pinned(ctrl / "PLAN.json", os.environ["PI_PLAN_SHA"]))
-    grant = e.ColdGrant.decode(
+    plan_type, grant_type = (
+        (e.RecoveryPlan, e.RecoveryGrant) if recover else (e.ColdPlan, e.ColdGrant)
+    )
+    plan = plan_type.decode(e._pinned(ctrl / "PLAN.json", os.environ["PI_PLAN_SHA"]))
+    grant = grant_type.decode(
         e._pinned(ctrl / "APPROVAL.json", os.environ["PI_APPROVAL_SHA"])
     )
     allocation = e.Allocation.decode(

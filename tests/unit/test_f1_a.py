@@ -4091,9 +4091,11 @@ def _release_fixture(
         if registered:
             original_run = e.run_cold
 
-            def checked_run(*args):
+            def checked_run(*args, recover=False):
+                # This fixture is a normal first visit, never a D108 recovery.
+                assert recover is False
                 try:
-                    return original_run(*args)
+                    return original_run(*args, recover=recover)
                 except Exception as error:
                     if not (
                         tree
