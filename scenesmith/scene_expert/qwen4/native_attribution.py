@@ -147,17 +147,21 @@ def audit(
         expected = actual.model_copy(update={"original": original})
         require(expected.model_dump_json().encode() == payload, "snapshot replay")
         require([k for k, _ in room.checks[:2]] == ["lift", "lift"], "grounding checks")
+        same = original == receipt.arguments
         branches = room.checks[2:]
         normal = [("wall", True), ("opening", True)]
         if branches == normal:
             fallback = "none"
         elif branches == [("wall", False), *normal]:
             fallback = "wall"
-        elif branches == [("wall", True), ("opening", False), ("opening", True)]:
-            fallback = "opening"
+        elif branches == [
+            ("wall", True), ("opening", False), ("opening", True), ("wall", True)
+        ] and all(type(ok) is bool for _, ok in branches):
+            # The base footprint must pass after the opening fallback.
+            # A rewritten dispatch is replayable but not the proposed action.
+            fallback = "opening" if same else None
         else:
             return Audit(reason="unknown controller path")
-        same = original == receipt.arguments
         return Audit(
             unchanged=same,
             replayed=True,

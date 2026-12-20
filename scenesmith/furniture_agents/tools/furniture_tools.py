@@ -870,6 +870,19 @@ class FurnitureTools:
                     transform=base_transform,
                 )
                 if base_opening_valid:
+                    # A valid noisy footprint says nothing about the base pose.
+                    # If noise failed bounds, the base already passed above.
+                    if valid_noisy:
+                        valid_base, base_error = self._check_object_bounds_for_transform(
+                            scene_obj=scene_object,
+                            transform=base_transform,
+                        )
+                        if not valid_base:
+                            return self._create_failure_result(
+                                asset_id=asset_id,
+                                message=base_error,
+                                error_type=FurnitureErrorType.POSITION_OUT_OF_BOUNDS,
+                            )
                     console_logger.info(
                         "Placement noise would enter an opening clearance for %s; "
                         "using un-noised transform",
