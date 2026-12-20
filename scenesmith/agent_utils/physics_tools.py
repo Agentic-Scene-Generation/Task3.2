@@ -1,7 +1,8 @@
 """Physics computation utilities for inertia and mass properties."""
 
 import logging
-
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,11 @@ from scenesmith.agent_utils.physics_validation import (
 from scenesmith.agent_utils.room import AgentType, RoomScene, UniqueID
 
 console_logger = logging.getLogger(__name__)
+
+# Optional synchronous notifications only. Observers cannot supply tool results.
+PHYSICS_READ: ContextVar[Callable[[str, object, DictConfig, object], None] | None] = (
+    ContextVar("physics_read", default=None)
+)
 
 
 def _is_geometry_construction_error(exc: Exception) -> bool:
@@ -295,7 +301,7 @@ def check_physics_violations(
             "Drake geometry construction failed during physics validation"
         )
         object_failures = _diagnose_geometry_construction_failures(scene)
-        _store_physics_evidence(scene, available=False, error=str(exc), collisions=[])
+        _store_physics_evidence(scene, cfg=cfg, available=False, error=str(exc), collisions=[])
         if object_failures:
             console_logger.error(
                 "Likely problematic object(s) for geometry construction: %s",
@@ -303,7 +309,7 @@ def check_physics_violations(
             )
         return _format_geometry_construction_violation(exc, object_failures)
 
-    _store_physics_evidence(scene, available=True, collisions=collisions)
+    _store_physics_evidence(scene, cfg=cfg, available=True, collisions=collisions)
 
     thin_covering_overlaps = compute_thin_covering_overlaps(scene)
     thin_covering_boundary_violations = compute_thin_covering_boundary_violations(
@@ -374,6 +380,7 @@ def _store_physics_evidence(
     scene: RoomScene,
     *,
     available: bool,
+    cfg: DictConfig | None = None,
     collisions: list | None = None,
     error: str = "",
 ) -> None:
@@ -404,6 +411,8 @@ def _store_physics_evidence(
         scene.metadata = {}
     scene.metadata["scenebenchmark_physics_evidence"] = evidence
     scene.scenebenchmark_physics_evidence = evidence
+    if (observe := PHYSICS_READ.get()) is not None and cfg is not None:
+        observe("store", scene, cfg, evidence)
 
 
 class InertialProperties:

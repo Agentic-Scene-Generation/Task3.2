@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -302,6 +302,7 @@ def _program(*, signed: bool = False) -> dict[str, str]:
         scene_root / name
         for name in (
             "agent_utils/room.py",
+            "agent_utils/physics_tools.py",
             "furniture_agents/tools/furniture_tools.py",
             "furniture_agents/tools/vision_tools.py",
         )
@@ -359,7 +360,294 @@ def _scope(
         "initial": digest(parent.initial_bytes),
         "messages": frozen.messages_sha256,
         "tools": frozen.tools_sha256,
+        "physics_config": digest(e._wire(parent.site["config"])),
     }
+
+
+_DIAGNOSTIC = "scenebenchmark_physics_evidence"
+_NO_VIOLATIONS = "No physics violations detected. All objects are properly placed."
+
+
+def _dynamic(scene: Any) -> bytes | None:
+    # Detach before the callback. A missing attribute is distinct from JSON null.
+    return e._wire(getattr(scene, _DIAGNOSTIC)) if hasattr(scene, _DIAGNOSTIC) else None
+
+
+# Missing on replay means "no live observation here", never "observed absent".
+_REPLAY = object()
+
+
+@dataclass(frozen=True)
+class _PhysicsTrail:
+    """Derived only from accepted callbacks within one prefix. Never deserialize a trail."""
+
+    pin: str
+    scope: str
+    report: bytes
+    epoch: int
+    frame: str
+    content: str
+    version: str
+    seen: frozenset[str]
+    retired: frozenset[str]
+    writes: tuple[str, ...] = ()
+
+    def matches(self, scope: dict, frame: str, epoch: int, content: str, version: str) -> None:
+        check(
+            self.scope == digest(e._wire(scope))
+            and self.frame == frame and self.epoch + len(self.writes) == epoch
+            and self.content == content and self.version == version,
+            "disconnected physics history",
+        )
+
+    def written(
+        self, blobs: Blobs, event: dict, scope: dict, ref: dict,
+        before: e.Snapshot, after: e.Snapshot, old_hash: str, new_hash: str,
+    ) -> _PhysicsTrail:
+        """Extend a verified receipt after _added has checked the actual native write."""
+        self.matches(scope, event["before"], before.version, old_hash, before.state)
+        receipt = f._read_json(blobs.get(event["output"]))
+        call = event["call"]
+        check(
+            call["function"]["name"] in MUTATIONS and receipt.get("success") is True
+            and after.version == before.version + 1 and after.state != before.state
+            and new_hash not in self.seen and event["before"] != event["after"],
+            "unwitnessed or repeated physics state",
+        )
+        obj = receipt["object_id"]
+        check(
+            before.changes(after) == (obj,) and obj not in self.retired,
+            "ambiguous physics write",
+        )
+        # All non-target objects, room fields (including metadata), and matrices
+        # must survive byte for byte. A move may only change the target transform.
+        left, right = (blobs.json(event[key]) for key in ("before", "after"))
+        removed = obj not in after.ids
+        for frame in (left, right):
+            room = frame["room"]
+            check(e._wire(room["metadata"].get(_DIAGNOSTIC)) == self.report,
+                  "lost physics predecessor")
+            objects = room["objects"]
+            check(set(frame["matrices"]) == set(objects)
+                  and all(k == v["object_id"] for k, v in objects.items()),
+                  "aliased physics object")
+            frame["matrices"].pop(obj, None)
+            if obj in objects:
+                if obj in before.ids and not removed:
+                    objects[obj].pop("transform")
+                else:
+                    objects.pop(obj)
+        check(e._wire(left) == e._wire(right), "unrelated write drift")
+        witness = digest(e._wire(dict(
+            source=ref, call=call, output=event["output"], epoch=after.version,
+            before=event["before"], after=event["after"], content=new_hash,
+            instance=obj, version=after.state,
+        )))
+        return replace(
+            self, frame=event["after"], content=new_hash, version=after.state,
+            seen=self.seen | {new_hash},
+            retired=self.retired | ({obj} if removed else set()),
+            writes=(*self.writes, witness),
+        )
+
+
+def _accepted(raw: bytes, previous: _PhysicsTrail | None) -> _PhysicsTrail:
+    """Advance only from the locally derived receipt after all comparisons pass."""
+    row = f._read_json(raw)
+    return _PhysicsTrail(
+        pin=digest(raw), scope=row["scope"], report=e._wire(row["dynamic"]),
+        epoch=row["epoch"], frame=row["after"], content=row["content"],
+        version=row["version"],
+        seen=previous.seen if previous else frozenset({row["content"]}),
+        retired=previous.retired if previous else frozenset(),
+    )
+
+
+def _live_predecessor(scene: Any, trail: _PhysicsTrail | None, bound: Any) -> None:
+    """Require the original pair of native references, even if a copy is equal."""
+    if trail is None:
+        check(_DIAGNOSTIC not in scene.metadata and not hasattr(scene, _DIAGNOSTIC),
+              "foreign initial physics evidence")
+    else:
+        check(
+            bound is not None and scene.metadata.get(_DIAGNOSTIC) is bound
+            and getattr(scene, _DIAGNOSTIC, None) is bound and _dynamic(scene) == trail.report,
+            "displaced live physics evidence",
+        )
+
+
+def _diagnostic(
+    before: bytes, after: bytes, call: dict, result: str, config: dict,
+    old: tuple, new: tuple, scope: dict, ref: dict, epoch: int,
+    trail: _PhysicsTrail | None = None,
+) -> bytes | None:
+    """Derive one read receipt. Never infer safety or write permission from it."""
+    import re
+
+    op = call["function"]
+    check(
+        call["type"] == "function" and type(call["id"]) is str and call["id"].strip()
+        and op["name"] == "check_physics"
+        and f._read_json(op["arguments"].encode()) == {}
+        and result == _NO_VIOLATIONS,
+        "unsupported physics call or result",
+    )
+    content, version, prior = old
+    check(
+        new[:2] == old[:2]
+        and all(re.fullmatch("[0-9a-f]{64}", h) for h in (content, version)),
+        "stale physics observation",
+    )
+    # Only the v1 evidence tolerance is a literal in the native writer.
+    # All operational limits come from the frozen visit, including clearance.
+    physics = config["physics_validation"]
+    limits = (
+        physics["object_penetration_threshold_m"], physics["floor_penetration_tolerance_m"],
+        physics["manipuland_furniture_tolerance_m"], physics["wall_thickness"],
+        config["clearance_zones"]["passage_size"],
+        config["clearance_zones"]["open_connection_clearance"],
+    )
+    check(
+        digest(e._wire(config)) == scope["physics_config"]
+        and all(type(v) in (float, int) and v >= 0 for v in limits)
+        and e._wire(limits[0]) == e._wire(0.001),
+        "unverified physics configuration",
+    )
+    report = dict(
+        schema_version="scenesmith.physics_evidence.v1", available=True,
+        source_phase="physics_validation", penetration_tolerance_m=0.001,
+        collisions=[], scene_hash=content,
+    )
+    frame = f._read_json(before)
+    metadata = frame["room"]["metadata"]
+    check(before == e._wire(frame) and type(metadata) is dict and new[2] == e._wire(report),
+          "invalid diagnostic predecessor or dynamic copy")
+    link = {}
+    if trail is None:
+        check((prior is _REPLAY or prior is None) and _DIAGNOSTIC not in metadata,
+              "foreign initial physics evidence")
+    else:
+        trail.matches(scope, digest(before), epoch, content, version)
+        check(
+            (prior is _REPLAY or prior == trail.report)
+            and e._wire(metadata.get(_DIAGNOSTIC)) == trail.report,
+            "invalid diagnostic predecessor or dynamic copy",
+        )
+        if not trail.writes:
+            check(before == after and trail.report == new[2], "physics change without write")
+            return None
+        check(before != after and f._read_json(trail.report)["scene_hash"] != content,
+              "reused physics content")
+        link = dict(predecessor=trail.pin, prior_epoch=trail.epoch, writes=trail.writes)
+    metadata[_DIAGNOSTIC] = report
+    check(e._wire(frame) == after, "non-diagnostic room change")
+    return e._wire(dict(
+        kind="registered-physics-read.v3" if link else "registered-physics-read.v2",
+        scope=digest(e._wire(scope)), source=ref,
+        epoch=epoch, call=call, before=digest(before), after=digest(after),
+        output=digest(result.encode()), config=digest(e._wire(config)),
+        content=content, version=version, dynamic=report, **link,
+    ))
+
+
+def _restored(raw: bytes, parent: Parent) -> Any:
+    frame = f._read_json(raw)
+    return dp.restore_room(frame["room"], parent.root, frame["matrices"])
+
+
+def _audit_read(
+    blobs: Blobs, event: dict, parent: Parent, scope: dict,
+    ref: dict, epoch: int, call: dict, trail: _PhysicsTrail | None = None,
+) -> _PhysicsTrail | None:
+    """Replay from verified bytes without assigning a dynamic attribute to a scene."""
+    check(event["call"] == call, "wrong read identity")
+    same = event["before"] == event["after"]
+    if same:
+        check("physics" not in event, "extraneous diagnostic")
+        if call["function"]["name"] != "check_physics":
+            return trail
+        check(trail is not None, "unattested physics reread")
+        dynamic = trail.report
+    else:
+        proof = blobs.get(event["physics"])
+        dynamic = e._wire(f._read_json(proof)["dynamic"])
+
+    before, after = blobs.get(event["before"]), blobs.get(event["after"])
+    start, end = _restored(before, parent), _restored(after, parent)
+    expected = _diagnostic(
+        before, after, call, blobs.get(event["output"]).decode(), parent.site["config"],
+        (start.content_hash(), vision.version(start), _REPLAY),
+        (end.content_hash(), vision.version(end), dynamic), scope, ref, epoch, trail,
+    )
+    if same:
+        check(expected is None, "missing physics receipt")
+        return trail
+    check(expected is not None and proof == expected, "foreign physics receipt")
+    return _accepted(expected, trail)
+
+
+async def _observe_physics(
+    tool: Any, registered: Any, scene: Any, ctx: Any, args: str, config: dict,
+    binding: list | None = None,
+) -> tuple[Any, bool]:
+    """Bind one synchronous write and native return to this exact SDK invocation."""
+    import asyncio
+    import threading
+
+    from omegaconf import OmegaConf
+
+    from scenesmith.agent_utils.physics_tools import PHYSICS_READ
+    from scenesmith.furniture_agents.tools.vision_tools import VisionTools
+
+    task, thread = asyncio.current_task(), threading.get_ident()
+    session, cid = sdk.ACTIVE.get(), ctx.tool_call_id
+    frozen = e._wire(config)
+    events = []
+    active = True
+
+    def matches(cfg: Any) -> bool:
+        try:
+            return e._wire(OmegaConf.to_container(cfg, resolve=False)) == frozen
+        except (TypeError, ValueError):
+            return False
+
+    def capture(phase: str, source: Any, cfg: Any, value: Any) -> None:
+        # The closure identity is the per-invocation nonce. Child tasks can
+        # inherit it, and a copied context can outlive the parent invocation.
+        if (not active or threading.get_ident() != thread or asyncio.current_task() is not task
+                or PHYSICS_READ.get() is not capture):
+            return
+        if session is not sdk.ACTIVE.get() or ctx.tool_call_id != cid or not matches(cfg):
+            events.append(None)
+        elif phase == "store" and source is scene:
+            events.append((phase, cfg, value, _dynamic(scene)))
+        elif (phase == "return" and isinstance(source, VisionTools)
+              and source.scene is scene and source.cfg is cfg
+              and source.tools.get("check_physics") is registered):
+            events.append((phase, cfg, value, source))
+        else:
+            events.append(None)
+
+    token = PHYSICS_READ.set(capture)
+    try:
+        result = await tool.on_invoke_tool(ctx, args)
+    finally:
+        active = False
+        PHYSICS_READ.reset(token)
+    if len(events) != 2 or not events[0] or not events[1]:
+        return result, False
+    (first, cfg, evidence, snapshot), (last, final_cfg, output, owner) = events
+    if binding is not None:
+        binding.extend((registered, owner, cfg))
+    return result, (
+        first == "store" and last == "return"
+        and cfg is final_cfg is owner.cfg and matches(cfg)
+        and owner.scene is scene and owner.tools.get("check_physics") is registered
+        and evidence is scene.metadata.get(_DIAGNOSTIC) is getattr(scene, _DIAGNOSTIC, None)
+        and snapshot == _dynamic(scene) and output == result
+        and session is sdk.ACTIVE.get() and ctx.tool_call_id == cid
+        and ctx.tool_name == registered.name == "check_physics" and ctx.tool_arguments == args
+    )
 
 
 def _frame(blobs: Blobs, key: str, parent: Parent, version: int):
@@ -418,6 +706,9 @@ def restore(
         [{"role": "user", "content": parent.site["prompt"]}],
     )
     previous = None
+    trail = None
+    check(_DIAGNOSTIC not in blobs.json(scope["initial"])["room"]["metadata"],
+          "foreign initial physics evidence")
     frame = scope["initial"]
     epoch = spent = 0
     ids = set()
@@ -585,8 +876,21 @@ def restore(
             missed |= sum(x.asset == parent.seat for x in after.objects) > 1
             result = blobs.get(event["output"]).decode()
             _added(prior, after, call, result)
+            ref = dict(position=len(messages), decision_id=req["decision_id"],
+                       request_id=rid, turn=i, response_sha256=previous)
             if name not in MUTATIONS:
-                check(event["before"] == frame, "unlogged room edit")
+                trail = _audit_read(blobs, event, parent, scope, ref, epoch, props[cid], trail)
+            else:
+                check("physics" not in event, "diagnostic on write")
+                if trail is not None:
+                    trail = trail.written(
+                        blobs, event, scope, ref, prior, after,
+                        _restored(blobs.get(event["before"]), parent).content_hash(),
+                        _restored(blobs.get(frame), parent).content_hash(),
+                    )
+                else:
+                    check(_DIAGNOSTIC not in blobs.json(frame)["room"]["metadata"],
+                          "unattested diagnostic on write")
             outputs[cid] = result
             if name == "list_available_assets":
                 catalog = _catalog(result, parent)
@@ -634,6 +938,20 @@ class FirstOpportunity:
         self.epoch = 0
         self.frame = scope["initial"]
         self.closed = False
+        self._trail: _PhysicsTrail | None = None
+        self._bound = self._owner = self._scene = self._objects = None
+
+    def _check_live(self, scene: Any) -> None:
+        _live_predecessor(scene, self._trail, self._bound)
+        if self._scene is not None:
+            check(
+                self._scene is scene and self._objects.keys() == scene.objects.keys()
+                and all(scene.objects[k] is obj for k, obj in self._objects.items()),
+                "displaced scene or object",
+            )
+        if self._trail:
+            self._trail.matches(self.scope, self.frame, self.epoch,
+                                scene.content_hash(), vision.version(scene))
 
     def _exclusive(self, name: str, raw: bytes) -> str:
         with (self.directory / name).open("xb") as stream:
@@ -713,6 +1031,7 @@ class FirstOpportunity:
             and not self.closed,
             "new or missing Designer session",
         )
+        self._check_live(session.scene)
         self.session = session
         self._returned(session)
         when = time.time_ns()
@@ -815,7 +1134,7 @@ class FirstOpportunity:
             self.locked_turn = calls
         row["callbacks"] = []
 
-    def watch(self, tool: Any) -> Any:
+    def watch(self, tool: Any, *, registered: Any = None) -> Any:
         """Runs under the Q8 session's write lock at actual invocation, prior to SDK serialization."""
 
         async def invoke(ctx: Any, args: str) -> Any:
@@ -845,7 +1164,22 @@ class FirstOpportunity:
                         "call": cid,
                         "before": old,
                     }
-            result = await tool.on_invoke_tool(ctx, args)
+            scene = session.scene
+            self._check_live(scene)
+            metadata, identities = scene.metadata, dict(scene.objects)
+            dynamic = _dynamic(scene)
+            if name == "check_physics" or (self._trail and name in MUTATIONS):
+                ref = f._read_json(e._wire(session.refs[-1]))
+                writes, sdk_epoch = session.writes, session.writes.epoch
+                content = scene.content_hash()
+            if name == "check_physics":
+                config = self.parent.site["config"]
+                binding = []
+                result, observed = await _observe_physics(
+                    tool, tool if registered is None else registered, scene, ctx, args, config, binding,
+                )
+            else:
+                result = await tool.on_invoke_tool(ctx, args)
             if name == "observe_scene":
                 urls, output = vision.callback_parts(result)
                 event.update(
@@ -862,8 +1196,53 @@ class FirstOpportunity:
             _added(before, after, call, output)
             if name == "list_available_assets":
                 self.catalog = _catalog(output, self.parent)
-            check(name in MUTATIONS or old == self.frame, "read changed room")
             event.update(after=self.frame, output=self.blobs.put(output.encode()))
+            check(session.scene is scene and scene.metadata is metadata
+                  and all(k == str(v.object_id) for k, v in scene.objects.items())
+                  and all(scene.objects[k] is obj for k, obj in identities.items()
+                          if k in scene.objects), "aliased scene or object")
+            if name == "check_physics" or (self._trail and name in MUTATIONS):
+                check(
+                    session.writes is writes and writes.scene is scene
+                    and writes.lock.locked() and writes.epoch == sdk_epoch == self.epoch
+                    and session.state == "tools" and cid in session.started
+                    and session.session.session_id == self.scope["session"]
+                    and ref == session.refs[-1] and ref["request_id"] == session.rid
+                    and ref["decision_id"] == session.decision
+                    and ref["turn"] + 1 == session.turn == len(self.turns)
+                    and ref["position"] == len(session.expected)
+                    and session.calls[cid] == (name, args) and cid not in session.results
+                    and ctx.tool_call_id == cid and ctx.tool_name == name and ctx.tool_arguments == args,
+                    "unverified physics callback",
+                )
+            if name == "check_physics":
+                check(
+                    observed and identities.keys() == scene.objects.keys()
+                    and (self._owner is None or all(a is b for a, b in zip(
+                        self._owner, binding, strict=True
+                    ))),
+                    "unverified physics callback",
+                )
+                raw = _diagnostic(
+                    self.blobs.get(old), self.blobs.get(self.frame), call, output, config,
+                    (content, before.state, dynamic), (scene.content_hash(), after.state, _dynamic(scene)),
+                    self.scope, ref, self.epoch, self._trail,
+                )
+                if raw is not None:
+                    event["physics"] = self.blobs.put(raw)
+                    self._trail = _accepted(raw, self._trail)
+                self._owner = tuple(binding)
+                self._bound = scene.metadata[_DIAGNOSTIC]
+            else:
+                _live_predecessor(scene, self._trail, self._bound)
+                if name not in MUTATIONS:
+                    check(old == self.frame and dynamic == _dynamic(scene), "unlogged read edit")
+                elif self._trail:
+                    self._trail = self._trail.written(
+                        self.blobs, event, self.scope, ref, before, after, content, scene.content_hash(),
+                    )
+            self._scene = scene
+            self._objects = dict(scene.objects)
             self.turns[-1]["callbacks"].append(event)
             return result
 
@@ -1031,7 +1410,7 @@ async def drive(
             async with runtime.designer(parent.text, hooks) as (config, kwargs):
                 agent = kwargs["starting_agent"]
                 tools = [
-                    journal.watch(cap.watch(t) if bridge is not None else t)
+                    journal.watch(cap.watch(t) if bridge is not None else t, registered=t)
                     for t in agent.tools
                 ]
                 if bridge is not None:

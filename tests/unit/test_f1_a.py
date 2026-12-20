@@ -2751,12 +2751,19 @@ def _native_tools():
 def _roster_imports():
     """Only rendering, Blender, physics and reachability dependencies are stubbed."""
     import sys
+    from contextvars import ContextVar
     from types import SimpleNamespace
 
     with pytest.MonkeyPatch.context() as mp:
         for name, stubs in (
             ("agent_utils.rendering_manager", {"RenderingManager": object}),
-            ("agent_utils.physics_tools", {"check_physics_violations": None}),
+            (
+                "agent_utils.physics_tools",
+                {
+                    "check_physics_violations": None,
+                    "PHYSICS_READ": ContextVar("roster_physics_read", default=None),
+                },
+            ),
             (
                 "agent_utils.reachability",
                 {"compute_reachability": None, "format_reachability_result": None},

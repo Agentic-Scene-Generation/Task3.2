@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from agents import ToolOutputImage, ToolOutputText, function_tool
 from omegaconf import DictConfig
 
-from scenesmith.agent_utils.physics_tools import check_physics_violations
+from scenesmith.agent_utils.physics_tools import PHYSICS_READ, check_physics_violations
 from scenesmith.agent_utils.reachability import (
     compute_reachability,
     format_reachability_result,
@@ -207,9 +207,12 @@ class VisionTools:
             if not allowed:
                 console_logger.info(message)
                 return message
-        return check_physics_violations(
+        result = check_physics_violations(
             scene=self.scene, cfg=self.cfg, agent_type=AgentType.FURNITURE
         )
+        if (observe := PHYSICS_READ.get()) is not None:
+            observe("return", self, self.cfg, result)
+        return result
 
     def _check_reachability_impl(self) -> str:
         """Implementation for reachability validation.
