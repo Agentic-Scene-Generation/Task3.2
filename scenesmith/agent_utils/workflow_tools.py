@@ -145,7 +145,14 @@ class WorkflowTools:
                         task=todo,
                     ).to_json()
             return TodoOperationResult(
-                success=False, action=action, message="No pending tasks to complete"
+                success=True,
+                action=action,
+                message="ALL_TODOS_COMPLETE_STOP_CALLING_TOOLS_AND_SUMMARIZE_NOW",
+                summary=TodoSummary(
+                    total=len(self._designer_todos),
+                    pending=0,
+                    completed=len(self._designer_todos),
+                ),
             ).to_json()
 
         elif action == "get_next":
@@ -155,7 +162,14 @@ class WorkflowTools:
                         success=True, action=action, task=todo
                     ).to_json()
             return TodoOperationResult(
-                success=False, action=action, message="No pending tasks"
+                success=True,
+                action=action,
+                message="ALL_TODOS_COMPLETE_STOP_CALLING_TOOLS_AND_SUMMARIZE_NOW",
+                summary=TodoSummary(
+                    total=len(self._designer_todos),
+                    pending=0,
+                    completed=len(self._designer_todos),
+                ),
             ).to_json()
 
         elif action == "list_all":
