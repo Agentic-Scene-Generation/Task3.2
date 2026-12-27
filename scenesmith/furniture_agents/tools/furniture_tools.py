@@ -1,6 +1,8 @@
+import json
 import logging
 import math
 import os
+import re
 import time
 
 from typing import Any
@@ -27,6 +29,7 @@ from scenesmith.agent_utils.semantic_names import (
 )
 from scenesmith.agent_utils.furniture_layout_planning import (
     apply_bedroom_asset_size_policy,
+    build_opening_aware_reservation_plan,
     opening_clearance_conflict_for_transform,
 )
 from scenesmith.agent_utils.loop_detector import LoopDetector
@@ -59,6 +62,15 @@ from scenesmith.furniture_agents.tools.response_dataclasses import (
 )
 from scenesmith.floor_plan_agents.tools.polygon_geometry import (
     room_geometry_covers_object,
+)
+from scenesmith.scene_expert.explicit_geometry import (
+    CandidateSlot,
+    check_floor_footprint_collision,
+    extract_floor_footprints_from_scene,
+    filter_residual_candidate_slots,
+    is_thin_floor_covering,
+    plan_residual_anchor_ring_slots,
+    world_xy_aabb_for_scene_object,
 )
 from scenesmith.scene_expert.tool_contracts import asset_generation_argument_error
 
@@ -708,10 +720,58 @@ class FurnitureTools:
             """
             return self._rescale_furniture_impl(object_id, scale_factor)
 
+        @function_tool
+        def complete_furniture_around_anchor_tool(
+            asset_id: str,
+            anchor_object_id: str,
+            target_total_count: int,
+            candidate_poses: list[list[float]] | None = None,
+            side_clearance_m: float = 0.14,
+            end_clearance_m: float = 0.14,
+        ) -> str:
+            """Place only the missing residual copies of an asset around an anchor.
+
+            Use this tool when completing a multi-item group around a focal anchor
+            (for example, completing 8 dining chairs around dining_table_0 when 1
+            chair already exists). The tool automatically:
+            1. Counts matching existing instances and computes residual deficit
+               DeltaN = max(0, target_total_count - existing_count).
+            2. Filters out any candidate slot overlapping non-rug existing floor
+               furniture, room bounds, or hard door/passage clearances (thin rugs
+               with height <= 0.05m or rug/carpet/mat category are exempt).
+            3. Truncates strictly to DeltaN so existing items are never overlapped
+               or over-counted.
+
+            Args:
+                asset_id: Available furniture asset ID to place (e.g., dining_chair).
+                anchor_object_id: Existing anchor object ID in the scene
+                    (e.g., dining_table_0).
+                target_total_count: Desired total number of instances of this asset
+                    in the scene (including already-placed instances).
+                candidate_poses: Optional list of [x, y, yaw_deg] candidate poses.
+                    When omitted, inward-facing ring slots around the anchor are
+                    generated automatically.
+                side_clearance_m: Clearance gap from anchor long sides (meters).
+                end_clearance_m: Clearance gap from anchor short ends (meters).
+
+            Returns:
+                JSON summary with existing_count, residual_deficit, placed_object_ids,
+                rejected_slots, and final_total_count.
+            """
+            return self._complete_furniture_around_anchor_impl(
+                asset_id=asset_id,
+                anchor_object_id=anchor_object_id,
+                target_total_count=target_total_count,
+                candidate_poses=candidate_poses,
+                side_clearance_m=side_clearance_m,
+                end_clearance_m=end_clearance_m,
+            )
+
         return filter_agent_rescale_tools(
             {
                 "generate_assets": generate_assets,
                 "add_furniture_to_scene_tool": add_furniture_to_scene_tool,
+                "complete_furniture_around_anchor_tool": complete_furniture_around_anchor_tool,
                 "move_furniture_tool": move_furniture_tool,
                 "remove_furniture_tool": remove_furniture_tool,
                 "rescale_furniture_tool": rescale_furniture_tool,
@@ -893,6 +953,64 @@ class FurnitureTools:
                     return self._create_failure_result(
                         asset_id=asset_id,
                         message=opening_error,
+                        error_type=FurnitureErrorType.INVALID_POSITION,
+                    )
+
+            floor_conflicts = self.find_floor_footprint_collisions_for_transform(
+                scene_obj=scene_object,
+                transform=scene_object.transform,
+                tol=0.05,
+            )
+            if floor_conflicts:
+                if scene_object.transform is not base_transform:
+                    base_conflicts = self.find_floor_footprint_collisions_for_transform(
+                        scene_obj=scene_object,
+                        transform=base_transform,
+                        tol=0.05,
+                    )
+                    if not base_conflicts:
+                        valid_base_bounds, base_bounds_err = (
+                            self._check_object_bounds_for_transform(
+                                scene_obj=scene_object,
+                                transform=base_transform,
+                            )
+                        )
+                        if not valid_base_bounds:
+                            return self._create_failure_result(
+                                asset_id=asset_id,
+                                message=base_bounds_err,
+                                error_type=FurnitureErrorType.POSITION_OUT_OF_BOUNDS,
+                            )
+                        base_open_ok, base_open_err = (
+                            self._check_opening_clearance_for_transform(
+                                scene_obj=scene_object,
+                                transform=base_transform,
+                            )
+                        )
+                        if not base_open_ok:
+                            return self._create_failure_result(
+                                asset_id=asset_id,
+                                message=base_open_err,
+                                error_type=FurnitureErrorType.INVALID_POSITION,
+                            )
+                        console_logger.info(
+                            "Placement noise would cause floor collision for %s (%s); "
+                            "using un-noised transform",
+                            scene_object.object_id,
+                            floor_conflicts,
+                        )
+                        scene_object.transform = base_transform
+                        floor_conflicts = []
+                if floor_conflicts:
+                    return self._create_failure_result(
+                        asset_id=asset_id,
+                        message=(
+                            f"Placement at ({x:.2f}, {y:.2f}) overlaps existing non-rug "
+                            f"floor furniture {floor_conflicts}. Choose an unoccupied pose, "
+                            "or if placing multiple chairs/stools around a table/island, "
+                            "call complete_furniture_around_anchor_tool(asset_id=..., "
+                            "anchor_object_id=..., target_total_count=...)."
+                        ),
                         error_type=FurnitureErrorType.INVALID_POSITION,
                     )
 
@@ -1121,6 +1239,30 @@ class FurnitureTools:
                     suggested_action=(
                         "Use the opening-aware floor reservations and move to a "
                         "continuous opening-free wall segment."
+                    ),
+                ).to_json()
+
+            floor_conflicts = self.find_floor_footprint_collisions_for_transform(
+                scene_obj=scene_obj,
+                transform=new_transform,
+                exclude_object_ids=(str(scene_obj.object_id),),
+                tol=0.05,
+            )
+            if floor_conflicts:
+                return FurnitureOperationResult(
+                    success=False,
+                    message=(
+                        f"Placement at ({x:.2f}, {y:.2f}) overlaps existing non-rug "
+                        f"floor furniture {floor_conflicts}. Choose an unoccupied pose, "
+                        "or if placing multiple chairs/stools around a table/island, "
+                        "call complete_furniture_around_anchor_tool(asset_id=..., "
+                        "anchor_object_id=..., target_total_count=...)."
+                    ),
+                    object_id=object_id,
+                    error_type=FurnitureErrorType.INVALID_POSITION,
+                    suggested_action=(
+                        "Choose an unoccupied floor pose or call "
+                        "complete_furniture_around_anchor_tool for multi-seat anchor groups."
                     ),
                 ).to_json()
 
@@ -1526,3 +1668,310 @@ class FurnitureTools:
                 message=f"Failed to list available assets: {e}",
             )
             return result.to_json()
+
+    def find_floor_footprint_collisions_for_transform(
+        self,
+        scene_obj: SceneObject,
+        transform: RigidTransform,
+        *,
+        exclude_object_ids: tuple[str, ...] = (),
+        tol: float = 0.01,
+    ) -> list[str]:
+        """Return non-rug floor object IDs overlapping ``scene_obj`` at ``transform``."""
+        candidate_rect = world_xy_aabb_for_scene_object(scene_obj, transform=transform)
+        if candidate_rect is None:
+            return []
+        existing = extract_floor_footprints_from_scene(
+            self.scene,
+            exclude_object_ids=exclude_object_ids,
+        )
+        candidate_is_covering = is_thin_floor_covering(
+            category=str(getattr(scene_obj, "category", "") or getattr(scene_obj, "name", "")),
+            name=str(getattr(scene_obj, "name", "")),
+            bbox_min=getattr(scene_obj, "bbox_min", None),
+            bbox_max=getattr(scene_obj, "bbox_max", None),
+        )
+        return check_floor_footprint_collision(
+            candidate_rect,
+            existing,
+            candidate_is_floor_covering=candidate_is_covering,
+            tol=tol,
+        )
+
+    @staticmethod
+    def _normalize_asset_key(label: str) -> str:
+        tokens = re.sub(r"[^a-z0-9]+", " ", str(label or "").lower()).split()
+        while tokens and tokens[-1].isdigit():
+            tokens.pop()
+        return "_".join(tokens)
+
+    def _matching_furniture_ids_for_asset(self, original_asset: SceneObject) -> list[str]:
+        target_keys = {
+            k
+            for k in (
+                self._normalize_asset_key(str(getattr(original_asset, "name", ""))),
+                self._normalize_asset_key(str(getattr(original_asset, "object_id", ""))),
+            )
+            if k
+        }
+        matched: list[str] = []
+        for raw_id, obj in self.scene.objects.items():
+            if getattr(obj, "immutable", False):
+                continue
+            obj_type = getattr(obj, "object_type", None)
+            if obj_type is not None and obj_type != ObjectType.FURNITURE:
+                continue
+            oid = str(getattr(obj, "object_id", raw_id))
+            obj_keys = {
+                k
+                for k in (
+                    self._normalize_asset_key(str(getattr(obj, "name", ""))),
+                    self._normalize_asset_key(oid),
+                )
+                if k
+            }
+            if target_keys & obj_keys:
+                matched.append(oid)
+        return sorted(matched)
+
+    def _complete_furniture_around_anchor_impl(
+        self,
+        *,
+        asset_id: str,
+        anchor_object_id: str,
+        target_total_count: int,
+        candidate_poses: list[list[float]] | None = None,
+        side_clearance_m: float = 0.14,
+        end_clearance_m: float = 0.14,
+    ) -> str:
+        """Occupancy-aware residual placement of floor furniture around an anchor."""
+        console_logger.info(
+            "Tool called: complete_furniture_around_anchor_tool "
+            "(asset_id=%s, anchor=%s, target_total=%s)",
+            asset_id,
+            anchor_object_id,
+            target_total_count,
+        )
+        try:
+            target_total = int(target_total_count)
+            if target_total <= 0:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.INVALID_POSITION.value,
+                        "message": f"target_total_count must be positive, got {target_total_count}",
+                    },
+                    ensure_ascii=False,
+                )
+
+            try:
+                asset_uid = UniqueID(asset_id)
+            except Exception:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.ASSET_NOT_FOUND.value,
+                        "message": f"Invalid asset ID format: {asset_id}",
+                    },
+                    ensure_ascii=False,
+                )
+            original_asset = self.asset_manager.get_asset_by_id(asset_uid)
+            if original_asset is None:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.ASSET_NOT_FOUND.value,
+                        "message": f"Asset '{asset_id}' not found in registry.",
+                    },
+                    ensure_ascii=False,
+                )
+
+            anchor_obj = self.scene.get_object(UniqueID(anchor_object_id))
+            if anchor_obj is None:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.OBJECT_NOT_FOUND.value,
+                        "message": f"Anchor object '{anchor_object_id}' not found in scene.",
+                    },
+                    ensure_ascii=False,
+                )
+
+            if original_asset.bbox_min is None or original_asset.bbox_max is None:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.INVALID_POSITION.value,
+                        "message": f"Asset '{asset_id}' is missing bounding box dimensions.",
+                    },
+                    ensure_ascii=False,
+                )
+            size = np.asarray(original_asset.bbox_max, dtype=float) - np.asarray(
+                original_asset.bbox_min, dtype=float
+            )
+            item_dims_xy = (float(size[0]), float(size[1]))
+            item_height_m = float(size[2]) if size.shape[0] >= 3 else None
+
+            existing_matching_ids = self._matching_furniture_ids_for_asset(original_asset)
+            existing_count = len(existing_matching_ids)
+            residual_deficit = max(0, target_total - existing_count)
+            if residual_deficit == 0:
+                return json.dumps(
+                    {
+                        "success": True,
+                        "asset_id": asset_id,
+                        "anchor_object_id": anchor_object_id,
+                        "target_total_count": target_total,
+                        "existing_count": existing_count,
+                        "existing_matching_ids": existing_matching_ids,
+                        "residual_deficit": 0,
+                        "placed_count": 0,
+                        "placed_object_ids": [],
+                        "final_total_count": existing_count,
+                        "rejected_slots": [],
+                        "message": (
+                            f"Target count {target_total} for '{original_asset.name}' "
+                            f"is already satisfied ({existing_count} existing)."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+
+            anchor_bounds = world_xy_aabb_for_scene_object(anchor_obj)
+            if anchor_bounds is None and not candidate_poses:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_type": FurnitureErrorType.INVALID_POSITION.value,
+                        "message": (
+                            f"Anchor '{anchor_object_id}' has no bounding box and no "
+                            "candidate_poses were supplied."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+
+            existing_footprints = extract_floor_footprints_from_scene(self.scene)
+            room_bounds_xy = self._get_room_bounds_xy()
+            opening_plan = build_opening_aware_reservation_plan(self.scene)
+            opening_rects_xy = [
+                (
+                    zone.zone_id,
+                    (
+                        float(zone.bounds_min[0]),
+                        float(zone.bounds_min[1]),
+                        float(zone.bounds_max[0]),
+                        float(zone.bounds_max[1]),
+                    ),
+                )
+                for zone in opening_plan.zones
+                if zone.severity == "hard"
+            ]
+
+            if candidate_poses is not None:
+                slots: list[CandidateSlot] = []
+                for idx, pose in enumerate(candidate_poses):
+                    if not isinstance(pose, (list, tuple)) or len(pose) < 3:
+                        continue
+                    slots.append(
+                        CandidateSlot(
+                            x=float(pose[0]),
+                            y=float(pose[1]),
+                            yaw_deg=float(pose[2]),
+                            slot_label=f"candidate_{idx}",
+                        )
+                    )
+                filtered = filter_residual_candidate_slots(
+                    candidate_slots=slots,
+                    item_dimensions_xy=item_dims_xy,
+                    item_height_m=item_height_m,
+                    item_category=str(getattr(original_asset, "name", asset_id)),
+                    item_name=str(getattr(original_asset, "name", asset_id)),
+                    existing_footprints=existing_footprints,
+                    target_total_count=target_total,
+                    existing_matching_ids=existing_matching_ids,
+                    room_bounds_xy=room_bounds_xy,
+                    opening_rects_xy=opening_rects_xy,
+                    tol=0.01,
+                    bounds_tol=self._room_bounds_tolerance(),
+                )
+            else:
+                assert anchor_bounds is not None
+                filtered = plan_residual_anchor_ring_slots(
+                    anchor_bounds_xy=anchor_bounds,
+                    item_dimensions_xy=item_dims_xy,
+                    item_height_m=item_height_m,
+                    item_category=str(getattr(original_asset, "name", asset_id)),
+                    item_name=str(getattr(original_asset, "name", asset_id)),
+                    existing_footprints=existing_footprints,
+                    target_total_count=target_total,
+                    existing_matching_ids=existing_matching_ids,
+                    room_bounds_xy=room_bounds_xy,
+                    opening_rects_xy=opening_rects_xy,
+                    side_clearance_m=float(side_clearance_m),
+                    end_clearance_m=float(end_clearance_m),
+                    tol=0.01,
+                    bounds_tol=self._room_bounds_tolerance(),
+                )
+
+            placed_object_ids: list[str] = []
+            placement_errors: list[dict[str, Any]] = []
+            for slot in filtered.selected_slots:
+                raw_resp = self._add_furniture_to_scene_impl(
+                    asset_id=asset_id,
+                    x=slot.x,
+                    y=slot.y,
+                    z=0.0,
+                    roll=0.0,
+                    pitch=0.0,
+                    yaw=slot.yaw_deg,
+                )
+                resp = json.loads(raw_resp)
+                if resp.get("success"):
+                    placed_object_ids.append(str(resp.get("object_id", "")))
+                else:
+                    placement_errors.append(
+                        {
+                            "slot_label": slot.slot_label,
+                            "x": round(slot.x, 4),
+                            "y": round(slot.y, 4),
+                            "yaw_deg": round(slot.yaw_deg, 2),
+                            "error": resp.get("message"),
+                        }
+                    )
+
+            final_total = existing_count + len(placed_object_ids)
+            return json.dumps(
+                {
+                    "success": len(placed_object_ids) > 0 and not placement_errors,
+                    "asset_id": asset_id,
+                    "anchor_object_id": anchor_object_id,
+                    "target_total_count": target_total,
+                    "existing_count": existing_count,
+                    "existing_matching_ids": list(filtered.existing_matching_ids),
+                    "residual_deficit": filtered.residual_deficit,
+                    "placed_count": len(placed_object_ids),
+                    "placed_object_ids": placed_object_ids,
+                    "final_total_count": final_total,
+                    "rejected_slots": list(filtered.rejected_slots),
+                    "placement_errors": placement_errors,
+                    "message": (
+                        f"Placed {len(placed_object_ids)}/{filtered.residual_deficit} "
+                        f"residual '{original_asset.name}' around '{anchor_object_id}' "
+                        f"(final total {final_total}/{target_total}; "
+                        f"{len(filtered.rejected_slots)} candidate slots filtered)."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            console_logger.error(
+                "Error in complete_furniture_around_anchor_tool: %s", exc
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "message": f"Failed residual anchor completion: {exc}",
+                },
+                ensure_ascii=False,
+            )
