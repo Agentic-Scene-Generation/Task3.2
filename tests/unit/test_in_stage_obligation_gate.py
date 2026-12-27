@@ -489,3 +489,160 @@ def test_hook_runner_in_stage_retry_loop_on_case_400_furniture(tmp_path: Path) -
     assert second == StageCommitResult(stage="furniture", passed=True)
     assert runner._completed_stages == ["furniture"]
     assert runner._pending_stage_repairs == {}
+
+
+def test_defect2_multi_seat_repair_handshakes_anchor_completion_tool(
+    tmp_path: Path,
+) -> None:
+    spec_400 = SceneTaskSpec(
+        room_type="dining room",
+        style="formal",
+        required_large_objects=["dining_table", "buffet", "sideboard", "dining_chair"],
+    )
+    scene_1_chair = {
+        "object_records": [
+            {"name": "dining_table", "description": "long mahogany dining table", "object_type": "furniture"},
+            {"name": "buffet", "description": "formal mahogany buffet", "object_type": "furniture"},
+            {"name": "sideboard", "description": "compact mahogany sideboard", "object_type": "furniture"},
+            {"name": "dining_chair", "description": "navy velvet dining chair", "object_type": "furniture"},
+        ]
+    }
+    report = StageVerifier().verify(
+        stage="furniture",
+        stage_output_dir=str(tmp_path),
+        task_spec=spec_400,
+        scene_state_info=scene_1_chair,
+        prompt=PROMPT_400,
+    )
+    assert not report.pass_stage
+    assert any(
+        "complete_furniture_around_anchor_tool" in s and "target_total_count=8" in s
+        for s in report.repair_suggestions
+    )
+    repair = RepairController().repair(
+        repair_type="local_repair",
+        stage="furniture",
+        verify_report=report,
+        scene_path=str(tmp_path),
+    )
+    assert "complete_furniture_around_anchor_tool" in repair.repair_action
+    assert "target_total_count=8" in repair.repair_action
+
+
+def test_defect3_non_furniture_repair_includes_full_inventory_and_monotonic_rollback(
+    tmp_path: Path,
+) -> None:
+    from scenesmith.experiments import indoor_scene_generation as isg
+
+    # 1. Non-furniture repair instruction includes full stage required inventory.
+    spec_381 = _fallback_spec_from_prompt(PROMPT_381)
+    scene_381_missing_succulent = {
+        "object_records": [
+            {"name": "laptop", "description": "silver laptop", "object_type": "manipuland"},
+            {"name": "midi_keyboard", "description": "MIDI keyboard", "object_type": "manipuland"},
+            {"name": "headphones", "description": "studio headphones", "object_type": "manipuland"},
+        ]
+    }
+    report_attempt1 = StageVerifier().verify(
+        stage="manipuland",
+        stage_output_dir=str(tmp_path),
+        task_spec=spec_381,
+        scene_state_info=scene_381_missing_succulent,
+        prompt=PROMPT_381,
+    )
+    assert not report_attempt1.pass_stage
+    repair = RepairController().repair(
+        repair_type="local_repair",
+        stage="manipuland",
+        verify_report=report_attempt1,
+        scene_path=str(tmp_path),
+    )
+    assert "Full required inventory for stage 'manipuland'" in repair.repair_action
+    assert "laptop" in repair.repair_action and "succulent" in repair.repair_action
+
+    # 2. Non-furniture retry checkpoint resolver prefers pre-projection manipuland state.
+    pre_proj = tmp_path / "scene_states" / "final_scene_pre_projection" / "scene_state.json"
+    pre_proj.parent.mkdir(parents=True, exist_ok=True)
+    pre_proj.write_text('{"objects": {"laptop_0": {}}}', encoding="utf-8")
+    assert isg._resolve_non_furniture_retry_checkpoint(tmp_path, "manipuland") == pre_proj
+
+    # 3. Monotonic best-candidate selection restores strictly better earlier attempt
+    #    if a retry degrades and exhausts budget under allow_degraded_quality=True.
+    report_attempt2_worse = StageVerifier().verify(
+        stage="manipuland",
+        stage_output_dir=str(tmp_path),
+        task_spec=spec_381,
+        scene_state_info={"object_records": []},
+        prompt=PROMPT_381,
+    )
+    assert len(report_attempt1.required_satisfied_objects) > len(
+        report_attempt2_worse.required_satisfied_objects
+    )
+
+    class _FakeScene:
+        def __init__(self, state: dict) -> None:
+            self._state = dict(state)
+            self.text_description = PROMPT_381
+            self.metadata = {}
+
+        def to_state_dict(self) -> dict:
+            return dict(self._state)
+
+        def restore_from_state_dict(self, state: dict) -> None:
+            self._state = dict(state)
+
+    hooks = Mock()
+    hooks.post_stage.side_effect = [
+        StageCommitResult(
+            stage="manipuland",
+            passed=False,
+            retryable=True,
+            reason="Attempt 1/1",
+            quality_failure=True,
+        ),
+        StageCommitResult(
+            stage="manipuland",
+            passed=False,
+            retryable=False,
+            reason="Repair budget exhausted",
+            quality_failure=True,
+        ),
+    ]
+    hooks.last_stage_verify_report.side_effect = [
+        report_attempt1,
+        report_attempt2_worse,
+    ]
+    logger = Mock()
+    best_candidates: dict = {}
+
+    scene1 = _FakeScene({"objects": {"laptop": 1, "midi_keyboard": 1, "headphones": 1}})
+    with pytest.raises(isg.SceneExpertStageCommitError) as exc_info:
+        isg._commit_scene_expert_stage(
+            hooks=hooks,
+            stage="manipuland",
+            scene=scene1,
+            room_dir=tmp_path,
+            allow_degraded_quality=True,
+            stage_best_candidates=best_candidates,
+            logger=logger,
+            room_prompt=PROMPT_381,
+        )
+    assert exc_info.value.retryable is True
+    assert "manipuland" in best_candidates
+
+    scene2 = _FakeScene({"objects": {}})
+    isg._commit_scene_expert_stage(
+        hooks=hooks,
+        stage="manipuland",
+        scene=scene2,
+        room_dir=tmp_path,
+        allow_degraded_quality=True,
+        stage_best_candidates=best_candidates,
+        logger=logger,
+        room_prompt=PROMPT_381,
+    )
+    # Strictly better attempt-1 state was restored and re-logged!
+    assert scene2.to_state_dict() == {"objects": {"laptop": 1, "midi_keyboard": 1, "headphones": 1}}
+    logger.log_scene.assert_called_once_with(scene=scene2, name="final_scene")
+    hooks.accept_degraded_stage.assert_called_once_with("manipuland")
+

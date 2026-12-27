@@ -788,6 +788,29 @@ def _check_required_objects(
     return issues
 
 
+_MULTI_SEAT_CATEGORIES = frozenset(
+    {
+        "chair",
+        "dining_chair",
+        "stool",
+        "bar_stool",
+        "office_chair",
+        "armchair",
+        "guest_chair",
+        "student_chair",
+        "sofa_chair",
+        "rocking_chair",
+    }
+)
+
+
+def is_multi_seat_category(label: str) -> bool:
+    """Return whether a label refers to a seating category eligible for anchor ring completion."""
+    normalized = _normalize_object_label(label).replace(" ", "_")
+    canonical = canonical_object_category(label)
+    return normalized in _MULTI_SEAT_CATEGORIES or canonical in _MULTI_SEAT_CATEGORIES
+
+
 def _quantitative_missing_repair_suggestions(
     stage: str, object_issues: list[VerifyIssue]
 ) -> list[str]:
@@ -805,7 +828,17 @@ def _quantitative_missing_repair_suggestions(
         required_count = int(diag.get("required_count") or 1)
         present_count = int(diag.get("present_count") or 0)
         missing_count = int(diag.get("missing_count") or max(1, required_count - present_count))
-        if required_count > 1:
+        if stage == "furniture" and required_count >= 2 and is_multi_seat_category(issue.object_name):
+            suggestions.append(
+                f"Stage '{stage}' is missing {missing_count} of {required_count} "
+                f"required '{issue.object_name}' (currently {present_count} present). "
+                f"First ensure the matching asset exists (or call generate_assets once), "
+                f"then call complete_furniture_around_anchor_tool("
+                f"asset_id=<chair_asset_id>, anchor_object_id=<table_or_island_id>, "
+                f"target_total_count={required_count}) so exact residual instances are "
+                f"placed around the anchor without colliding with existing furniture or doorways."
+            )
+        elif required_count > 1:
             suggestions.append(
                 f"Stage '{stage}' is missing {missing_count} of {required_count} "
                 f"required '{issue.object_name}' (currently {present_count} present). "

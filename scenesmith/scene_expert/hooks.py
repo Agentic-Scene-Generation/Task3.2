@@ -1131,6 +1131,7 @@ class SceneExpertHookRunner:
         self._pending_stage_repairs: dict[
             str, tuple[RepairResult, StageVerifyReport]
         ] = {}
+        self._last_stage_verify_reports: dict[str, StageVerifyReport] = {}
         self._latest_deterministic_payload: dict[str, Any] | None = None
         self._latest_scene: RoomScene | None = None
 
@@ -1594,6 +1595,13 @@ class SceneExpertHookRunner:
                 sum(report.visual_scores.values()) / len(report.visual_scores),
             ),
         )
+
+    def last_stage_verify_report(self, stage: str) -> StageVerifyReport | None:
+        """Return the most recent StageVerifyReport produced for ``stage``."""
+        reports = getattr(self, "_last_stage_verify_reports", None)
+        if not isinstance(reports, dict):
+            return None
+        return reports.get(stage)
 
     def _run_stage_verifier(self, **kwargs: Any) -> StageVerifyReport:
         """Run post-stage verification only when its independent gate is active."""
@@ -2377,6 +2385,11 @@ class SceneExpertHookRunner:
                 deterministic_critic_payload=deterministic_critic_payload,
                 prompt=stage_prompt,
             )
+            if not hasattr(self, "_last_stage_verify_reports") or not isinstance(
+                self._last_stage_verify_reports, dict
+            ):
+                self._last_stage_verify_reports = {}
+            self._last_stage_verify_reports[stage] = verify_report
             console_logger.info(
                 "[SceneExpertTiming] stage=%s module=stage_verifier elapsed=%.2fs",
                 stage,

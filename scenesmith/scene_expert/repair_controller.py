@@ -24,7 +24,22 @@ from scenesmith.scene_expert.schemas import (
     VerifyIssue,
 )
 
+from scenesmith.scene_expert.verifier import is_multi_seat_category
+
 console_logger = logging.getLogger(__name__)
+
+
+def _format_required_inventory_summary(required_objects: list[str]) -> str:
+    """Format a stage's required object list with counts (e.g., 'chair x8, table x1')."""
+    counts: dict[str, int] = {}
+    for item in required_objects:
+        key = str(item or "").strip()
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    return ", ".join(
+        f"{name} x{count}" if count > 1 else name for name, count in counts.items()
+    )
 
 
 def _issue_to_repair_instruction(
@@ -73,7 +88,23 @@ def _build_repair_instruction(
             missing_count = int(
                 diag.get("missing_count") or max(1, required_count - present_count)
             )
-            if required_count > 1:
+            if (
+                verify_report.stage == "furniture"
+                and required_count >= 2
+                and is_multi_seat_category(issue.object_name)
+            ):
+                inst = (
+                    f"Missing required assets in stage '{verify_report.stage}': "
+                    f"'{issue.object_name}' has {present_count} present but requires "
+                    f"{required_count} (missing {missing_count}). "
+                    f"First ensure the matching asset exists (or call generate_assets once), "
+                    f"then call complete_furniture_around_anchor_tool("
+                    f"asset_id=<chair_asset_id>, anchor_object_id=<table_or_island_id>, "
+                    f"target_total_count={required_count}) so exact residual instances "
+                    f"are placed around the anchor without colliding with existing "
+                    f"furniture or doorways."
+                )
+            elif required_count > 1:
                 inst = (
                     f"Missing required assets in stage '{verify_report.stage}': "
                     f"'{issue.object_name}' has {present_count} present but requires "
@@ -101,6 +132,24 @@ def _build_repair_instruction(
             instructions.append(inst)
             continue
         instructions.append(_issue_to_repair_instruction(issue, stage_brief))
+
+    # For non-furniture stages, always attach the complete required inventory
+    # alongside the missing-item highlight so retries never drop already-placed
+    # stage objects when re-evaluating surfaces/walls/ceilings.
+    if (
+        verify_report.stage != "furniture"
+        and seen_missing_categories
+        and verify_report.required_objects
+    ):
+        inventory_summary = _format_required_inventory_summary(
+            list(verify_report.required_objects)
+        )
+        if inventory_summary:
+            instructions.append(
+                f"Full required inventory for stage '{verify_report.stage}' "
+                f"(preserve all already-placed valid items and ensure every required "
+                f"object is present): {inventory_summary}."
+            )
 
     # Add suggestions from verifier (skip redundant missing-object lines when
     # quantitative missing directives were already emitted above).

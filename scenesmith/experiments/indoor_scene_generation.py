@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import csv
 import faulthandler
 import json
@@ -152,6 +153,68 @@ class SceneQualityFailureError(RuntimeError):
         super().__init__(reason)
 
 
+_NON_FURNITURE_RETRY_CHECKPOINTS: dict[str, tuple[str, ...]] = {
+    "wall_mounted": ("scene_after_wall_objects",),
+    "ceiling_mounted": ("scene_after_ceiling_objects",),
+    "manipuland": ("final_scene_pre_projection", "final_scene"),
+}
+
+_STAGE_OUTPUT_CHECKPOINT_NAME: dict[str, str] = {
+    "furniture": "scene_after_furniture",
+    "wall_mounted": "scene_after_wall_objects",
+    "ceiling_mounted": "scene_after_ceiling_objects",
+    "manipuland": "final_scene",
+}
+
+
+def _stage_candidate_rank(
+    hooks: "SceneExpertHookRunner | None",
+    stage: str,
+    non_degradable_blockers: tuple[str, ...],
+) -> tuple[int, int, int]:
+    """Monotonic comparison key for choosing the best stage candidate on retry.
+
+    Higher tuple is strictly better:
+      1. No non-degradable hard blockers (1 > 0)
+      2. More required stage objects satisfied
+      3. Fewer required stage objects missing
+    """
+    no_blocker = 0 if non_degradable_blockers else 1
+    report = (
+        hooks.last_stage_verify_report(stage)
+        if hooks is not None and hasattr(hooks, "last_stage_verify_report")
+        else None
+    )
+    if report is None:
+        return (no_blocker, 0, 0)
+    satisfied = len(getattr(report, "required_satisfied_objects", []) or [])
+    missing = len(getattr(report, "required_missing_objects", []) or [])
+    return (no_blocker, satisfied, -missing)
+
+
+def _snapshot_scene_state_safe(scene: RoomScene) -> dict[str, Any] | None:
+    """Best-effort deep copy of a live RoomScene state for monotonic rollback."""
+    to_state_dict = getattr(scene, "to_state_dict", None)
+    if not callable(to_state_dict):
+        return None
+    try:
+        state = to_state_dict()
+        return copy.deepcopy(state) if isinstance(state, dict) else None
+    except Exception:
+        return None
+
+
+def _resolve_non_furniture_retry_checkpoint(
+    room_dir: Path, stage: str
+) -> Path | None:
+    """Return an existing rejected-stage candidate checkpoint for incremental retry."""
+    for checkpoint_name in _NON_FURNITURE_RETRY_CHECKPOINTS.get(stage, ()):
+        candidate = room_dir / "scene_states" / checkpoint_name / "scene_state.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _commit_scene_expert_stage(
     *,
     hooks: "SceneExpertHookRunner | None",
@@ -159,13 +222,61 @@ def _commit_scene_expert_stage(
     scene: RoomScene,
     room_dir: Path,
     allow_degraded_quality: bool = False,
+    stage_best_candidates: dict[str, dict[str, Any]] | None = None,
+    logger: ConsoleLogger | None = None,
+    room_prompt: str = "",
+    intent_contract: dict[str, Any] | None = None,
 ) -> None:
-    """Advance only when the hook verifier accepts this stage checkpoint."""
+    """Advance only when the hook verifier accepts this stage checkpoint.
+
+    When retries are enabled, retains the highest-satisfaction candidate across
+    attempts so exhausted retries never degrade below an earlier attempt.
+    """
     if hooks is None:
         return
     result = hooks.post_stage(stage, scene, room_dir)
     if result is None or result.passed:
+        if stage_best_candidates is not None:
+            stage_best_candidates.pop(stage, None)
         return
+
+    current_rank = _stage_candidate_rank(
+        hooks, stage, result.non_degradable_blockers
+    )
+    if stage_best_candidates is not None:
+        prior = stage_best_candidates.get(stage)
+        if result.retryable:
+            if prior is None or current_rank > prior["rank"]:
+                snapshot = _snapshot_scene_state_safe(scene)
+                if snapshot is not None:
+                    stage_best_candidates[stage] = {
+                        "rank": current_rank,
+                        "state": snapshot,
+                    }
+        elif (
+            result.quality_failure
+            and not result.non_degradable_blockers
+            and allow_degraded_quality
+            and prior is not None
+            and prior["rank"] > current_rank
+        ):
+            console_logger.warning(
+                "Stage %s retry exhausted with lower requirement satisfaction "
+                "(current=%s < best=%s); restoring strictly better prior candidate.",
+                stage,
+                current_rank,
+                prior["rank"],
+            )
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=prior["state"],
+                room_prompt=room_prompt or getattr(scene, "text_description", ""),
+                intent_contract=intent_contract,
+            )
+            checkpoint_name = _STAGE_OUTPUT_CHECKPOINT_NAME.get(stage)
+            if logger is not None and checkpoint_name:
+                logger.log_scene(scene=scene, name=checkpoint_name)
+
     if result.non_degradable_blockers:
         raise SceneExpertStageCommitError(
             stage,
@@ -177,6 +288,8 @@ def _commit_scene_expert_stage(
         )
     if result.quality_failure and not result.retryable and allow_degraded_quality:
         hooks.accept_degraded_stage(stage)
+        if stage_best_candidates is not None:
+            stage_best_candidates.pop(stage, None)
         console_logger.warning(
             "Advancing past SceneExpert-rejected stage %s with degraded quality: %s",
             stage,
@@ -1790,6 +1903,7 @@ def _generate_room(
     scene_expert_hooks: "SceneExpertHookRunner | None" = None,
     scene_expert_retry_attempt: int = 0,
     stage_execution_attempts: dict[str, int] | None = None,
+    stage_best_candidates: dict[str, dict[str, Any]] | None = None,
 ) -> RoomScene:
     """Generate a single room with furniture, wall/ceiling objects, and manipulands.
 
@@ -2100,31 +2214,63 @@ def _generate_room(
             scene=scene,
             room_dir=room_dir,
             allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
-        )
-        seal_native_state("returned", checkpoint)
-    elif start_idx == 1:
-        # Starting from wall_objects - load scene from saved furniture state.
-        console_logger.info("Loading scene from saved furniture state for wall_objects")
-        furniture_state_path = (
-            room_dir / "scene_states" / "scene_after_furniture" / "scene_state.json"
-        )
-        if not furniture_state_path.exists():
-            raise FileNotFoundError(
-                f"Cannot start from 'wall_objects' stage: furniture state not found at "
-                f"{furniture_state_path}. Run with start_stage='furniture' first."
-            )
-        with open(furniture_state_path) as f:
-            furniture_state = json.load(f)
-        _restore_room_stage_checkpoint(
-            scene=scene,
-            state=furniture_state,
+            stage_best_candidates=stage_best_candidates,
+            logger=logger,
             room_prompt=room_prompt,
             intent_contract=(
                 intent_contract if isinstance(intent_contract, dict) else None
             ),
         )
+        seal_native_state("returned", checkpoint)
+    elif start_idx == 1:
+        # Starting from wall_objects - on SceneExpert retry preserve existing
+        # wall placements incrementally when a valid candidate checkpoint exists.
+        retry_wall_path = (
+            _resolve_non_furniture_retry_checkpoint(room_dir, "wall_mounted")
+            if scene_expert_retry_attempt > 0 and start_stage == "wall_mounted"
+            else None
+        )
+        if retry_wall_path is not None:
+            console_logger.info(
+                "Restoring rejected wall_mounted candidate checkpoint for "
+                "incremental SceneExpert retry %d: %s",
+                scene_expert_retry_attempt,
+                retry_wall_path,
+            )
+            with open(retry_wall_path) as f:
+                wall_retry_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=wall_retry_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
+        else:
+            console_logger.info(
+                "Loading scene from saved furniture state for wall_objects"
+            )
+            furniture_state_path = (
+                room_dir / "scene_states" / "scene_after_furniture" / "scene_state.json"
+            )
+            if not furniture_state_path.exists():
+                raise FileNotFoundError(
+                    f"Cannot start from 'wall_objects' stage: furniture state not found at "
+                    f"{furniture_state_path}. Run with start_stage='furniture' first."
+                )
+            with open(furniture_state_path) as f:
+                furniture_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=furniture_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
         console_logger.info(
-            f"Loaded {len(scene.objects)} objects from furniture checkpoint"
+            f"Loaded {len(scene.objects)} objects for wall_objects stage"
         )
 
     # Check if we should stop after furniture stage.
@@ -2210,31 +2356,61 @@ def _generate_room(
             scene=scene,
             room_dir=room_dir,
             allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
-        )
-    elif start_idx == 2:
-        # Starting from ceiling_mounted - load scene from saved wall_objects state.
-        console_logger.info("Loading scene from saved wall_objects state for ceiling")
-        wall_objects_state_path = (
-            room_dir / "scene_states" / "scene_after_wall_objects" / "scene_state.json"
-        )
-        if not wall_objects_state_path.exists():
-            raise FileNotFoundError(
-                f"Cannot start from 'ceiling_mounted' stage: wall_objects state not "
-                f"found at {wall_objects_state_path}. Run with "
-                f"start_stage='wall_mounted' first."
-            )
-        with open(wall_objects_state_path) as f:
-            wall_objects_state = json.load(f)
-        _restore_room_stage_checkpoint(
-            scene=scene,
-            state=wall_objects_state,
+            stage_best_candidates=stage_best_candidates,
+            logger=logger,
             room_prompt=room_prompt,
             intent_contract=(
                 intent_contract if isinstance(intent_contract, dict) else None
             ),
         )
+    elif start_idx == 2:
+        # Starting from ceiling_mounted - preserve existing ceiling placements on
+        # incremental SceneExpert retry when a candidate checkpoint exists.
+        retry_ceiling_path = (
+            _resolve_non_furniture_retry_checkpoint(room_dir, "ceiling_mounted")
+            if scene_expert_retry_attempt > 0 and start_stage == "ceiling_mounted"
+            else None
+        )
+        if retry_ceiling_path is not None:
+            console_logger.info(
+                "Restoring rejected ceiling_mounted candidate checkpoint for "
+                "incremental SceneExpert retry %d: %s",
+                scene_expert_retry_attempt,
+                retry_ceiling_path,
+            )
+            with open(retry_ceiling_path) as f:
+                ceiling_retry_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=ceiling_retry_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
+        else:
+            console_logger.info("Loading scene from saved wall_objects state for ceiling")
+            wall_objects_state_path = (
+                room_dir / "scene_states" / "scene_after_wall_objects" / "scene_state.json"
+            )
+            if not wall_objects_state_path.exists():
+                raise FileNotFoundError(
+                    f"Cannot start from 'ceiling_mounted' stage: wall_objects state not "
+                    f"found at {wall_objects_state_path}. Run with "
+                    f"start_stage='wall_mounted' first."
+                )
+            with open(wall_objects_state_path) as f:
+                wall_objects_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=wall_objects_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
         console_logger.info(
-            f"Loaded {len(scene.objects)} objects from wall_objects checkpoint"
+            f"Loaded {len(scene.objects)} objects for ceiling_mounted stage"
         )
 
     # Check if we should stop after wall_mounted stage.
@@ -2302,34 +2478,65 @@ def _generate_room(
             scene=scene,
             room_dir=room_dir,
             allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
-        )
-    else:
-        # Starting from manipulands - load scene from saved ceiling_objects state.
-        console_logger.info("Loading scene from saved ceiling_objects state")
-        ceiling_objects_state_path = (
-            room_dir
-            / "scene_states"
-            / "scene_after_ceiling_objects"
-            / "scene_state.json"
-        )
-        if not ceiling_objects_state_path.exists():
-            raise FileNotFoundError(
-                f"Cannot start from 'manipuland' stage: ceiling_objects state not "
-                f"found at {ceiling_objects_state_path}. Run with "
-                f"start_stage='ceiling_mounted' first."
-            )
-        with open(ceiling_objects_state_path) as f:
-            ceiling_objects_state = json.load(f)
-        _restore_room_stage_checkpoint(
-            scene=scene,
-            state=ceiling_objects_state,
+            stage_best_candidates=stage_best_candidates,
+            logger=logger,
             room_prompt=room_prompt,
             intent_contract=(
                 intent_contract if isinstance(intent_contract, dict) else None
             ),
         )
+    else:
+        # Starting from manipulands - preserve already-placed manipulands on
+        # incremental SceneExpert retry when a candidate checkpoint exists so
+        # repairing one missing item (e.g., succulent) never wipes valid items.
+        retry_manip_path = (
+            _resolve_non_furniture_retry_checkpoint(room_dir, "manipuland")
+            if scene_expert_retry_attempt > 0 and start_stage == "manipuland"
+            else None
+        )
+        if retry_manip_path is not None:
+            console_logger.info(
+                "Restoring rejected manipuland candidate checkpoint for "
+                "incremental SceneExpert retry %d: %s",
+                scene_expert_retry_attempt,
+                retry_manip_path,
+            )
+            with open(retry_manip_path) as f:
+                manip_retry_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=manip_retry_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
+        else:
+            console_logger.info("Loading scene from saved ceiling_objects state")
+            ceiling_objects_state_path = (
+                room_dir
+                / "scene_states"
+                / "scene_after_ceiling_objects"
+                / "scene_state.json"
+            )
+            if not ceiling_objects_state_path.exists():
+                raise FileNotFoundError(
+                    f"Cannot start from 'manipuland' stage: ceiling_objects state not "
+                    f"found at {ceiling_objects_state_path}. Run with "
+                    f"start_stage='ceiling_mounted' first."
+                )
+            with open(ceiling_objects_state_path) as f:
+                ceiling_objects_state = json.load(f)
+            _restore_room_stage_checkpoint(
+                scene=scene,
+                state=ceiling_objects_state,
+                room_prompt=room_prompt,
+                intent_contract=(
+                    intent_contract if isinstance(intent_contract, dict) else None
+                ),
+            )
         console_logger.info(
-            f"Loaded {len(scene.objects)} objects from ceiling_objects checkpoint"
+            f"Loaded {len(scene.objects)} objects for manipuland stage"
         )
 
     # Check if we should stop after ceiling_mounted stage.
@@ -2454,6 +2661,12 @@ def _generate_room(
         scene=scene,
         room_dir=room_dir,
         allow_degraded_quality=(_quality_failure_policy(cfg_dict) == "degraded"),
+        stage_best_candidates=stage_best_candidates,
+        logger=logger,
+        room_prompt=room_prompt,
+        intent_contract=(
+            intent_contract if isinstance(intent_contract, dict) else None
+        ),
     )
 
     # Export to SceneEval format if enabled.
@@ -2516,6 +2729,7 @@ def _run_sequential_room_generation(
                 retry_start_stage = start_stage
                 retry_count = 0
                 stage_execution_attempts: dict[str, int] = {}
+                stage_best_candidates: dict[str, dict[str, Any]] = {}
                 while True:
                     try:
                         room_scene = _generate_room(
@@ -2532,6 +2746,7 @@ def _run_sequential_room_generation(
                             scene_expert_hooks=scene_expert_hooks,
                             scene_expert_retry_attempt=retry_count,
                             stage_execution_attempts=stage_execution_attempts,
+                            stage_best_candidates=stage_best_candidates,
                         )
                         break
                     except SceneExpertStageCommitError as error:
