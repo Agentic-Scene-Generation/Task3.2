@@ -1410,15 +1410,16 @@ class BaseStatefulAgent(ABC):
     def _begin_furniture_design_transaction(
         self, call_kind: str
     ) -> dict[str, Any] | None:
-        """Start a guarded furniture designer call with a rollback snapshot."""
+        """Start a designer transaction with a rollback snapshot for every stage."""
         controller = getattr(self, "furniture_safety_controller", None)
-        if not controller or not controller.enabled:
-            return None
-
-        controller.begin_designer_call(call_kind=call_kind)
+        controller_enabled = bool(controller and controller.enabled)
+        if controller_enabled:
+            controller.begin_designer_call(call_kind=call_kind)
         pre_state = copy.deepcopy(self.scene.to_state_dict())
-        pre_hard = self._evaluate_current_furniture_hard_state()
-        pre_checkpoint_hard = self._checkpoint_eligible_furniture_hard_state(pre_hard)
+        pre_checkpoint_hard = None
+        if controller_enabled:
+            pre_hard = self._evaluate_current_furniture_hard_state()
+            pre_checkpoint_hard = self._checkpoint_eligible_furniture_hard_state(pre_hard)
         if pre_checkpoint_hard and pre_checkpoint_hard.hard_valid:
             self._remember_furniture_hard_valid_scene_state(
                 scene_state=pre_state,
@@ -1473,7 +1474,7 @@ class BaseStatefulAgent(ABC):
 
         if preserved:
             console_logger.warning(
-                "Preserving %d committed furniture object(s) after MaxTurnsExceeded",
+                "Preserving %d committed object(s) after MaxTurnsExceeded",
                 max(0, after_count - before_count),
             )
         else:
@@ -1487,12 +1488,7 @@ class BaseStatefulAgent(ABC):
                 )
 
         controller = getattr(self, "furniture_safety_controller", None)
-        if controller is None:
-            console_logger.error(
-                "Furniture safety controller is unavailable while aborting the %s "
-                "designer transaction",
-                transaction.get("call_kind", "unknown"),
-            )
+        if controller is None or not controller.enabled:
             return preserved
         try:
             controller.end_designer_call()
@@ -1503,6 +1499,71 @@ class BaseStatefulAgent(ABC):
                 transaction.get("call_kind", "unknown"),
             )
         return preserved
+
+    def _handle_designer_max_turns(
+        self,
+        transaction: dict[str, Any] | None,
+        *,
+        render_dir_before: Path | None,
+    ) -> str | None:
+        """Preserve a committed mutation after a full-stage designer timeout.
+
+        A tool call can commit objects before the SDK raises ``MaxTurnsExceeded``.
+        The mutation is retained only when both the object count and scene content
+        hash changed.  An unchanged scene follows the normal exception path.
+        """
+        if transaction is None:
+            return None
+        preserved = self._abort_furniture_design_transaction(
+            transaction,
+            preserve_committed_mutation=True,
+        )
+        if not preserved:
+            return None
+
+        before_objects = transaction.get("pre_state", {}).get("objects", {})
+        after_objects = getattr(self.scene, "objects", {})
+        before_count = len(before_objects) if isinstance(before_objects, (dict, list)) else 0
+        after_count = len(after_objects) if isinstance(after_objects, (dict, list)) else 0
+        pre_hash = str(transaction.get("pre_content_hash", ""))
+        try:
+            post_hash = str(self.scene.content_hash())
+        except Exception:
+            post_hash = ""
+        summary = (
+            "HARNESS_PRESERVED_COMMITTED_MUTATION "
+            f"stage={getattr(self.agent_type, 'value', self.agent_type)} "
+            f"call={transaction.get('call_kind', 'unknown')} "
+            f"object_delta={after_count - before_count} "
+            f"pre_content_hash={pre_hash} post_content_hash={post_hash}"
+        )
+        console_logger.warning(summary)
+        try:
+            self.stage_working_memory.record_repair_event(
+                source=f"designer_{transaction.get('call_kind', 'unknown')}_max_turns",
+                strategy="harness_preserve_committed_mutation",
+                status="preserved",
+                repair_owner="scenesmith_core",
+                actions=[
+                    "preserve_committed_mutation",
+                    "continue_with_committed_scene_state",
+                ],
+                detail={
+                    "exception": "MaxTurnsExceeded",
+                    "object_count_before": before_count,
+                    "object_count_after": after_count,
+                    "pre_content_hash": pre_hash,
+                    "post_content_hash": post_hash,
+                },
+            )
+        except Exception:
+            console_logger.exception("Failed to record preserved MaxTurnsExceeded mutation")
+        self._save_designer_working_memory(
+            render_dir_before=render_dir_before,
+            event="harness_preserved_committed_mutation",
+            text=summary,
+        )
+        return summary
 
     def _furniture_disk_checkpoint_path(self) -> Path:
         return (
@@ -4262,10 +4323,15 @@ class BaseStatefulAgent(ABC):
                 exception=exc,
                 elapsed_sec=time.perf_counter() - request_start,
             )
-            self._abort_furniture_design_transaction(
-                transaction,
-                preserve_committed_mutation=isinstance(exc, MaxTurnsExceeded),
-            )
+            if isinstance(exc, MaxTurnsExceeded):
+                preserved_summary = self._handle_designer_max_turns(
+                    transaction,
+                    render_dir_before=render_dir_before,
+                )
+                if preserved_summary is not None:
+                    return preserved_summary
+            else:
+                self._abort_furniture_design_transaction(transaction)
             raise
         self._record_module_timing("designer", "request_design_change", designer_start)
         log_agent_usage(result=result, agent_name="DESIGNER (CHANGE)")
@@ -4425,10 +4491,15 @@ class BaseStatefulAgent(ABC):
                 exception=exc,
                 elapsed_sec=time.perf_counter() - request_start,
             )
-            self._abort_furniture_design_transaction(
-                transaction,
-                preserve_committed_mutation=isinstance(exc, MaxTurnsExceeded),
-            )
+            if isinstance(exc, MaxTurnsExceeded):
+                preserved_summary = self._handle_designer_max_turns(
+                    transaction,
+                    render_dir_before=render_dir_before,
+                )
+                if preserved_summary is not None:
+                    return preserved_summary
+            else:
+                self._abort_furniture_design_transaction(transaction)
             raise
         self._record_module_timing("designer", "request_initial_design", designer_start)
         log_agent_usage(result=result, agent_name="DESIGNER (INITIAL)")

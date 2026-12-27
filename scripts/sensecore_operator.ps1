@@ -252,6 +252,12 @@ function Submit-AcpJob {
     $workerNodes = Get-OptionalPropertyValue $spec 'worker_nodes'
     $priority = Get-OptionalPropertyValue $spec 'priority'
     $quotaType = Get-OptionalPropertyValue $spec 'quota_type'
+    $enableFaultTolerance = Get-OptionalPropertyValue $spec 'enable_fault_tolerance'
+    $retryTimes = Get-OptionalPropertyValue $spec 'retry_times'
+    $restartTimes = Get-OptionalPropertyValue $spec 'restart_times'
+    if ($null -eq $retryTimes -and $null -ne $restartTimes) {
+        $retryTimes = $restartTimes
+    }
     $commandValue = Get-OptionalPropertyValue $spec 'command'
     $storageMountValue = Get-OptionalPropertyValue $spec 'storage_mount'
     $environmentValue = Get-OptionalPropertyValue $spec 'env'
@@ -266,6 +272,15 @@ function Submit-AcpJob {
     if ($null -ne $quotaType) {
         $arguments.Add('--quota-type')
         $arguments.Add([string]$quotaType)
+    }
+    if ($enableFaultTolerance -eq $true) {
+        $arguments.Add('--enable-fault-tolerance=true')
+    }
+    if ($null -ne $retryTimes) {
+        # Note: `sco acp jobs create --help` Synopsis mentions `--restart-times`,
+        # but the actual CLI flag accepted by cobra is `--retry-times`.
+        $arguments.Add('--retry-times')
+        $arguments.Add([string]$retryTimes)
     }
     if ($WaitForQuota) {
         $arguments.Add('--wait')
@@ -296,9 +311,9 @@ function Submit-AcpJob {
     foreach ($item in (Get-CommonArguments)) {
         $arguments.Add($item)
     }
-    $arguments.Add('--format')
-    $arguments.Add('json')
-
+    # This SCO build rejects `--format` for `acp jobs create` in both the
+    # trailing and global positions. Let the command return its native output
+    # and preserve the submitted-job reconciliation through read-only describe.
     if ($DryRun) {
         $safeArguments = @()
         $redactNext = $false
@@ -322,11 +337,23 @@ function Submit-AcpJob {
         }
     }
 
-    $response = Invoke-ScoJson $arguments.ToArray()
+    $rawOutput = Invoke-Sco $arguments.ToArray()
+    $rawText = ($rawOutput | ForEach-Object { [string]$_ }) -join "`n"
+    $jobSummary = $null
+    try {
+        $response = $rawText | ConvertFrom-Json
+        $jobSummary = Convert-AcpSummary $response
+    } catch {
+        $jobSummary = [ordered]@{
+            display_name = [string]$spec.job_name
+            raw_submit_output = $rawText
+            reconcile_required = $true
+        }
+    }
     $summary = [ordered]@{
         operation = 'acp_submit'
         submitted = $true
-        job = Convert-AcpSummary $response
+        job = $jobSummary
         source = 'sco_noninteractive_profile'
         timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
     }

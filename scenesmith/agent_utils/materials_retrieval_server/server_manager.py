@@ -7,6 +7,7 @@ import time
 from threading import Thread
 
 import requests
+from werkzeug.serving import make_server
 
 from omegaconf import DictConfig
 
@@ -73,6 +74,7 @@ class MaterialsRetrievalServer:
         self._clip_device = clip_device
         self._app: MaterialsRetrievalApp | None = None
         self._server_thread: Thread | None = None
+        self._http_server = None
         self._running = False
         self._shutdown_event = threading.Event()
 
@@ -102,6 +104,13 @@ class MaterialsRetrievalServer:
                 clip_device=self._clip_device,
             )
 
+            # Bind an explicit WSGI server before starting non-daemon workers.
+            # This avoids the removed ``werkzeug.server.shutdown`` hook on
+            # recent Werkzeug versions.
+            self._http_server = make_server(
+                self._host, self._port, self._app, threaded=True
+            )
+
             # Start the processing queue.
             self._app.start_processing()
 
@@ -123,8 +132,8 @@ class MaterialsRetrievalServer:
                 f"Health check URL: http://{self._host}:{self._port}/health"
             )
 
-        except Exception as e:
-            self._cleanup()
+        except BaseException as e:
+            self._close_resources()
             console_logger.error(f"Failed to start server: {e}")
             raise
 
@@ -136,35 +145,28 @@ class MaterialsRetrievalServer:
 
         console_logger.info("Stopping materials retrieval server...")
 
-        # Signal shutdown.
-        self._shutdown_event.set()
-
-        # Stop the processing queue.
-        if self._app:
-            self._app.stop_processing()
-
-        # Trigger Flask server shutdown via shutdown endpoint.
-        try:
-            response = requests.post(
-                f"http://{self._host}:{self._port}/shutdown", timeout=2
-            )
-            if response.status_code == 200:
-                console_logger.debug("Shutdown endpoint called successfully")
-            else:
-                console_logger.warning(
-                    f"Shutdown endpoint returned status {response.status_code}"
-                )
-        except requests.exceptions.RequestException as e:
-            console_logger.warning(f"Failed to call shutdown endpoint: {e}")
-
-        # Wait for server thread to complete.
-        if self._server_thread and self._server_thread.is_alive():
-            self._server_thread.join(timeout=5)
-            if self._server_thread.is_alive():
-                console_logger.warning("Server thread did not stop gracefully")
-
-        self._cleanup()
+        self._close_resources()
         console_logger.info("Materials retrieval server stopped")
+
+    def _close_resources(self) -> None:
+        """Release the listener and workers even if readiness failed."""
+        self._shutdown_event.set()
+        server = self._http_server
+        thread = self._server_thread
+        try:
+            if server is not None and thread is not None and thread.is_alive():
+                server.shutdown()
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError("Materials retrieval server did not stop")
+        finally:
+            try:
+                if server is not None:
+                    server.server_close()
+            finally:
+                if self._app is not None:
+                    self._app.stop_processing()
+                self._cleanup()
 
     def wait_until_ready(self, timeout_s: float = 30) -> None:
         """Wait for the server to be ready to accept requests.
@@ -201,13 +203,8 @@ class MaterialsRetrievalServer:
     def _run_server(self) -> None:
         """Run the Flask server in a separate thread."""
         try:
-            self._app.run(
-                host=self._host,
-                port=self._port,
-                debug=False,
-                threaded=True,
-                use_reloader=False,  # Important: avoid reloader in thread.
-            )
+            assert self._http_server is not None
+            self._http_server.serve_forever(poll_interval=0.1)
         except Exception as e:
             console_logger.error(f"Server thread failed: {e}")
             self._shutdown_event.set()
@@ -240,6 +237,7 @@ class MaterialsRetrievalServer:
         """Clean up server resources."""
         self._running = False
         self._app = None
+        self._http_server = None
         self._server_thread = None
         self._shutdown_event.clear()
 
