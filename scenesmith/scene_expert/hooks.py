@@ -17,6 +17,7 @@ Ablation mode controls which components are active:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1603,7 +1604,19 @@ class SceneExpertHookRunner:
                 pass_stage=True,
                 critique_summary="Verifier disabled by component gate.",
             )
-        return self._stage_verifier.verify(**kwargs)
+        verify_fn = self._stage_verifier.verify
+        if "prompt" in kwargs:
+            try:
+                sig = inspect.signature(verify_fn)
+                accepts_prompt = "prompt" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_prompt = True
+            if not accepts_prompt:
+                kwargs = {k: v for k, v in kwargs.items() if k != "prompt"}
+        return verify_fn(**kwargs)
 
     def _commit_stage_memory(
         self,
@@ -2351,6 +2364,10 @@ class SceneExpertHookRunner:
                             annotate_assets=False,
                         )
                 self._latest_deterministic_payload = deterministic_critic_payload
+            stage_prompt = (
+                str(getattr(scene, "scene_expert_original_description", "") or "")
+                or str(getattr(self, "_prompt", "") or "")
+            )
             verify_report = self._run_stage_verifier(
                 stage=stage,
                 stage_output_dir=str(room_dir),
@@ -2358,6 +2375,7 @@ class SceneExpertHookRunner:
                 stage_brief=self._current_stage_brief,
                 scene_state_info=scene_state_info,
                 deterministic_critic_payload=deterministic_critic_payload,
+                prompt=stage_prompt,
             )
             console_logger.info(
                 "[SceneExpertTiming] stage=%s module=stage_verifier elapsed=%.2fs",
@@ -3194,7 +3212,7 @@ class SceneExpertHookRunner:
         return "\n".join(lines[:24])
 
     def _extract_scene_state_info_from_scene(self, scene: RoomScene) -> dict:
-        """Extract object names from the live RoomScene for rule-based checks."""
+        """Extract object names and per-instance records for rule-based checks."""
         try:
             names: list[str] = []
             records: list[dict[str, Any]] = []
@@ -3203,45 +3221,72 @@ class SceneExpertHookRunner:
                 if isinstance(value, str) and value.strip():
                     names.append(value.strip())
 
-            def append_component_names(value: Any, aliases: list[str]) -> None:
-                """Collect semantic names from supported composite metadata."""
-                if not isinstance(value, dict):
-                    return
-                component_name = value.get("name")
-                append_name(component_name)
-                if isinstance(component_name, str) and component_name.strip():
-                    aliases.append(component_name.strip())
-                for key in (
-                    "container_asset",
-                    "fill_assets",
-                    "member_assets",
-                    "components",
-                    "members",
-                ):
-                    nested = value.get(key)
+            def object_type_str(obj: Any) -> str:
+                raw_type = getattr(obj, "object_type", None)
+                if raw_type is None:
+                    return ""
+                return str(getattr(raw_type, "value", raw_type) or "").strip().lower()
+
+            def expand_composite_records(
+                metadata: dict[str, Any], obj_type: str
+            ) -> list[dict[str, Any]]:
+                """Expand composite stacks/containers into physical instance records."""
+                expanded: list[dict[str, Any]] = []
+                comp_type = str(metadata.get("composite_type") or "").strip().lower()
+
+                def emit_item(item: Any) -> None:
+                    if not isinstance(item, dict):
+                        return
+                    item_name = str(item.get("name") or "").strip()
+                    item_desc = str(item.get("description") or "").strip()
+                    if item_name:
+                        append_name(item_name)
+                        expanded.append(
+                            {
+                                "name": item_name,
+                                "description": item_desc,
+                                "aliases": [],
+                                "object_type": obj_type,
+                            }
+                        )
+
+                container = metadata.get("container_asset")
+                if isinstance(container, dict):
+                    emit_item(container)
+                for key in ("fill_assets", "member_assets", "components", "members"):
+                    nested = metadata.get(key)
                     if isinstance(nested, dict):
-                        append_component_names(nested, aliases)
+                        emit_item(nested)
                     elif isinstance(nested, list):
                         for item in nested:
-                            append_component_names(item, aliases)
+                            emit_item(item)
+                # Keep the container/stack name itself only if no constituent
+                # records were emitted (preserves non-standard metadata layouts).
+                if not expanded and comp_type:
+                    return []
+                return expanded
 
             for obj in scene.objects.values():
                 name = getattr(obj, "name", None)
                 append_name(name)
                 description = getattr(obj, "description", None)
-                aliases: list[str] = []
+                obj_type = object_type_str(obj)
                 metadata = getattr(obj, "metadata", None)
                 if not isinstance(metadata, dict):
                     metadata = {}
                 if metadata.get("composite_type"):
-                    append_component_names(metadata, aliases)
+                    expanded = expand_composite_records(metadata, obj_type)
+                    if expanded:
+                        records.extend(expanded)
+                        continue
                 records.append(
                     {
                         "name": name if isinstance(name, str) else "",
                         "description": (
                             description if isinstance(description, str) else ""
                         ),
-                        "aliases": aliases,
+                        "aliases": [],
+                        "object_type": obj_type,
                     }
                 )
             return {

@@ -175,11 +175,18 @@ _NUMBER_WORDS: dict[str, int] = {
     "a": 1,
     "an": 1,
     "single": 1,
+    "couple": 2,
     "two": 2,
     "three": 3,
     "four": 4,
     "five": 5,
     "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
 }
 
 _OBJECT_ALIASES: dict[str, tuple[str, list[str], str]] = {
@@ -235,7 +242,46 @@ _OBJECT_ALIASES: dict[str, tuple[str, list[str], str]] = {
         ["dining chair", "dining chairs"],
         "dining_chair",
     ),
+    "armchair": (
+        "large",
+        ["armchair", "armchairs", "arm chair", "arm chairs"],
+        "armchair",
+    ),
     "stool": ("large", ["stool", "stools", "vanity stool"], "stool"),
+    "island": ("large", ["kitchen island", "island"], "island"),
+    "sink cabinet": (
+        "large",
+        ["sink cabinet", "sink cabinets", "farmhouse sink cabinet"],
+        "sink_cabinet",
+    ),
+    "buffet": ("large", ["buffet", "buffets"], "buffet"),
+    "sideboard": ("large", ["sideboard", "sideboards"], "sideboard"),
+    "credenza": ("large", ["credenza", "credenzas"], "credenza"),
+    "bookshelf": (
+        "large",
+        ["bookshelf", "bookshelves", "bookcase", "bookcases", "shelving unit"],
+        "bookshelf",
+    ),
+    "floor lamp": (
+        "large",
+        ["floor lamp", "floor lamps"],
+        "floor_lamp",
+    ),
+    "rug": (
+        "large",
+        ["area rug", "area rugs", "rug", "rugs"],
+        "rug",
+    ),
+    "guitar stand": (
+        "large",
+        ["guitar stand", "guitar stands"],
+        "guitar_stand",
+    ),
+    "electric guitar": (
+        "large",
+        ["electric guitar", "electric guitars"],
+        "electric_guitar",
+    ),
     "water dispenser": (
         "large",
         ["water dispenser", "water dispensers", "water cooler"],
@@ -294,11 +340,67 @@ _OBJECT_ALIASES: dict[str, tuple[str, list[str], str]] = {
     ),
     "ceiling light": (
         "ceiling",
-        ["ceiling light", "ceiling lights", "pendant light", "pendant lights", "lamp"],
+        [
+            "ceiling light",
+            "ceiling lights",
+            "ceiling lamp",
+            "ceiling lamps",
+            "pendant light",
+            "pendant lights",
+        ],
         "ceiling light",
     ),
+    "chandelier": (
+        "ceiling",
+        ["chandelier", "chandeliers"],
+        "chandelier",
+    ),
     "book": ("small", ["book", "books"], "book"),
-    "plant": ("large", ["plant", "plants", "floor plant", "floor plants"], "plant"),
+    "succulent": (
+        "small",
+        [
+            "succulent plant",
+            "succulent plants",
+            "potted succulent",
+            "potted succulents",
+            "succulent",
+            "succulents",
+        ],
+        "succulent",
+    ),
+    "plant": ("large", ["floor plant", "floor plants", "potted plant", "potted plants", "plant", "plants"], "plant"),
+    "laptop": ("small", ["laptop", "laptops"], "laptop"),
+    "midi keyboard": (
+        "small",
+        ["midi keyboard", "midi keyboards"],
+        "midi_keyboard",
+    ),
+    "headphones": (
+        "small",
+        ["studio headphones", "headphones", "headphone"],
+        "headphones",
+    ),
+    "magazine": ("small", ["magazine", "magazines"], "magazine"),
+    "mug": ("small", ["mug", "mugs"], "mug"),
+    "soundbar": ("small", ["soundbar", "soundbars"], "soundbar"),
+    "photo album": ("small", ["photo album", "photo albums"], "photo_album"),
+    "decorative bowl": (
+        "small",
+        ["decorative bowl", "decorative bowls"],
+        "decorative_bowl",
+    ),
+    "candelabra": ("small", ["candelabra", "candelabras"], "candelabra"),
+    "decanter": ("small", ["decanter", "decanters"], "decanter"),
+    "tea kettle": ("small", ["tea kettle", "tea kettles"], "tea_kettle"),
+    "skillet": ("small", ["skillet", "skillets"], "skillet"),
+    "chopping board": (
+        "small",
+        ["chopping board", "chopping boards", "cutting board", "cutting boards"],
+        "chopping_board",
+    ),
+    "spice jar": ("small", ["spice jar", "spice jars"], "spice_jar"),
+    "pitcher": ("small", ["pitcher", "pitchers"], "pitcher"),
+    "french press": ("small", ["french press", "french presses"], "french_press"),
     "monitor": (
         "small",
         ["computer monitor", "computer monitors", "monitor", "monitors"],
@@ -337,6 +439,7 @@ _SPECIFIC_INVENTORY_FAMILIES = {
     "guest_chair": "chair",
     "student_chair": "chair",
     "dining_chair": "chair",
+    "armchair": "chair",
     "rocking_chair": "chair",
 }
 
@@ -421,18 +524,47 @@ _FLOOR_STANDING_MEDIA_SUPPORT_CATEGORIES = frozenset(
 )
 
 
+_GLASS_MATERIAL_FOLLOWERS = (
+    r"(?!\s+(?:table|tables|coffee|jar|jars|spice|container|containers|bowl|bowls|"
+    r"vase|vases|door|doors|window|windows|shelf|shelves|cabinet|cabinets|"
+    r"top|tops|panel|panels|shade|shades|holder|holders|surface|surfaces)\b)"
+)
+_NON_WALL_SHELF_PREFIX_RE = re.compile(
+    r"\b(?:top|middle|bottom|lower|upper|open|book)\s+$",
+    re.IGNORECASE,
+)
+_NEGATED_COUNT_PREFIX = re.compile(
+    r"\b(?:no|not|without|instead\s+of|except|excluding|exclude|avoid|remove)\s*$",
+    re.IGNORECASE,
+)
+
+
 def _extract_count_before_alias(text: str, alias: str) -> int:
     """Return a conservative count for an object mention in fallback parsing."""
-    alias_pattern = re.escape(alias.lower()).replace(r"\ ", r"\s+")
-    if alias.lower() == "table":
+    alias_lower = alias.lower()
+    alias_pattern = re.escape(alias_lower).replace(r"\ ", r"\s+")
+    if alias_lower == "table":
         alias_pattern += r"(?!\s+(?:setting|settings)\b)"
+    elif alias_lower in {"glass", "glasses"}:
+        alias_pattern += _GLASS_MATERIAL_FOLLOWERS
+    elif alias_lower in {"plant", "plants"}:
+        alias_pattern += r"(?!\s+(?:stand|stands|pot|pots|holder|holders)\b)"
+    is_bare_shelf = alias_lower in {"shelf", "shelves"}
     number_pattern = "|".join([r"\d+", *map(re.escape, _NUMBER_WORDS)])
     best = 0
     counted_pattern = (
         rf"(?<![a-z0-9])(?P<count>{number_pattern})\s+"
-        rf"(?:[a-z][a-z0-9-]*\s+){{0,2}}?{alias_pattern}\b"
+        rf"(?P<mods>(?:(?!(?:{number_pattern})\b)[a-z][a-z0-9-]*\s+){{0,3}}?)"
+        rf"(?P<alias>{alias_pattern})\b"
     )
     for match in re.finditer(counted_pattern, text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if _NEGATED_COUNT_PREFIX.search(prefix):
+            continue
+        if is_bare_shelf and _NON_WALL_SHELF_PREFIX_RE.search(
+            text[max(0, match.start("alias") - 16) : match.start("alias")]
+        ):
+            continue
         count_text = match.group("count")
         if count_text.isdigit():
             count = int(count_text)
@@ -441,7 +573,61 @@ def _extract_count_before_alias(text: str, alias: str) -> int:
         best = max(best, count)
     if best:
         return best
-    return int(re.search(rf"(?<![a-z0-9]){alias_pattern}\b", text) is not None)
+    for match in re.finditer(rf"(?<![a-z0-9]){alias_pattern}\b", text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if _NEGATED_COUNT_PREFIX.search(prefix):
+            continue
+        if is_bare_shelf and _NON_WALL_SHELF_PREFIX_RE.search(
+            text[max(0, match.start() - 16) : match.start()]
+        ):
+            continue
+        return 1
+    return 0
+
+
+_STAGE_TO_FALLBACK_BUCKET = {
+    "furniture": "large",
+    "wall_mounted": "wall",
+    "ceiling_mounted": "ceiling",
+    "manipuland": "small",
+}
+
+
+def extract_stage_prompt_obligations(prompt: str, stage: str) -> dict[str, int]:
+    """Extract deterministic prompt-explicit asset counts for one stage.
+
+    Supports English number words ``one..twelve`` (and digits) with material,
+    non-wall shelf, and negation guards. Used by ``StageVerifier`` to prevent
+    stage-lock under-counting (e.g., ``eight navy velvet chairs`` -> 8 in
+    ``furniture``) and missed prompt-explicit assets before advancing stages.
+    """
+    bucket = _STAGE_TO_FALLBACK_BUCKET.get(stage)
+    if not bucket or not prompt:
+        return {}
+    prompt_lower = str(prompt).lower()
+    # Mask compound spans from other stages so cross-stage substrings never
+    # leak (e.g., "succulent plant" belongs to manipuland, not floor plant).
+    masked = prompt_lower
+    if bucket == "large":
+        masked = re.sub(
+            r"\b(?:small\s+)?(?:potted\s+)?succulent(?:\s+plant)?s?\b",
+            " ",
+            masked,
+        )
+    extracted = _extract_required_objects_from_prompt(masked)
+    counts: dict[str, int] = {}
+    for canonical in extracted.get(bucket, []):
+        counts[canonical] = counts.get(canonical, 0) + 1
+    # Remove broad generic when a concrete same-stage family member already
+    # explains the prompt mention (e.g., dining_chair/armchair vs chair,
+    # coffee_table/side_table vs table).
+    for specific, generic in _SPECIFIC_INVENTORY_FAMILIES.items():
+        if specific in counts and generic in counts:
+            if not _prompt_mentions_standalone_generic(
+                masked, specific=specific, generic=generic
+            ):
+                counts.pop(generic, None)
+    return counts
 
 
 def _extract_required_objects_from_prompt(prompt_lower: str) -> dict[str, list[str]]:
@@ -452,10 +638,16 @@ def _extract_required_objects_from_prompt(prompt_lower: str) -> dict[str, list[s
         "ceiling": [],
         "small": [],
     }
+    prompt_without_succulent = re.sub(
+        r"\b(?:small\s+)?(?:potted\s+)?succulent(?:\s+plant)?s?\b",
+        " ",
+        prompt_lower,
+    )
     for _, (bucket, aliases, canonical) in _OBJECT_ALIASES.items():
+        source_text = prompt_without_succulent if canonical == "plant" else prompt_lower
         count = 0
         for alias in aliases:
-            count = max(count, _extract_count_before_alias(prompt_lower, alias))
+            count = max(count, _extract_count_before_alias(source_text, alias))
         if count > 0:
             required[bucket].extend([canonical] * count)
     for bucket in required:

@@ -57,13 +57,62 @@ def _build_repair_instruction(
 ) -> str:
     """Build a repair instruction string for the local_repair strategy."""
     instructions: list[str] = []
+    seen_missing_categories: set[str] = set()
 
     for issue in verify_report.issues:
+        if issue.issue_type == "missing_object" and issue.object_name:
+            diag = issue.diagnostics if isinstance(issue.diagnostics, dict) else {}
+            category_key = str(
+                diag.get("required_category") or issue.object_name.strip().lower()
+            )
+            if category_key in seen_missing_categories:
+                continue
+            seen_missing_categories.add(category_key)
+            required_count = int(diag.get("required_count") or 1)
+            present_count = int(diag.get("present_count") or 0)
+            missing_count = int(
+                diag.get("missing_count") or max(1, required_count - present_count)
+            )
+            if required_count > 1:
+                inst = (
+                    f"Missing required assets in stage '{verify_report.stage}': "
+                    f"'{issue.object_name}' has {present_count} present but requires "
+                    f"{required_count} (missing {missing_count}). Generate and place "
+                    f"{missing_count} additional '{issue.object_name}' instance(s) "
+                    f"via native stage tools while keeping existing objects "
+                    f"collision-free and within room bounds."
+                )
+            else:
+                inst = (
+                    f"Missing required asset in stage '{verify_report.stage}': "
+                    f"'{issue.object_name}' is absent (0 of 1). Generate and place "
+                    f"'{issue.object_name}' via native stage tools while preserving "
+                    f"existing valid placements."
+                )
+            if stage_brief:
+                relevant = [
+                    p
+                    for p in stage_brief.failure_patterns_to_avoid
+                    if issue.object_name.lower() in p.lower()
+                    or issue.issue_type in p.lower()
+                ]
+                if relevant:
+                    inst += f" Memory hint: {relevant[0]}"
+            instructions.append(inst)
+            continue
         instructions.append(_issue_to_repair_instruction(issue, stage_brief))
 
-    # Add suggestions from verifier
+    # Add suggestions from verifier (skip redundant missing-object lines when
+    # quantitative missing directives were already emitted above).
     if verify_report.repair_suggestions:
-        instructions.extend(verify_report.repair_suggestions)
+        for suggestion in verify_report.repair_suggestions:
+            if (
+                seen_missing_categories
+                and suggestion.startswith(f"Stage '{verify_report.stage}' is missing")
+            ):
+                continue
+            if suggestion not in instructions:
+                instructions.append(suggestion)
 
     # Look up matching failure cases in memory for additional context
     if memory_store and verify_report.issues:

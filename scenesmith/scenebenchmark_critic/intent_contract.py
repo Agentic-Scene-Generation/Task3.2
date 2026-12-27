@@ -87,6 +87,7 @@ _NUMBER_WORDS = {
     "a": 1,
     "an": 1,
     "one": 1,
+    "couple": 2,
     "two": 2,
     "three": 3,
     "four": 4,
@@ -94,6 +95,10 @@ _NUMBER_WORDS = {
     "six": 6,
     "seven": 7,
     "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
 }
 
 _SCENE_EXPERT_INJECTION_MARKERS = (

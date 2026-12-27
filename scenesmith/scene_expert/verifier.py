@@ -502,25 +502,151 @@ def _issue_from_deterministic_result(result: dict) -> VerifyIssue:
     )
 
 
-def _check_required_objects(
-    task_spec: SceneTaskSpec, stage: str, scene_state_info: dict
-) -> list[VerifyIssue]:
-    """Check if required objects for this stage are present in the scene state.
+_STAGE_COMPATIBLE_OBJECT_TYPES: dict[str, frozenset[str]] = {
+    "furniture": frozenset({"furniture", "manipuland"}),
+    "wall_mounted": frozenset({"wall_mounted"}),
+    "ceiling_mounted": frozenset({"ceiling_mounted"}),
+    "manipuland": frozenset({"manipuland", "furniture"}),
+}
 
-    Args:
-        task_spec: Compiled task specification.
-        stage: Current stage name.
-        scene_state_info: Lightweight scene info dict (object names, categories).
+_NON_MATCHING_ACCESSORY_HEADS = frozenset(
+    {
+        "stand",
+        "holder",
+        "rack",
+        "pick",
+        "decor",
+        "case",
+        "cover",
+        "poster",
+        "painting",
+        "print",
+        "frame",
+        "photo",
+        "picture",
+        "artwork",
+        "panel",
+        "mug",
+        "cup",
+        "bottle",
+        "jar",
+        "box",
+        "tray",
+        "mat",
+        "pad",
+        "shelf",
+        "table",
+        "cabinet",
+    }
+)
 
-    Returns:
-        List of issues for missing required objects.
+_DESCRIPTION_CLAUSE_STOP = re.compile(
+    r"\b(?:for|depicting|featuring|suitable\s+for|designed\s+for|"
+    r"showing|illustrating|with\s+[^,.;]*\b(?:print|illustration|motif|pattern))\b.*",
+    re.IGNORECASE,
+)
+
+
+def _record_compatible_with_stage(stage: str, object_type: str) -> bool:
+    """Reject cross-stage object types (e.g., wall poster for floor furniture)."""
+    if not object_type:
+        return True
+    normalized = str(object_type).strip().lower()
+    if normalized in {"wall", "floor", "ceiling"}:
+        return False
+    allowed = _STAGE_COMPATIBLE_OBJECT_TYPES.get(stage)
+    if allowed is None:
+        return True
+    return normalized in allowed
+
+
+def _merge_stage_required_with_prompt(
+    task_spec: SceneTaskSpec,
+    stage: str,
+    prompt: str,
+) -> tuple[list[str], dict[str, str]]:
+    """Reconcile task_spec stage requirements with prompt-explicit obligations.
+
+    Returns ``(merged_required_list, label_sources)`` where prompt-explicit
+    cardinalities (supporting ``one..twelve``) upgrade under-counted stage items
+    (e.g., ``dining_chair: 1 -> 8`` for ``eight navy velvet chairs``) and add
+    unowned prompt-explicit assets for this stage without duplicating
+    specialized/generic pairs or crossing stage boundaries already owned by
+    ``task_spec``.
     """
+    base_required = _required_objects_for_stage(task_spec, stage)
+    merged = list(base_required)
+    sources: dict[str, str] = {
+        _normalize_object_label(item): "task_spec" for item in base_required
+    }
+    if not prompt or stage not in _STAGE_COMPATIBLE_OBJECT_TYPES:
+        return merged, sources
+
+    from scenesmith.scene_expert.task_compiler import extract_stage_prompt_obligations
+
+    prompt_obligations = extract_stage_prompt_obligations(prompt, stage)
+    if not prompt_obligations:
+        return merged, sources
+
+    # Do not re-add a category in this stage if task_spec explicitly owns it
+    # in a different stage (respects LLM stage-ownership assignments).
+    other_stage_items: list[str] = []
+    for other_stage in ("furniture", "wall_mounted", "ceiling_mounted", "manipuland"):
+        if other_stage == stage:
+            continue
+        other_stage_items.extend(_required_objects_for_stage(task_spec, other_stage))
+
+    for category, required_count in prompt_obligations.items():
+        if required_count <= 0:
+            continue
+        # Count existing entries in this stage that already cover `category`
+        # (for example, `dining_chair` or `armchair` covers `chair`).
+        matching_existing = [
+            item
+            for item in merged
+            if _object_labels_match(category, item)
+            or _object_labels_match(item, category)
+        ]
+        if matching_existing:
+            deficit = required_count - len(matching_existing)
+            if deficit > 0:
+                fill_label = matching_existing[0]
+                merged.extend([fill_label] * deficit)
+                sources[_normalize_object_label(fill_label)] = (
+                    "prompt_cardinality_gate"
+                )
+            continue
+
+        # Skip if explicitly owned by another stage in task_spec.
+        if any(
+            _object_labels_match(category, other)
+            or _object_labels_match(other, category)
+            for other in other_stage_items
+        ):
+            continue
+
+        merged.extend([category] * required_count)
+        sources[_normalize_object_label(category)] = "prompt_cardinality_gate"
+
+    return merged, sources
+
+
+def _evaluate_required_objects(
+    task_spec: SceneTaskSpec,
+    stage: str,
+    scene_state_info: dict,
+    *,
+    prompt: str = "",
+) -> tuple[list[VerifyIssue], list[str]]:
+    """Evaluate required assets and cardinalities for one stage."""
     issues: list[VerifyIssue] = []
 
-    stage_required = _required_objects_for_stage(task_spec, stage)
+    stage_required, label_sources = _merge_stage_required_with_prompt(
+        task_spec, stage, prompt
+    )
 
     if not stage_required:
-        return issues
+        return issues, []
 
     present_objects = scene_state_info.get("object_names", [])
     present_labels = [str(name) for name in present_objects]
@@ -545,31 +671,50 @@ def _check_required_objects(
                     if isinstance(record, dict)
                     else ""
                 ),
+                (
+                    str(record.get("object_type") or "")
+                    if isinstance(record, dict)
+                    else ""
+                ),
             )
             for record in present_records
         ]
     else:
         descriptions = scene_state_info.get("object_descriptions", [])
         present_entries = [
-            ([present], str(descriptions[index]) if index < len(descriptions) else "")
+            (
+                [present],
+                str(descriptions[index]) if index < len(descriptions) else "",
+                "",
+            )
             for index, present in enumerate(present_labels)
         ]
-    consumed_by_required_label: dict[str, set[int]] = {}
 
+    # Pre-compute total required count per normalized semantic label for
+    # quantitative deficit reporting.
+    required_totals: dict[str, int] = {}
+    filtered_required: list[str] = []
     for required in stage_required:
         required_label = _normalize_object_label(required)
-        # A table/place setting describes a collection of manipulands rather
-        # than a mesh that an asset manager can create.  Its component counts
-        # and seating relation are checked by the intent contract; requiring a
-        # literal object here would reject every valid decomposed setting.
         if stage == "manipuland" and required_label in _VIRTUAL_MANIPULAND_GROUPS:
             continue
+        filtered_required.append(required)
+        required_totals[required_label] = required_totals.get(required_label, 0) + 1
+
+    consumed_by_required_label: dict[str, set[int]] = {}
+    missing_entries: list[tuple[str, str]] = []
+
+    for required in filtered_required:
+        required_label = _normalize_object_label(required)
         consumed_indices = consumed_by_required_label.setdefault(required_label, set())
         match_index = next(
             (
                 index
-                for index, (present_aliases, description) in enumerate(present_entries)
+                for index, (present_aliases, description, object_type) in enumerate(
+                    present_entries
+                )
                 if index not in consumed_indices
+                and _record_compatible_with_stage(stage, object_type)
                 and (
                     any(
                         _object_labels_match(required, present)
@@ -590,15 +735,90 @@ def _check_required_objects(
             # and ``flowers``).
             consumed_indices.add(match_index)
         else:
-            issues.append(
-                VerifyIssue(
-                    issue_type="missing_object",
-                    object_name=required,
-                    description=f"Required object '{required}' for stage '{stage}' not found in scene",
-                )
-            )
+            missing_entries.append((required, required_label))
 
+    deficit_seen: dict[str, int] = {}
+    for required, required_label in missing_entries:
+        required_count = required_totals.get(required_label, 1)
+        present_count = len(consumed_by_required_label.get(required_label, set()))
+        missing_count = max(1, required_count - present_count)
+        deficit_index = deficit_seen.get(required_label, 0) + 1
+        deficit_seen[required_label] = deficit_index
+        if required_count > 1:
+            description = (
+                f"Required object '{required}' for stage '{stage}' under-counted: "
+                f"present {present_count} < required {required_count} "
+                f"(missing {missing_count})"
+            )
+        else:
+            description = (
+                f"Required object '{required}' for stage '{stage}' not found in scene"
+            )
+        issues.append(
+            VerifyIssue(
+                issue_type="missing_object",
+                object_name=required,
+                description=description,
+                diagnostics={
+                    "stage": stage,
+                    "required_category": required_label,
+                    "required_count": required_count,
+                    "present_count": present_count,
+                    "missing_count": missing_count,
+                    "deficit_index": deficit_index,
+                    "source": label_sources.get(required_label, "task_spec"),
+                },
+            )
+        )
+
+    return issues, filtered_required
+
+
+def _check_required_objects(
+    task_spec: SceneTaskSpec,
+    stage: str,
+    scene_state_info: dict,
+    *,
+    prompt: str = "",
+) -> list[VerifyIssue]:
+    """Check if required objects for this stage are present in the scene state."""
+    issues, _ = _evaluate_required_objects(
+        task_spec, stage, scene_state_info, prompt=prompt
+    )
     return issues
+
+
+def _quantitative_missing_repair_suggestions(
+    stage: str, object_issues: list[VerifyIssue]
+) -> list[str]:
+    """Build deduplicated, quantitative repair suggestions for missing assets."""
+    suggestions: list[str] = []
+    seen_labels: set[str] = set()
+    for issue in object_issues:
+        if issue.issue_type != "missing_object" or not issue.object_name:
+            continue
+        diag = issue.diagnostics if isinstance(issue.diagnostics, dict) else {}
+        label = str(diag.get("required_category") or _normalize_object_label(issue.object_name))
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        required_count = int(diag.get("required_count") or 1)
+        present_count = int(diag.get("present_count") or 0)
+        missing_count = int(diag.get("missing_count") or max(1, required_count - present_count))
+        if required_count > 1:
+            suggestions.append(
+                f"Stage '{stage}' is missing {missing_count} of {required_count} "
+                f"required '{issue.object_name}' (currently {present_count} present). "
+                f"Generate and add {missing_count} additional '{issue.object_name}' "
+                f"instance(s) via native stage tools without overlapping existing objects."
+            )
+        else:
+            suggestions.append(
+                f"Stage '{stage}' is missing required object '{issue.object_name}'. "
+                f"Generate and place '{issue.object_name}' via native stage tools "
+                f"without overlapping existing objects."
+            )
+    return suggestions
 
 
 def _required_objects_for_stage(task_spec: SceneTaskSpec, stage: str) -> list[str]:
@@ -617,11 +837,18 @@ def _required_asset_evidence(
     task_spec: SceneTaskSpec,
     stage: str,
     object_issues: list[VerifyIssue],
+    *,
+    required_override: list[str] | None = None,
 ) -> dict[str, object]:
     """Build requirement coverage without conflating it with scene quality."""
+    source_required = (
+        list(required_override)
+        if required_override is not None
+        else _required_objects_for_stage(task_spec, stage)
+    )
     required = [
         item
-        for item in _required_objects_for_stage(task_spec, stage)
+        for item in source_required
         if not (
             stage == "manipuland"
             and _normalize_object_label(item) in _VIRTUAL_MANIPULAND_GROUPS
@@ -713,19 +940,45 @@ def _object_labels_match(required: str, present: str) -> bool:
         # Splitting ``glass_vase`` or ``glass_table`` into words would count a
         # material adjective as an independently present drinking vessel.
         return present_label == "glass"
-    required_components = _object_label_component_categories(required)
+
+    required_primary = canonical_object_category(required_label)
+    present_primary = canonical_object_category(present_label)
+    if categories_are_equivalent(required_primary, present_primary) or (
+        semantic_category_match(required_primary, present_primary)["matched"]
+    ):
+        return True
+
+    required_words = required_label.split()
+    present_words = present_label.split()
+
+    # Multi-word requirements (e.g., ``electric guitar``, ``guitar stand``,
+    # ``coffee table``) must match as a whole phrase or via explicit taxonomy
+    # equivalence above — never by sharing a single modifier word (which would
+    # falsely let ``guitar_stand`` or ``guitar_pick_decor`` satisfy
+    # ``electric_guitar``).
+    if len(required_words) > 1:
+        return f" {required_label} " in f" {present_label} "
+
+    # Single-word requirements may match a component of a compound asset
+    # (e.g., ``vase`` or ``flower`` inside ``vase_flowers``), provided the
+    # present asset is not an accessory/holder/stand/depiction head noun using
+    # the required word merely as a modifier (e.g., ``guitar_stand``).
+    present_head = present_words[-1] if present_words else ""
+    if (
+        len(present_words) > 1
+        and present_head != required_label
+        and present_head in _NON_MATCHING_ACCESSORY_HEADS
+    ):
+        return False
+
     present_components = _object_label_component_categories(present)
     if any(
-        categories_are_equivalent(required_category, present_category)
-        or semantic_category_match(required_category, present_category)["matched"]
-        for required_category in required_components
+        categories_are_equivalent(required_primary, present_category)
+        or semantic_category_match(required_primary, present_category)["matched"]
         for present_category in present_components
     ):
         return True
-    return (
-        f" {required_label} " in f" {present_label} "
-        or f" {present_label} " in f" {required_label} "
-    )
+    return f" {required_label} " in f" {present_label} "
 
 
 def _object_label_component_categories(label: str) -> set[str]:
@@ -745,21 +998,25 @@ def _description_contains_object_label(required: str, description: str) -> bool:
     ``chalkboard_land``) while their descriptions retain the user-facing
     category. Token-wise canonicalization lets one asset satisfy a matching
     stage requirement while still consuming a single scene object instance.
+    Prepositional/depictive tails (``stand for electric guitar``, ``poster
+    depicting a vintage electric guitar``) are stripped so accessories and
+    wall art never satisfy a missing physical asset.
     """
     required_tokens = _normalize_object_label(required).split()
     if not required_tokens:
         return False
+    cleaned_description = _DESCRIPTION_CLAUSE_STOP.sub("", str(description))
     if required_tokens == ["glass"]:
         # Descriptions of cabinets and lights also contain the material word
         # glass. Only an explicit drinkware noun phrase supports this fallback.
         return re.search(
-            r"\b(?:water|wine|drinking|champagne|beer|juice)\s+glass(?:es)?\b"
+            r"\b(?:water|wine|drinking|champagne|beer|juice|cognac)\s+glass(?:es)?\b"
             r"|\b(?:glass\s+)?tumbler\b",
-            str(description).lower(),
+            cleaned_description.lower(),
         ) is not None
     description_tokens = [
         _normalize_object_label(token)
-        for token in re.sub(r"[^a-z0-9]+", " ", str(description).lower()).split()
+        for token in re.sub(r"[^a-z0-9]+", " ", cleaned_description.lower()).split()
     ]
     description_tokens = [token for token in description_tokens if token]
     width = len(required_tokens)
@@ -846,6 +1103,7 @@ class StageVerifier:
         stage_brief: StageBrief | None = None,
         scene_state_info: dict | None = None,
         deterministic_critic_payload: dict | None = None,
+        prompt: str = "",
     ) -> StageVerifyReport:
         """Run stage verification.
 
@@ -938,18 +1196,20 @@ class StageVerifier:
                     repair_suggestions.append(
                         "Regenerate the floor plan with at least one valid room and positive dimensions"
                     )
-            object_issues = _check_required_objects(task_spec, stage, scene_state_info)
+            object_issues, effective_required = _evaluate_required_objects(
+                task_spec, stage, scene_state_info, prompt=prompt
+            )
             requirement_evidence = _required_asset_evidence(
                 task_spec,
                 stage,
                 object_issues,
+                required_override=effective_required,
             )
             issues.extend(object_issues)
             if object_issues:
-                for issue in object_issues:
-                    repair_suggestions.append(
-                        f"Add missing object '{issue.object_name}' to the scene"
-                    )
+                repair_suggestions.extend(
+                    _quantitative_missing_repair_suggestions(stage, object_issues)
+                )
         deterministic_failures = _deterministic_core_failures(
             deterministic_critic_payload, stage
         )
