@@ -605,6 +605,17 @@ def fill_container_tool_impl(
     container_asset_data = {
         "asset_id": str(container_asset.object_id),
         "name": container_asset.name,
+        "description": container_asset.description,
+        "bbox_min": (
+            container_asset.bbox_min.tolist()
+            if container_asset.bbox_min is not None
+            else None
+        ),
+        "bbox_max": (
+            container_asset.bbox_max.tolist()
+            if container_asset.bbox_max is not None
+            else None
+        ),
         "transform": serialize_rigid_transform(container_transform),
         "sdf_path": str(container_asset.sdf_path.absolute()),
         "geometry_path": (
@@ -624,6 +635,17 @@ def fill_container_tool_impl(
             {
                 "asset_id": str(fill_asset.object_id),
                 "name": fill_asset.name,
+                "description": fill_asset.description,
+                "bbox_min": (
+                    fill_asset.bbox_min.tolist()
+                    if fill_asset.bbox_min is not None
+                    else None
+                ),
+                "bbox_max": (
+                    fill_asset.bbox_max.tolist()
+                    if fill_asset.bbox_max is not None
+                    else None
+                ),
                 "transform": serialize_rigid_transform(fill_transform),
                 "sdf_path": str(fill_asset.sdf_path.absolute()),
                 "geometry_path": (

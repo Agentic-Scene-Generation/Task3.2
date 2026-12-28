@@ -690,7 +690,7 @@ class SceneObject:
             safe_relative_path(self.image_path, scene_dir) if self.image_path else None
         )
 
-        return {
+        data = {
             "object_id": str(self.object_id),
             "object_type": self.object_type.value,
             "name": self.name,
@@ -716,6 +716,23 @@ class SceneObject:
             "immutable": self.immutable,
             "scale_factor": self.scale_factor,
         }
+        if self.metadata.get("composite_type") == "filled_container":
+            container = self.metadata.get("container_asset")
+            fills = self.metadata.get("fill_assets")
+            if isinstance(container, dict) and isinstance(fills, list):
+                # Physics updates the metadata poses in world coordinates. Derive
+                # a fresh export on every save, never a second inventory in memory.
+                members = [container, *fills]
+                if all(isinstance(m, dict) and m.get("transform") for m in members):
+                    data["composite_members"] = [
+                        {
+                            **deepcopy(member),
+                            "object_id": f"{self.object_id}__member_{idx}",
+                            "coordinate_frame": "world",
+                        }
+                        for idx, member in enumerate(members)
+                    ]
+        return data
 
     @classmethod
     def from_dict(

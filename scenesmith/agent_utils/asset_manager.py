@@ -218,6 +218,8 @@ def _normalize_independent_media_requests(
         scene_id=request.scene_id,
         semantic_name_candidates=semantic_candidates,
         forbidden_semantic_components=[list(values) for values in forbidden_components],
+        requested_descriptions=request.requested_descriptions
+        or request.object_descriptions,
     )
 
 
@@ -355,6 +357,17 @@ class AssetGenerationRequest:
 
     forbidden_semantic_components: list[list[str]] | None = None
     """Per-asset components that must remain separate physical objects."""
+
+    requested_descriptions: list[str] | None = None
+    """Original per-asset designer text before size or media policy rewrites."""
+
+    def requested_description(self, index: int) -> str:
+        """Return request provenance by index, never another asset's description."""
+        if self.requested_descriptions is None:
+            return self.object_descriptions[index]
+        if len(self.requested_descriptions) != len(self.object_descriptions):
+            raise ValueError("Requested descriptions do not match the asset batch")
+        return self.requested_descriptions[index]
 
 
 @dataclass
@@ -1709,6 +1722,7 @@ class AssetManager:
         metadata = {
             "asset_source": "thin_covering" if floor_covering else "hssd",
             "hssd_mesh_id": mesh_id,
+            "requested_description": request.requested_description(index),
             "requested_dimensions": list(request.desired_dimensions[index]),
             "actual_dimensions": (bbox_max - bbox_min).tolist(),
             "requested_dimension_fit_applied": bool(scaling_dimensions),
@@ -2579,6 +2593,9 @@ class AssetManager:
         if generated.hssd_id is not None:
             additional_metadata["hssd_mesh_id"] = generated.hssd_id
         if generated.asset_source == "hssd":
+            # A router can split one request into multiple items. Only the
+            # actual leaf query is attributable to the selected mesh.
+            additional_metadata["requested_description"] = item.description
             additional_metadata["requested_dimensions"] = list(item.dimensions)
             additional_metadata["requested_dimension_fit_applied"] = (
                 bool(item.dimensions)

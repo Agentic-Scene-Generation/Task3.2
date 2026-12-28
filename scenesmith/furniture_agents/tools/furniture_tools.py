@@ -575,6 +575,7 @@ class FurnitureTools:
 
             request = AssetGenerationRequest(
                 object_descriptions=size_policy_result.object_descriptions,
+                requested_descriptions=list(object_descriptions),
                 short_names=size_policy_result.short_names,
                 object_type=ObjectType.FURNITURE,
                 desired_dimensions=size_policy_result.desired_dimensions,

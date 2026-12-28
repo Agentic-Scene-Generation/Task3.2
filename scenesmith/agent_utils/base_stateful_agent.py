@@ -35,7 +35,7 @@ from agents.models.openai_provider import OpenAIProvider
 from agents.model_settings import Reasoning
 from agents.exceptions import MaxTurnsExceeded
 from omegaconf import DictConfig
-from openai import Timeout
+from openai import BadRequestError, Timeout
 
 from scenesmith.agent_utils.action_logger import log_scene_action
 from scenesmith.agent_utils.checkpoint_state import initialize_checkpoint_attributes
@@ -92,6 +92,28 @@ from scenesmith.utils.openai import (
 )
 
 console_logger = logging.getLogger(__name__)
+
+
+def _is_context_overflow_bad_request(exc: BaseException) -> bool:
+    """Recognize the provider's context-limit errors, not arbitrary HTTP 400s."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status != 400 and not (status is None and isinstance(exc, BadRequestError)):
+        return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    if not isinstance(body, dict):
+        body = {}
+    codes = (getattr(exc, "code", None), body.get("code"), body.get("type"))
+    return any(
+        code in ("context_length_exceeded", "exceed_context_size_error")
+        for code in codes
+    ) or any(
+        marker in str(body.get("message") or exc).lower()
+        for marker in ("exceeds the available context size", "context_length_exceeded")
+    )
 
 
 async def _run_routed_agent(owner: "BaseStatefulAgent", *, role: str, event: str, **kwargs):
@@ -1439,6 +1461,48 @@ class BaseStatefulAgent(ABC):
         self.scene.restore_from_state_dict(scene_state)
         self.rendering_manager.clear_cache()
 
+    def _can_preserve_designer_mutation(self, transaction: dict[str, Any]) -> bool:
+        """Require a real placement, no lost objects and fresh physical evidence."""
+        before = transaction["pre_state"]["objects"]
+        after = self.scene.to_state_dict()["objects"]
+        if not before.keys() <= after.keys():
+            return False
+        if len(before) == len(after) and not any(
+            obj.get("transform") != after[key].get("transform")
+            for key, obj in before.items()
+        ):
+            return False
+        if self.scene.content_hash() == transaction["pre_content_hash"]:
+            return False
+
+        # More tools may have run since the designer's last check_physics call.
+        physics = check_physics_violations(
+            scene=self.scene,
+            cfg=self.cfg,
+            current_furniture_id=getattr(self, "current_furniture_id", None),
+            agent_type=self.agent_type,
+        )
+        if not physics.startswith(
+            ("No physics violations detected.", "No hard physics violations detected.")
+        ):
+            return False
+        hard = self._evaluate_current_hard_state(physics_context=physics)
+        # Incomplete inventory stays visible to stage repair. It must not undo
+        # valid partial progress or mask a collision / containment failure.
+        return bool(
+            hard
+            and not hard.typed_failures
+            and (
+                hard.hard_valid
+                or (
+                    hard.hard_reasons
+                    and all(
+                        r.startswith("missing required ") for r in hard.hard_reasons
+                    )
+                )
+            )
+        )
+
     def _abort_furniture_design_transaction(
         self,
         transaction: dict[str, Any] | None,
@@ -1452,32 +1516,11 @@ class BaseStatefulAgent(ABC):
         preserved = False
         if preserve_committed_mutation:
             try:
-                before_objects = transaction.get("pre_state", {}).get("objects", {})
-                before_count = (
-                    len(before_objects)
-                    if isinstance(before_objects, (dict, list))
-                    else 0
-                )
-                after_objects = getattr(self.scene, "objects", {})
-                after_count = (
-                    len(after_objects)
-                    if isinstance(after_objects, (dict, list))
-                    else 0
-                )
-                preserved = bool(
-                    after_count > before_count
-                    and self.scene.content_hash()
-                    != transaction.get("pre_content_hash")
-                )
+                preserved = self._can_preserve_designer_mutation(transaction)
             except Exception:
-                preserved = False
+                console_logger.exception("Could not validate the interrupted design")
 
-        if preserved:
-            console_logger.warning(
-                "Preserving %d committed object(s) after MaxTurnsExceeded",
-                max(0, after_count - before_count),
-            )
-        else:
+        if not preserved:
             try:
                 self._restore_furniture_scene_state(transaction["pre_state"])
             except Exception:
@@ -1505,13 +1548,9 @@ class BaseStatefulAgent(ABC):
         transaction: dict[str, Any] | None,
         *,
         render_dir_before: Path | None,
+        context_overflow: bool = False,
     ) -> str | None:
-        """Preserve a committed mutation after a full-stage designer timeout.
-
-        A tool call can commit objects before the SDK raises ``MaxTurnsExceeded``.
-        The mutation is retained only when both the object count and scene content
-        hash changed.  An unchanged scene follows the normal exception path.
-        """
+        """Retain safe placements when the turn or context budget is exhausted."""
         if transaction is None:
             return None
         preserved = self._abort_furniture_design_transaction(
@@ -1530,8 +1569,10 @@ class BaseStatefulAgent(ABC):
             post_hash = str(self.scene.content_hash())
         except Exception:
             post_hash = ""
+        reason = "context_overflow" if context_overflow else "max_turns"
         summary = (
             "HARNESS_PRESERVED_COMMITTED_MUTATION "
+            f"reason={reason} "
             f"stage={getattr(self.agent_type, 'value', self.agent_type)} "
             f"call={transaction.get('call_kind', 'unknown')} "
             f"object_delta={after_count - before_count} "
@@ -1540,7 +1581,7 @@ class BaseStatefulAgent(ABC):
         console_logger.warning(summary)
         try:
             self.stage_working_memory.record_repair_event(
-                source=f"designer_{transaction.get('call_kind', 'unknown')}_max_turns",
+                source=f"designer_{transaction.get('call_kind', 'unknown')}_{reason}",
                 strategy="harness_preserve_committed_mutation",
                 status="preserved",
                 repair_owner="scenesmith_core",
@@ -1549,7 +1590,9 @@ class BaseStatefulAgent(ABC):
                     "continue_with_committed_scene_state",
                 ],
                 detail={
-                    "exception": "MaxTurnsExceeded",
+                    "exception": (
+                        "ContextOverflow" if context_overflow else "MaxTurnsExceeded"
+                    ),
                     "object_count_before": before_count,
                     "object_count_after": after_count,
                     "pre_content_hash": pre_hash,
@@ -1557,7 +1600,7 @@ class BaseStatefulAgent(ABC):
                 },
             )
         except Exception:
-            console_logger.exception("Failed to record preserved MaxTurnsExceeded mutation")
+            console_logger.exception("Failed to record preserved designer mutation")
         self._save_designer_working_memory(
             render_dir_before=render_dir_before,
             event="harness_preserved_committed_mutation",
@@ -2640,7 +2683,14 @@ class BaseStatefulAgent(ABC):
         if intra_cfg.enabled:
             return RunConfig(
                 model_provider=provider,
-                call_model_input_filter=IntraTurnImageFilter(cfg=self.cfg),
+                call_model_input_filter=IntraTurnImageFilter(
+                    cfg=self.cfg,
+                    strip_prior_turn_images=(
+                        role == "designer"
+                        and event == "request_design_change"
+                        and self.agent_type == AgentType.FURNITURE
+                    ),
+                ),
             )
 
         return RunConfig(model_provider=provider)
@@ -4323,10 +4373,12 @@ class BaseStatefulAgent(ABC):
                 exception=exc,
                 elapsed_sec=time.perf_counter() - request_start,
             )
-            if isinstance(exc, MaxTurnsExceeded):
+            overflow = _is_context_overflow_bad_request(exc)
+            if isinstance(exc, MaxTurnsExceeded) or overflow:
                 preserved_summary = self._handle_designer_max_turns(
                     transaction,
                     render_dir_before=render_dir_before,
+                    context_overflow=overflow,
                 )
                 if preserved_summary is not None:
                     return preserved_summary
@@ -4491,10 +4543,12 @@ class BaseStatefulAgent(ABC):
                 exception=exc,
                 elapsed_sec=time.perf_counter() - request_start,
             )
-            if isinstance(exc, MaxTurnsExceeded):
+            overflow = _is_context_overflow_bad_request(exc)
+            if isinstance(exc, MaxTurnsExceeded) or overflow:
                 preserved_summary = self._handle_designer_max_turns(
                     transaction,
                     render_dir_before=render_dir_before,
+                    context_overflow=overflow,
                 )
                 if preserved_summary is not None:
                     return preserved_summary

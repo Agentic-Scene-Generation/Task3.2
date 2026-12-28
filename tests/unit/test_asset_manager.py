@@ -720,6 +720,7 @@ class TestAssetManager(unittest.TestCase):
         """Direct retries must keep the scale used by HSSD surface annotations."""
         request = AssetGenerationRequest(
             object_descriptions=["Dining room sideboard"],
+            requested_descriptions=["Mahogany sideboard with framed doors"],
             short_names=["sideboard"],
             object_type=ObjectType.FURNITURE,
             desired_dimensions=[[1.36, 0.53, 0.85]],
@@ -792,6 +793,11 @@ class TestAssetManager(unittest.TestCase):
         self.assertIs(result, created)
         kwargs = create_scene_object.call_args.kwargs
         self.assertEqual(kwargs["scale_factor"], applied_scale)
+        self.assertEqual(kwargs["config"].description, "Dining room sideboard")
+        self.assertEqual(
+            kwargs["additional_metadata"]["requested_description"],
+            "Mahogany sideboard with framed doors",
+        )
         self.assertEqual(
             kwargs["additional_metadata"]["requested_dimensions"],
             request.desired_dimensions[0],

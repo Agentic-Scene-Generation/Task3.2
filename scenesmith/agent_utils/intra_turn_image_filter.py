@@ -5,9 +5,8 @@ outputs within a single turn, keeping only the last N observations with
 images intact. This reduces token usage when agents call observe_scene
 multiple times within a turn.
 
-Context images in user messages are never touched - only function_call_output
-items containing images (which must be from observe_scene, as no other tools
-return images) are processed.
+Current user context images are preserved. Furniture revisions may also
+strip rendered images from completed turns without changing stored history.
 """
 
 import logging
@@ -20,7 +19,10 @@ from agents.items import TResponseInputItem
 from agents.run import CallModelData, ModelInputData
 from omegaconf import DictConfig
 
-from scenesmith.agent_utils.turn_trimming_session import _is_image_content
+from scenesmith.agent_utils.turn_trimming_session import (
+    _is_image_content,
+    _strip_images_from_item,
+)
 
 console_logger = logging.getLogger(__name__)
 
@@ -48,6 +50,7 @@ class IntraTurnImageFilter:
     cfg: DictConfig
     _cached_items: list[TResponseInputItem] | None = None
     _cached_input_len: int = 0
+    strip_prior_turn_images: bool = False
 
     def __call__(self, data: CallModelData[Any]) -> ModelInputData:
         """Filter model input to strip images from older observations.
@@ -64,10 +67,29 @@ class IntraTurnImageFilter:
 
         input_items = list(data.model_data.input)
         current_len = len(input_items)
+        if self.strip_prior_turn_images:
+            # A completed turn can still contain the full initial render and
+            # its last observation. Retain text and all tool call/output IDs.
+            boundary = next(
+                (
+                    i
+                    for i in reversed(range(current_len))
+                    if isinstance(input_items[i], dict)
+                    and input_items[i].get("role") == "user"
+                ),
+                0,
+            )
+            input_items[:boundary] = [
+                _strip_images_from_item(item) for item in input_items[:boundary]
+            ]
 
         # Optimization: if we have cached items and no new observation was added,
         # reuse the cached result. This avoids redundant stripping on every call.
-        if self._cached_items is not None and current_len > self._cached_input_len:
+        if (
+            not self.strip_prior_turn_images
+            and self._cached_items is not None
+            and current_len > self._cached_input_len
+        ):
             # Check if new items (since cache) contain an observation.
             new_items = input_items[self._cached_input_len :]
             has_new_observation = any(

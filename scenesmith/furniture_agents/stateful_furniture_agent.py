@@ -193,6 +193,50 @@ _SHALLOW_FURNITURE_COLLISION_RE = re.compile(
 _OPENING_SAFE_WALL_MARGIN_M = 0.03
 
 
+def _repair_asset_description(prompt: str, category: str, default: str) -> str:
+    """Prefer a bounded, affirmative furniture phrase from the original brief."""
+    noun = re.escape(category.replace("_", " "))
+    # Dining prompts often introduce "a ... table" without repeating "dining".
+    if category == "dining_table":
+        noun = r"(?:dining )?table"
+    if category == "dining_chair":
+        noun = r"(?:dining )?chair"
+    phrase = re.compile(
+        r"\b(?:a|an|the|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+"
+        r"(?P<item>(?:(?!(?:a|an|the|and|or|not|no|without|on|in|under|over|to|by|of|"
+        r"near|from|behind|beside|with|holds|supports|has|for)\b)[\w-]+\s+){0,5}?"
+        + noun
+        + r"s?\b)"
+        r"(?:\s+with\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,3}(?:duvet|headboard|upholstery|finish|top)\b)?",
+        re.IGNORECASE,
+    )
+    for match in phrase.finditer(prompt):
+        prefix = prompt[max(0, match.start() - 36) : match.start()]
+        if re.search(r"\b(?:no|not|without|avoid|exclude|remove)\s*$", prefix, re.I):
+            continue
+        item = match["item"]
+        if category in {"table", "dining_table"} and re.search(
+            r"\b(?:side|end|coffee|night|console|dressing|vanity|bedside|conference)[ -]tables?$",
+            item,
+            re.I,
+        ):
+            continue
+        if re.match(
+            r"\s+(?:lamp|stand|cover|cloth|leg|frame|poster)s?\b",
+            prompt[match.end() :],
+            re.I,
+        ):
+            continue
+        description = prompt[match.start("item") : match.end()]
+        if description.lower().removesuffix("s") not in {
+            category.replace("_", " "),
+            "table",
+            "chair",
+        }:
+            return description
+    return default
+
+
 class StatefulFurnitureAgent(BaseStatefulAgent, BaseFurnitureAgent):
     """Natural conversation between persistent agents with proper image injection."""
 
@@ -3206,6 +3250,10 @@ class StatefulFurnitureAgent(BaseStatefulAgent, BaseFurnitureAgent):
             return None
         description, dimensions = spec
         semantic_name = self._repair_request_semantic_name(category)
+        original = getattr(self.scene, "scene_expert_original_description", "") or (
+            getattr(self.scene, "text_description", "") or ""
+        )
+        description = _repair_asset_description(original, category, description)
 
         request = AssetGenerationRequest(
             object_descriptions=[description],
