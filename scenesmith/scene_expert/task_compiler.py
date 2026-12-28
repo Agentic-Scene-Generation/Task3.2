@@ -14,6 +14,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from scenesmith.agent_utils.furniture_safety import (
+    auxiliary_table_category,
+    dining_storage_role,
+    has_distinct_dining_storage,
+    standalone_table_text,
+)
 from scenesmith.agent_utils.thinking import (
     chat_template_kwargs_from_effort,
     openrouter_extra_body,
@@ -197,9 +203,13 @@ _OBJECT_ALIASES: dict[str, tuple[str, list[str], str]] = {
     ),
     "side table": (
         "large",
-        ["side table", "side tables", "end table", "end tables"],
+        [
+            "side table", "side tables", "end table", "end tables",
+            "accent table", "accent tables",
+        ],
         "side_table",
     ),
+    "console table": ("large", ["console table", "console tables"], "console_table"),
     "conference table": (
         "large",
         [
@@ -323,7 +333,10 @@ _OBJECT_ALIASES: dict[str, tuple[str, list[str], str]] = {
     "bed": ("large", ["bed", "beds"], "bed"),
     "nightstand": (
         "large",
-        ["nightstand", "nightstands", "bedside table", "bedside tables"],
+        [
+            "nightstand", "nightstands", "bedside table", "bedside tables",
+            "night table", "night tables",
+        ],
         "nightstand",
     ),
     "wardrobe": ("large", ["wardrobe", "wardrobes", "closet", "closets"], "wardrobe"),
@@ -431,6 +444,7 @@ _SPECIFIC_INVENTORY_FAMILIES = {
     "student_desk": "desk",
     "teacher_desk": "desk",
     "side_table": "table",
+    "console_table": "table",
     "coffee_table": "table",
     "dining_table": "table",
     "conference_table": "table",
@@ -618,6 +632,8 @@ def extract_stage_prompt_obligations(prompt: str, stage: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     for canonical in extracted.get(bucket, []):
         counts[canonical] = counts.get(canonical, 0) + 1
+    if {"buffet", "sideboard"} <= counts.keys() and not has_distinct_dining_storage(masked):
+        counts["sideboard"] = max(counts["sideboard"], counts.pop("buffet"))
     # Remove broad generic when a concrete same-stage family member already
     # explains the prompt mention (e.g., dining_chair/armchair vs chair,
     # coffee_table/side_table vs table).
@@ -645,6 +661,8 @@ def _extract_required_objects_from_prompt(prompt_lower: str) -> dict[str, list[s
     )
     for _, (bucket, aliases, canonical) in _OBJECT_ALIASES.items():
         source_text = prompt_without_succulent if canonical == "plant" else prompt_lower
+        if canonical == "table":
+            source_text = standalone_table_text(prompt_lower)
         count = 0
         for alias in aliases:
             count = max(count, _extract_count_before_alias(source_text, alias))
@@ -652,6 +670,10 @@ def _extract_required_objects_from_prompt(prompt_lower: str) -> dict[str, list[s
             required[bucket].extend([canonical] * count)
     for bucket in required:
         for specific, generic in _SPECIFIC_INVENTORY_FAMILIES.items():
+            if generic == "table":
+                # Already counted on disjoint spans. Subtracting a side table
+                # here would erase an independent "on a table" requirement.
+                continue
             specific_count = required[bucket].count(specific)
             for _ in range(min(specific_count, required[bucket].count(generic))):
                 required[bucket].remove(generic)
@@ -670,6 +692,11 @@ def _prompt_mentions_standalone_generic(
     prompt: str, *, specific: str, generic: str
 ) -> bool:
     """Whether a generic item remains after removing a specific family phrase."""
+    if generic == "table":
+        text = standalone_table_text(prompt)
+        return any(
+            _extract_count_before_alias(text, alias) for alias in ("table", "tables")
+        )
     remainder = str(prompt or "").lower().replace("_", " ")
     for alias in _aliases_for_canonical(specific):
         alias_pattern = re.escape(alias.lower()).replace(r"\ ", r"\s+")
@@ -811,6 +838,36 @@ def _prompt_coordinates_counted_aliases(counts: dict[str, int], prompt: str) -> 
     )
 
 
+def _table_role(item: str) -> str:
+    category = auxiliary_table_category(item) or canonical_object_category(item)
+    return "table" if category in {"dining_table", "conference_table"} else category
+
+
+def preserve_independent_furniture_roles(
+    inventory: list[str], obligations: dict[str, int]
+) -> list[str]:
+    """Restore explicit role slots even if a compiler returned repeated aliases."""
+    result = list(inventory)
+    for pair, identify in (
+        (("buffet", "sideboard"), dining_storage_role),
+        (("side_table", "table"), _table_role),
+    ):
+        if not all(role in obligations for role in pair):
+            continue
+        slots: dict[str, list[int]] = {role: [] for role in pair}
+        for index, item in enumerate(result):
+            role = identify(item)
+            if role in slots:
+                slots[role].append(index)
+        for role, other in (pair, pair[::-1]):
+            for _ in range(obligations[role] - len(slots[role])):
+                if len(slots[other]) > obligations[other]:
+                    result[slots[other].pop()] = role
+                else:
+                    result.append(role)
+    return result
+
+
 def _normalize_stage_ownership(
     task_spec: SceneTaskSpec, *, prompt: str = ""
 ) -> SceneTaskSpec:
@@ -820,8 +877,14 @@ def _normalize_stage_ownership(
     representation is the independent critic contract, not TaskCompiler data.
     """
 
+    distinct_storage = has_distinct_dining_storage(prompt)
+
     def inventory_key(value: str) -> str:
         key = canonical_object_category(value)
+        if key == "table":
+            return auxiliary_table_category(value) or key
+        if distinct_storage and key in {"sideboard", "buffet_cabinet"}:
+            return dining_storage_role(value) or key
         return _INVENTORY_CATEGORY_ALIASES.get(key, key)
 
     inventories = {
@@ -1000,6 +1063,10 @@ def _normalize_stage_ownership(
             current += 1
         values.extend([category] * max(0, desired_count - current))
 
+    obligations = extract_stage_prompt_obligations(prompt, "furniture")
+    inventories["large"] = preserve_independent_furniture_roles(
+        inventories["large"], obligations
+    )
     return task_spec.model_copy(
         update={
             "required_architectural_features": architectural_features,

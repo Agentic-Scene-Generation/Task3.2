@@ -22,17 +22,25 @@ from unittest.mock import Mock
 
 import pytest
 
-from scenesmith.agent_utils.furniture_safety import _infer_prompt_category_count
+from scenesmith.agent_utils.furniture_safety import (
+    FurnitureSafetyController,
+    _infer_prompt_category_count,
+    furniture_object_category_matches,
+)
 from scenesmith.scenebenchmark_critic.intent_contract import build_intent_contract
 from scenesmith.scene_expert.harness import Harness
-from scenesmith.scene_expert.hooks import SceneExpertHookRunner, StageCommitResult
 from scenesmith.scene_expert.repair_controller import RepairController
 from scenesmith.scene_expert.schemas import SceneTaskSpec
 from scenesmith.scene_expert.task_compiler import (
     _fallback_spec_from_prompt,
+    _normalize_stage_ownership,
     extract_stage_prompt_obligations,
 )
-from scenesmith.scene_expert.verifier import StageVerifier
+from scenesmith.scene_expert.verifier import (
+    StageVerifier,
+    _description_contains_object_label,
+    _object_labels_match,
+)
 
 PROMPT_381 = (
     "Soft daylight streams through the window onto a sleek walnut desk positioned "
@@ -200,6 +208,145 @@ def test_case_400_furniture_gate_catches_under_counted_chairs_and_passes_at_8(
     assert not report_pass.issues
 
 
+@pytest.mark.parametrize(
+    ("prompt", "existing", "missing", "others"),
+    [
+        (PROMPT_400, "sideboard", "buffet", ["dining_table"] + ["dining_chair"] * 8),
+        (PROMPT_400, "buffet", "sideboard", ["dining_table"] + ["dining_chair"] * 8),
+        (PROMPT_441, "side_table", "table", ["island", "stool", "stool", "sink_cabinet"]),
+    ],
+    ids=["400-only-sideboard", "400-only-buffet", "441-only-side-table"],
+)
+def test_b2_single_instance_fails_until_distinct_role_is_added(
+    tmp_path: Path, prompt: str, existing: str, missing: str, others: list[str]
+) -> None:
+    # Simulate an under-specified compiler response, including a misleading alias.
+    spec = SceneTaskSpec(room_type="room", style="", required_large_objects=[existing])
+    records = [{"name": label} for label in others]
+    records.append(
+        {
+            "name": existing + "_0",
+            "aliases": [missing],
+            "description": f"{existing.replace('_', ' ')} next to a {missing}",
+            "object_type": "furniture",
+        }
+    )
+    verifier = StageVerifier()
+    for count in (1, 2):
+        report = verifier.verify(
+            stage="furniture",
+            stage_output_dir=str(tmp_path),
+            task_spec=spec,
+            prompt=prompt,
+            scene_state_info={"object_records": records},
+        )
+        assert report.pass_stage == (count == 2)
+        assert report.required_missing_objects == ([missing] if count == 1 else [])
+        assert len(report.required_objects) == len(others) + 2
+        if count == 1:
+            assert report.issues[0].diagnostics["required_count"] == 1
+            assert report.issues[0].diagnostics["present_count"] == 0
+            assert missing in report.repair_suggestions[0]
+            records.insert(0, {"name": "dining_table" if missing == "table" else missing})
+
+    for inventory in (
+        extract_stage_prompt_obligations(prompt, "furniture"),
+        _fallback_spec_from_prompt(prompt).required_large_objects,
+        _normalize_stage_ownership(spec, prompt=prompt).required_large_objects,
+    ):
+        assert existing in inventory and missing in inventory
+    safety = FurnitureSafetyController({"enabled": True})
+    safety.reset_for_scene(prompt)
+    assert {existing, missing} <= safety.required_terms
+    assert safety.required_counts[existing] == safety.required_counts[missing] == 1
+    scene = SimpleNamespace(objects={existing + "_0": SimpleNamespace(name=existing)})
+    assert safety._count_category_in_scene(scene, missing) == 0
+    assert safety.record_add(scene, asset_text=missing)[0]
+    assert not safety.record_add(scene, asset_text=existing)[0]
+
+
+@pytest.mark.parametrize("required", ["table", "dining_table", "kitchen_table"])
+@pytest.mark.parametrize(
+    "special",
+    [
+        "side_table", "end_table", "coffee_table", "night_table", "nightstand",
+        "console_table", "dressing_table", "vanity_table", "bedside_table",
+    ],
+)
+def test_b2_auxiliary_tables_cannot_replace_main_table(
+    required: str, special: str
+) -> None:
+    name = f"wooden_{special}_0"
+    description = "Wooden " + special.replace("_", " ") + " next to a dining table"
+    assert not _object_labels_match(required, name)
+    assert not _description_contains_object_label(required, description)
+    assert not furniture_object_category_matches(name, special, description, required)
+
+
+def test_b2_shared_alias_and_specific_chair_consume_one_record_each(
+    tmp_path: Path,
+) -> None:
+    spec = SceneTaskSpec(
+        room_type="room", style="", required_large_objects=["chair", "office_chair", "desk"]
+    )
+    records = [{"name": "office_chair_0", "aliases": ["chair", "desk"]}, {"name": "chair"}]
+    report = StageVerifier().verify(
+        stage="furniture",
+        stage_output_dir=str(tmp_path),
+        task_spec=spec,
+        scene_state_info={"object_records": records},
+    )
+    assert report.required_missing_objects == ["desk"]
+    assert report.required_coverage == pytest.approx(2 / 3)
+
+
+def test_b2_specific_tables_and_definite_references_are_not_extra_tables() -> None:
+    for prompt in (
+        PROMPT_391,
+        "Two side tables beside a coffee table. A mug rests on the table.",
+        "A bedside table supports a table lamp.",
+    ):
+        assert "table" not in extract_stage_prompt_obligations(prompt, "furniture")
+        assert "table" not in _fallback_spec_from_prompt(prompt).required_large_objects
+        safety = FurnitureSafetyController()
+        safety.reset_for_scene(prompt)
+        assert "table" not in safety.required_counts
+    counts = extract_stage_prompt_obligations("Two side tables and a table.", "furniture")
+    assert counts == {"side_table": 2, "table": 1}
+
+
+def test_b2_collapsed_aliases_do_not_create_a_third_cabinet() -> None:
+    raw = SceneTaskSpec(
+        room_type="dining room", style="", required_large_objects=["sideboard"] * 2
+    )
+    spec = _normalize_stage_ownership(raw, prompt=PROMPT_400)
+    assert sorted(spec.required_large_objects) == ["buffet", "sideboard"]
+    contract = build_intent_contract(PROMPT_400, task_spec=spec)
+    assert [
+        row["subjects"]["count"]
+        for row in contract["constraints"]
+        if row["relation"] == "required_count"
+        and row["subjects"]["category"] == "sideboard"
+    ] == [2]
+    alternative = _fallback_spec_from_prompt("A buffet or a sideboard.")
+    assert len(alternative.required_large_objects) == 1
+
+
+def test_b2_reassign_flexible_witness_to_avoid_false_missing(tmp_path: Path) -> None:
+    # A flexible record should not starve a more constrained obligation.
+    report = StageVerifier().verify(
+        stage="furniture",
+        stage_output_dir=str(tmp_path),
+        task_spec=SceneTaskSpec(
+            room_type="room", style="", required_large_objects=["desk", "chair"]
+        ),
+        scene_state_info={
+            "object_records": [{"name": "desk", "aliases": ["chair"]}, {"name": "desk"}]
+        },
+    )
+    assert report.pass_stage
+
+
 def test_case_381_missing_electric_guitar_and_succulent_not_fooled_by_stand_or_poster(
     tmp_path: Path,
 ) -> None:
@@ -270,6 +417,8 @@ def test_case_381_missing_electric_guitar_and_succulent_not_fooled_by_stand_or_p
 def test_case_391_clean_room_passes_all_four_stages_with_zero_false_positives(
     tmp_path: Path,
 ) -> None:
+    from scenesmith.scene_expert.hooks import SceneExpertHookRunner
+
     spec_391 = _fallback_spec_from_prompt(PROMPT_391)
 
     def _obj(name: str, desc: str, obj_type: str, metadata: dict | None = None):
@@ -350,6 +499,8 @@ def test_case_391_clean_room_passes_all_four_stages_with_zero_false_positives(
 
 
 def test_case_441_composite_expansion_and_furniture_pass(tmp_path: Path) -> None:
+    from scenesmith.scene_expert.hooks import SceneExpertHookRunner
+
     spec_441 = _fallback_spec_from_prompt(PROMPT_441)
 
     def _obj(name: str, desc: str, obj_type: str, metadata: dict | None = None):
@@ -424,6 +575,8 @@ def test_case_441_composite_expansion_and_furniture_pass(tmp_path: Path) -> None
 
 
 def test_hook_runner_in_stage_retry_loop_on_case_400_furniture(tmp_path: Path) -> None:
+    from scenesmith.scene_expert.hooks import SceneExpertHookRunner, StageCommitResult
+
     under_counted_spec = SceneTaskSpec(
         room_type="dining room",
         style="formal",
@@ -533,6 +686,7 @@ def test_defect3_non_furniture_repair_includes_full_inventory_and_monotonic_roll
     tmp_path: Path,
 ) -> None:
     from scenesmith.experiments import indoor_scene_generation as isg
+    from scenesmith.scene_expert.hooks import StageCommitResult
 
     # 1. Non-furniture repair instruction includes full stage required inventory.
     spec_381 = _fallback_spec_from_prompt(PROMPT_381)

@@ -22,9 +22,6 @@ from scenesmith.agent_utils.furniture_layout_planning import (
     is_bedroom_scene,
 )
 from scenesmith.agent_utils.scoring import CritiqueWithScores
-from scenesmith.scenebenchmark_critic.metrics.functional_dependency.extensions.room_containment import (
-    ROOM_CONTAINMENT_FAILURE_CODE,
-)
 
 console_logger = logging.getLogger(__name__)
 
@@ -42,7 +39,10 @@ DEFAULT_SCORE_WEIGHTS = {
 DEFAULT_ALIASES = {
     "twin_bed": ["twin bed", "single bed"],
     "bed": ["bed", "beds"],
-    "nightstand": ["nightstand", "nightstands", "bedside table", "bedside tables"],
+    "nightstand": [
+        "nightstand", "nightstands", "bedside table", "bedside tables",
+        "night table", "night tables",
+    ],
     "wardrobe": ["wardrobe", "wardrobes", "closet", "closets"],
     "dresser": ["dresser", "dressers", "chest of drawers"],
     "office_chair": [
@@ -83,7 +83,10 @@ DEFAULT_ALIASES = {
     "desk": ["desk", "desks"],
     "chair": ["chair", "chairs"],
     "sofa": ["sofa", "sofas", "couch", "couches"],
-    "side_table": ["side table", "side tables", "end table", "end tables"],
+    "side_table": [
+        "side table", "side tables", "end table", "end tables", "accent table", "accent tables",
+    ],
+    "console_table": ["console table", "console tables"],
     "coffee_table": ["coffee table", "coffee tables"],
     "dining_table": ["dining table", "dining tables"],
     "conference_table": [
@@ -139,7 +142,8 @@ DEFAULT_ALIASES = {
         "flat-screen television",
         "flat-screen tv",
     ],
-    "sideboard": ["sideboard", "sideboards", "buffet cabinet"],
+    "sideboard": ["sideboard", "sideboards"],
+    "buffet": ["buffet", "buffets", "buffet cabinet", "buffet cabinets"],
     "water_dispenser": [
         "water dispenser",
         "water dispensers",
@@ -162,11 +166,8 @@ FURNITURE_CATEGORY_PARENTS: dict[str, frozenset[str]] = {
     "student_chair": frozenset({"chair"}),
     "sofa_chair": frozenset({"chair"}),
     "armchair": frozenset({"chair"}),
-    "side_table": frozenset({"table"}),
-    "coffee_table": frozenset({"table"}),
     "dining_table": frozenset({"table"}),
     "conference_table": frozenset({"table"}),
-    "dressing_table": frozenset({"table"}),
     "floor_speaker": frozenset({"speaker"}),
 }
 
@@ -197,40 +198,68 @@ def _is_explicit_non_storage_cabinet(text: object) -> bool:
     return _NON_STORAGE_CABINET_PATTERN.search(normalized) is not None
 
 
-def _prompt_mentions_standalone_generic_furniture(prompt: str, *, generic: str) -> bool:
-    """Whether a prompt names a generic item beyond its typed subcategories.
+_AUXILIARY_TABLE = re.compile(
+    r"\b(?:(?:side|end|accent|coffee|bedside|night|console|dressing|vanity|makeup)"
+    r"\s+tables?|nightstands?)\b"
+)
+_STORAGE_ROLE = re.compile(r"\b(buffet|sideboard)s?\b")
 
-    Matching ``table`` inside ``dressing table`` or ``dining table`` must not
-    create a second generic inventory requirement.  Remove every recognized
-    subtype of the requested generic role before looking for an independent
-    occurrence; definite references such as "the table" are treated as a
-    reference to an already introduced subtype.
-    """
-    remainder = str(prompt or "").lower().replace("_", " ")
-    for specific, parents in FURNITURE_CATEGORY_PARENTS.items():
-        if generic not in parents:
+
+def auxiliary_table_category(text: str) -> str:
+    """Recognize specialized tables before taxonomy reduction loses the modifier."""
+    match = _AUXILIARY_TABLE.search(re.sub(r"[_-]+", " ", text.lower()))
+    if not match:
+        return ""
+    head = match[0].split()[0]
+    if head in {"night", "bedside", "nightstand", "nightstands"}:
+        return "nightstand"
+    if head in {"end", "accent"}:
+        return "side_table"
+    if head in {"vanity", "makeup"}:
+        return "dressing_table"
+    return f"{head}_table"
+
+
+def standalone_table_text(prompt: str) -> str:
+    """Mask typed tables before counting independent generic table mentions."""
+    text = re.sub(r"[_-]+", " ", prompt.lower())
+    text = re.sub(r"\btable\s+(?:settings?|lamps?)\b", ",", text)
+    masked = _AUXILIARY_TABLE.sub(
+        lambda match: "," if "table" in match[0] else match[0], text
+    )
+    masked = re.sub(r"\b(?:dining|conference|meeting|boardroom)\s+tables?\b", ",", masked)
+    if masked != text:
+        # A definite reference to a typed table does not introduce a second one.
+        masked = re.sub(
+            r"\b(?:the|this|that|these|those|its|their)\s+"
+            r"(?:(?!(?:a|an|one|and|on|to)\b)[a-z]+\s+){0,2}?tables?\b",
+            ",",
+            masked,
+        )
+    return masked
+
+
+def dining_storage_role(text: str) -> str:
+    """Keep the requested role separate from the shared retrieval category."""
+    match = _STORAGE_ROLE.search(text.lower().replace("_", " "))
+    return match.group(1) if match else ""
+
+
+def has_distinct_dining_storage(prompt: str) -> bool:
+    """Distinguish independent cabinets from alternative names for one cabinet."""
+    text = prompt.lower().replace("_", " ")
+    mentions = [
+        m
+        for m in _STORAGE_ROLE.finditer(text)
+        if not _is_negated_inventory_mention(text, m.start())
+    ]
+    for first, second in zip(mentions, mentions[1:]):
+        if first[1] == second[1]:
             continue
-        aliases = [specific.replace("_", " "), *DEFAULT_ALIASES.get(specific, [])]
-        for alias in aliases:
-            alias_pattern = re.escape(alias.lower()).replace(r"\ ", r"\s+")
-            remainder = re.sub(
-                rf"(?<![a-z0-9]){alias_pattern}(?:s|es)?(?![a-z0-9])",
-                " ",
-                remainder,
-            )
-
-    for alias in [generic.replace("_", " "), *DEFAULT_ALIASES.get(generic, [])]:
-        alias_pattern = re.escape(alias.lower()).replace(r"\ ", r"\s+")
-        for match in re.finditer(
-            rf"(?<![a-z0-9]){alias_pattern}(?:s|es)?(?![a-z0-9])",
-            remainder,
-        ):
-            before = remainder[: match.start()].rstrip()
-            if re.search(
-                r"\b(?:the|this|that|these|those|its|their)(?:\s+[a-z]+){0,2}$",
-                before,
-            ):
-                continue
+        between = text[first.end():second.start()]
+        if re.search(r"\b(?:or|aka|called|known as|also named)\b", between):
+            continue
+        if re.search(r"[.,;!?]|\b(?:and|plus|beside|next to|another|a|one)\b", between):
             return True
     return False
 
@@ -239,23 +268,24 @@ def _remove_redundant_generic_furniture_requirements(
     requirements: set[str] | dict[str, int], prompt: str
 ) -> None:
     """Drop a broad role only when typed members fully explain its mention."""
-    generic_roles = {
-        parent
-        for specific, parents in FURNITURE_CATEGORY_PARENTS.items()
-        if specific in requirements
-        for parent in parents
-    } & {"table"}
-    for generic in generic_roles:
-        if (
-            generic in requirements
-            and not _prompt_mentions_standalone_generic_furniture(
-                prompt, generic=generic
-            )
-        ):
-            if isinstance(requirements, dict):
-                requirements.pop(generic, None)
+    if "table" in requirements:
+        count = _infer_prompt_category_count(standalone_table_text(prompt), "table")
+        if isinstance(requirements, dict):
+            if count:
+                requirements["table"] = count
             else:
-                requirements.discard(generic)
+                requirements.pop("table")
+        elif not count:
+            requirements.discard("table")
+    if "buffet" in requirements and not has_distinct_dining_storage(prompt):
+        # A single buffet uses the existing sideboard retrieval and repair spec.
+        if isinstance(requirements, dict):
+            requirements["sideboard"] = max(
+                requirements.get("sideboard", 0), requirements.pop("buffet")
+            )
+        else:
+            requirements.discard("buffet")
+            requirements.add("sideboard")
 
     for compound, shadowed_categories in FURNITURE_CATEGORY_COMPONENT_SHADOWS.items():
         if compound not in requirements:
@@ -508,12 +538,17 @@ def infer_furniture_category(text: str) -> str | None:
             if _contains_alias(text, alias, category=canonical):
                 normalized = alias.lower().replace("_", " ")
                 matches.append((len(normalized.split()), len(normalized), canonical))
-    return max(matches)[2] if matches else None
+    category = max(matches)[2] if matches else None
+    # The intent contract counts both roles in the sideboard family. Keep
+    # repair counts in the same units so a two-cabinet contract cannot become three.
+    return "sideboard" if category == "buffet" else category
 
 
 def furniture_category_matches(text: str, required_category: str) -> bool:
     """Return whether object text satisfies a canonical inventory category."""
     required_category = str(required_category).lower()
+    if required_category == "buffet":
+        return dining_storage_role(text) == "buffet"
     if required_category == "storage_cabinet" and _is_explicit_non_storage_cabinet(
         text
     ):
@@ -577,6 +612,11 @@ def furniture_object_category_matches(
     """Return whether a structured scene object satisfies an inventory category."""
     normalized_required = str(required_category).lower().replace("_", " ")
     identity_text = f"{object_id} {name}"
+    if normalized_required == "buffet":
+        return (
+            dining_storage_role(identity_text)
+            or dining_storage_role(str(description or ""))
+        ) == "buffet"
     if str(
         required_category
     ).lower() == "storage_cabinet" and _is_explicit_non_storage_cabinet(
@@ -989,6 +1029,10 @@ class FurnitureSafetyController:
     def _required_category_for_text(
         text: str, required_counts: dict[str, int]
     ) -> str | None:
+        if "buffet" in required_counts and "sideboard" in required_counts:
+            role = dining_storage_role(text)
+            if role:
+                return role
         exact_category = infer_furniture_category(text)
         if exact_category in required_counts:
             return exact_category
@@ -1018,8 +1062,17 @@ class FurnitureSafetyController:
     def _count_category_in_scene(self, scene: Any, category: str) -> int:
         """Count non-immutable scene objects matching a furniture category."""
         count = 0
+        separate_storage = (
+            category in {"buffet", "sideboard"}
+            and {"buffet", "sideboard"} <= self.required_counts.keys()
+        )
         for object_id, obj in getattr(scene, "objects", {}).items():
             if getattr(obj, "immutable", False):
+                continue
+            if separate_storage:
+                role = dining_storage_role(f"{object_id} {getattr(obj, 'name', '')}")
+                role = role or dining_storage_role(getattr(obj, "description", "") or "")
+                count += int(role == category)
                 continue
             if furniture_object_category_matches(
                 object_id,
@@ -1477,6 +1530,12 @@ class FurnitureSafetyController:
         self, scene: Any, physics_context: str | None = None
     ) -> HardStateEvaluation:
         """Run deterministic hard checks that do not depend on critic judgment."""
+        # Prompt compilation also imports the inventory helpers. Keep geometry
+        # dependencies local to the stage that actually evaluates containment.
+        from scenesmith.scenebenchmark_critic.metrics.functional_dependency.extensions.room_containment import (
+            ROOM_CONTAINMENT_FAILURE_CODE,
+        )
+
         hard_reasons: list[str] = []
         soft_reasons: list[str] = []
         typed_failures: list[dict[str, Any]] = []

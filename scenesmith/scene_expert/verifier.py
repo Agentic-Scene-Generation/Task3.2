@@ -18,6 +18,10 @@ from pathlib import Path
 
 import yaml
 
+from scenesmith.agent_utils.furniture_safety import (
+    auxiliary_table_category,
+    dining_storage_role,
+)
 from scenesmith.scene_expert.schemas import (
     FullVerifyReport,
     SceneTaskSpec,
@@ -582,11 +586,18 @@ def _merge_stage_required_with_prompt(
     if not prompt or stage not in _STAGE_COMPATIBLE_OBJECT_TYPES:
         return merged, sources
 
-    from scenesmith.scene_expert.task_compiler import extract_stage_prompt_obligations
+    from scenesmith.scene_expert.task_compiler import (
+        extract_stage_prompt_obligations,
+        preserve_independent_furniture_roles,
+    )
 
     prompt_obligations = extract_stage_prompt_obligations(prompt, stage)
     if not prompt_obligations:
         return merged, sources
+    if stage == "furniture":
+        merged = preserve_independent_furniture_roles(merged, prompt_obligations)
+        for item in merged:
+            sources.setdefault(_normalize_object_label(item), "prompt_cardinality_gate")
 
     # Do not re-add a category in this stage if task_spec explicitly owns it
     # in a different stage (respects LLM stage-ownership assignments).
@@ -629,6 +640,67 @@ def _merge_stage_required_with_prompt(
         sources[_normalize_object_label(category)] = "prompt_cardinality_gate"
 
     return merged, sources
+
+
+def _match_stage_instances(
+    required: list[str],
+    entries: list[tuple[list[str], str, str]],
+    stage: str,
+) -> set[int]:
+    """Assign each physical record to at most one slot, specific phrases first."""
+    labels = [_normalize_object_label(item) for item in required]
+    separate_storage = {"buffet", "sideboard"} <= set(labels)
+    candidates: dict[str, list[int]] = {label: [] for label in labels}
+    for index, (aliases, description, object_type) in enumerate(entries):
+        if not _record_compatible_with_stage(stage, object_type):
+            continue
+        name = aliases[0]
+        role = dining_storage_role(name)
+        auxiliary = auxiliary_table_category(name)
+        for label, indices in candidates.items():
+            if label in _MAIN_TABLE_LABELS and (
+                auxiliary or auxiliary_table_category(description)
+            ):
+                continue
+            if separate_storage and role and label in {"buffet", "sideboard"}:
+                if role == label:
+                    indices.append(index)
+                continue
+            if any(_object_labels_match(label, alias) for alias in aliases) or (
+                description and _description_contains_object_label(label, description)
+            ):
+                indices.append(index)
+
+    # Hooks already expand containers into physical member records. Preserve
+    # the legacy single-mesh vase-with-flowers representation as two components.
+    if stage == "manipuland" and "vase" in candidates and "flower" in candidates:
+        shared = set(candidates["vase"]).intersection(candidates["flower"])
+        for index in shared:
+            aliases, description, _ = entries[index]
+            if re.search(
+                r"\bvase\s+(?:flowers?|with\b[^.;]*\bflowers?)\b",
+                f"{aliases[0]} {description}".lower().replace("_", " "),
+            ):
+                candidates["flower"].remove(index)
+                candidates["flower"].append(len(entries) + index)
+
+    # Augmenting paths allow a flexible earlier match to move to a spare
+    # record when a later requirement has only one possible witness.
+    owner: dict[int, int] = {}
+
+    def assign(slot: int, visited: set[int]) -> bool:
+        for index in candidates[labels[slot]]:
+            if index in visited:
+                continue
+            visited.add(index)
+            if index not in owner or assign(owner[index], visited):
+                owner[index] = slot
+                return True
+        return False
+
+    for slot in sorted(range(len(labels)), key=lambda i: -len(labels[i].split())):
+        assign(slot, set())
+    return set(owner.values())
 
 
 def _evaluate_required_objects(
@@ -701,46 +773,21 @@ def _evaluate_required_objects(
         filtered_required.append(required)
         required_totals[required_label] = required_totals.get(required_label, 0) + 1
 
-    consumed_by_required_label: dict[str, set[int]] = {}
+    matched_slots = _match_stage_instances(filtered_required, present_entries, stage)
+    present_counts: dict[str, int] = {}
     missing_entries: list[tuple[str, str]] = []
 
-    for required in filtered_required:
+    for slot, required in enumerate(filtered_required):
         required_label = _normalize_object_label(required)
-        consumed_indices = consumed_by_required_label.setdefault(required_label, set())
-        match_index = next(
-            (
-                index
-                for index, (present_aliases, description, object_type) in enumerate(
-                    present_entries
-                )
-                if index not in consumed_indices
-                and _record_compatible_with_stage(stage, object_type)
-                and (
-                    any(
-                        _object_labels_match(required, present)
-                        for present in present_aliases
-                    )
-                    or (
-                        description
-                        and _description_contains_object_label(required, description)
-                    )
-                )
-            ),
-            None,
-        )
-        if match_index is not None:
-            # Repeated requirements of the same semantic label consume distinct
-            # instances. A compound asset may still satisfy distinct component
-            # labels (for example one ``vase_flowers`` satisfies both ``vase``
-            # and ``flowers``).
-            consumed_indices.add(match_index)
+        if slot in matched_slots:
+            present_counts[required_label] = present_counts.get(required_label, 0) + 1
         else:
             missing_entries.append((required, required_label))
 
     deficit_seen: dict[str, int] = {}
     for required, required_label in missing_entries:
         required_count = required_totals.get(required_label, 1)
-        present_count = len(consumed_by_required_label.get(required_label, set()))
+        present_count = present_counts.get(required_label, 0)
         missing_count = max(1, required_count - present_count)
         deficit_index = deficit_seen.get(required_label, 0) + 1
         deficit_seen[required_label] = deficit_index
@@ -947,6 +994,7 @@ def evaluate_required_asset_coverage(
 # scene assets. Their concrete components remain required and are consumed
 # above, while SceneBenchmark validates their cardinality and relationship.
 _VIRTUAL_MANIPULAND_GROUPS = {"table setting", "place setting"}
+_MAIN_TABLE_LABELS = {"table", "dining table", "kitchen table"}
 
 
 def _normalize_object_label(label: str) -> str:
@@ -960,7 +1008,12 @@ def _normalize_object_label(label: str) -> str:
         words.pop()
     if not words:
         return ""
-    return canonical_object_category(" ".join(words)).replace("_", " ")
+    if words[-1] in {"buffet", "buffets"}:
+        return "buffet"
+    category = canonical_object_category(" ".join(words))
+    if category == "table":
+        category = auxiliary_table_category(label) or category
+    return category.replace("_", " ")
 
 
 def _object_labels_match(required: str, present: str) -> bool:
@@ -968,6 +1021,12 @@ def _object_labels_match(required: str, present: str) -> bool:
     present_label = _normalize_object_label(present)
     if not required_label or not present_label:
         return False
+    if required_label in _MAIN_TABLE_LABELS and (
+        auxiliary_table_category(present) or present_label in {"table lamp", "table setting"}
+    ):
+        return False
+    if required_label == "console table":
+        return present_label == required_label
     if required_label == "glass":
         # A drinking-glass requirement refers to the primary object identity.
         # Splitting ``glass_vase`` or ``glass_table`` into words would count a
@@ -1039,6 +1098,10 @@ def _description_contains_object_label(required: str, description: str) -> bool:
     if not required_tokens:
         return False
     cleaned_description = _DESCRIPTION_CLAUSE_STOP.sub("", str(description))
+    if " ".join(required_tokens) in _MAIN_TABLE_LABELS and auxiliary_table_category(
+        cleaned_description
+    ):
+        return False
     if required_tokens == ["glass"]:
         # Descriptions of cabinets and lights also contain the material word
         # glass. Only an explicit drinkware noun phrase supports this fallback.
