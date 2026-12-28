@@ -370,6 +370,38 @@ class AssetGenerationRequest:
         return self.requested_descriptions[index]
 
 
+def _wall_retrieval_query(description: str, prompt: str) -> str:
+    """Use a matching brief's framed-art phrase in an actual wall asset search.
+
+    Only change the noun form when the designer explicitly requested the same
+    frame modifier and object. Never borrow attributes from other wall items.
+    """
+    match = re.search(
+        r"\b(?P<art>painting|print|photo|photograph|poster|mirror|picture)\s+"
+        r"(?:in|with)\s+(?:an?\s+)?(?P<style>(?:ornate |thin |thick |decorative )?)"
+        r"(?P<finish>[\w-]+)\s+frame\b",
+        description,
+        re.I,
+    )
+    if not match or re.search(
+        r"\b(?:no|without|unframed|frameless|not)\b", description, re.I
+    ):
+        return description
+    original = re.search(
+        rf"\b{re.escape(match['finish'])}[- ]framed\s+{match['art']}\b",
+        prompt.partition("\n\n")[0],
+        re.I,
+    )
+    if not original:
+        return description
+    return (
+        description[: match.start()]
+        + match["style"]
+        + original.group()
+        + description[match.end() :]
+    )
+
+
 @dataclass
 class FailedAsset:
     """Information about a failed asset generation."""
@@ -1372,6 +1404,16 @@ class AssetManager:
         )
         num_candidates = rendered_choice_top_n if rendered_choice_enabled else 1
 
+        # Retain the designer's wording on the object, even if the search uses
+        # the equivalent framed-art noun phrase from the original room brief.
+        queries = [
+            (
+                _wall_retrieval_query(desc, request.scene_prompt_context or "")
+                if request.object_type == ObjectType.WALL_MOUNTED
+                else desc
+            )
+            for desc in request.object_descriptions
+        ]
         # Create batch requests for HSSD server with client-specified output dirs.
         retrieval_requests = [
             HssdRetrievalServerRequest(
@@ -1383,7 +1425,7 @@ class AssetManager:
                 num_candidates=num_candidates,
             )
             for desc, dims, config in zip(
-                request.object_descriptions,
+                queries,
                 request.desired_dimensions,
                 asset_path_configs,
             )
@@ -1442,6 +1484,9 @@ class AssetManager:
                             candidate=candidate,
                             semantic_name=choice.semantic_name,
                         )
+                        if queries[index] != desc:
+                            scene_obj.metadata["hssd_query"] = queries[index]
+                            console_logger.info("HSSD wall query: %s", queries[index])
                     except Exception as candidate_error:
                         candidate_errors.append(
                             f"{candidate.hssd_id}: {candidate_error}"

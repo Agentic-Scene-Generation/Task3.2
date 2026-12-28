@@ -11,7 +11,10 @@ from openai import BadRequestError
 from pydrake.all import RigidTransform
 
 from scenesmith.agent_utils import base_stateful_agent as base
-from scenesmith.agent_utils.asset_manager import AssetGenerationRequest
+from scenesmith.agent_utils.asset_manager import (
+    AssetGenerationRequest,
+    _wall_retrieval_query,
+)
 from scenesmith.agent_utils.intra_turn_image_filter import IntraTurnImageFilter
 from scenesmith.agent_utils.room import ObjectType, SceneObject, UniqueID
 from scenesmith.furniture_agents.stateful_furniture_agent import (
@@ -229,3 +232,19 @@ def test_asset_description_alignment() -> None:
     request.requested_descriptions.pop()
     with pytest.raises(ValueError):
         request.requested_description(0)
+
+
+def test_wall_query_requires_same_frame_and_subject() -> None:
+    request = (
+        "large classical oil painting in ornate gold frame approximately 1.2m wide"
+    )
+    assert _wall_retrieval_query(request, "A gold-framed painting.") == (
+        "large classical oil ornate gold-framed painting approximately 1.2m wide"
+    )
+    for prompt in (
+        "A gold-framed mirror.",
+        "A silver-framed painting.",
+        "A painting.\n\n[REPAIR INSTRUCTION] gold-framed painting",
+    ):
+        assert _wall_retrieval_query(request, prompt) == request
+    assert _wall_retrieval_query("painting", "A gold-framed painting.") == "painting"

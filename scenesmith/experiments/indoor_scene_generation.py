@@ -240,10 +240,10 @@ def _commit_scene_expert_stage(
             stage_best_candidates.pop(stage, None)
         return
 
-    current_rank = _stage_candidate_rank(
-        hooks, stage, result.non_degradable_blockers
-    )
     if stage_best_candidates is not None:
+        current_rank = _stage_candidate_rank(
+            hooks, stage, result.non_degradable_blockers
+        )
         prior = stage_best_candidates.get(stage)
         if result.retryable:
             if prior is None or current_rank > prior["rank"]:
