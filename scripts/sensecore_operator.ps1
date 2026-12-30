@@ -92,8 +92,15 @@ function Get-DefaultReceiptPath {
 function Invoke-Sco {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
 
-    $output = @(& $script:ScoBinary @Arguments 2>&1)
-    $exitCode = $LASTEXITCODE
+    # Windows PowerShell surfaces native stderr as ErrorRecords even on success.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $script:ScoBinary @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
     $text = ($output | ForEach-Object { [string]$_ }) -join "`n"
     if ($exitCode -ne 0) {
         $safeText = $text -replace '(?i)(access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|authorization|bearer|token|password)(\s*[:=]\s*)\S+', '$1$2<REDACTED>'
